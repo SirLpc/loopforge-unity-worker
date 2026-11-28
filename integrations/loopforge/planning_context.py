@@ -19,6 +19,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, NAMESPACE_URL, uuid5
 
+from git_naming import legacy_task_branch, valid_task_branch
+
 
 PLANNING_PROFILES = ("feature", "ui", "issue-fix")
 SANDBOX = re.compile(r"/agentflow-rt-run-(run-[0-9]+)-[a-f0-9]{12}\Z")
@@ -259,7 +261,7 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         return context
 
     binding = dict(scope)
-    previous = checkout = None
+    previous = checkout = task_branch = None
     for upstream in order[:order.index(node)]:
         prior = nodes[upstream]
         if prior.get("status") != "succeeded" or type(prior.get("attempt")) is not int or prior["attempt"] < 1:
@@ -289,6 +291,13 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
             raise ContextError("Feature evidence does not belong to the current execution chain")
         if upstream == "clarify":
             binding.update({k: record[k] for k in ASSIGNMENT})
+            task_id = binding["task_id"]
+            clarification = record.get("clarification", {})
+            if not isinstance(clarification, dict) or not isinstance(task_id, str):
+                raise ContextError("Invalid task branch evidence")
+            task_branch = clarification.get("git_branch", legacy_task_branch(task_id))
+            if not valid_task_branch(task_branch, task_id):
+                raise ContextError("Invalid task branch evidence")
         if upstream == "design":
             binding["plan_digest"] = record["plan_digest"]
         if upstream == "implement":
@@ -297,9 +306,8 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
             binding.update(revision=record["revision"], implementation_attempt=rework)
             checkout = (record.get("compile_report") or {}).get("checkout")
             if checkout is not None:
-                branch = "ai/task-" + binding["task_id"].replace("-", "")
                 if (not isinstance(checkout, dict) or checkout.keys() != {"branch", "commit_sha"}
-                        or checkout["branch"] != branch or not isinstance(checkout["commit_sha"], str)
+                        or checkout["branch"] != task_branch or not isinstance(checkout["commit_sha"], str)
                         or not re.fullmatch(GIT_ID, checkout["commit_sha"])):
                     raise ContextError("Invalid checkout for the current implementation")
         if upstream == "review":

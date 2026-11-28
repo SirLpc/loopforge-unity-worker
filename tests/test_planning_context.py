@@ -137,6 +137,48 @@ class FeatureContextTests(unittest.TestCase):
     def context(self):
         return self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000)
 
+    def set_feature_evidence(self, node, **fields):
+        from hashlib import sha256
+
+        meta = next(artifact for artifact in self.run["artifacts"] if artifact["nodeId"] == node)
+        record = json.loads(self.bodies[meta["id"]])
+        record.update(fields)
+        body = json.dumps(record).encode()
+        self.bodies[meta["id"]] = body
+        meta["sha256"] = sha256(body).hexdigest()
+
+    def set_feature_checkout(self, branch):
+        checkout = {"branch": branch, "commit_sha": "d" * 40}
+        self.set_feature_evidence("implement", compile_report={"checkout": checkout})
+        self.set_feature_evidence("review", review_result={"verdict": "pass", "revision": "f" * 40,
+                                                            "checkout": checkout})
+        self.set_feature_evidence("test", verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
+                                                        "implementation_attempt": 1, "checkout": checkout})
+
+    def test_semantic_branch_is_bound_to_clarification_and_test_evidence(self):
+        from workflow_approval import verify_approval
+
+        suffix = self.task_id.replace("-", "")
+        branch = "ai/task-fix-pause-menu-focus-" + suffix
+        self.set_feature_evidence("clarify", clarification={"git_branch": branch})
+        self.set_feature_checkout(branch)
+        claims = verify_approval(self.context()["approval"], self.key, 1001)
+        self.assertEqual(claims["commit_sha"], "d" * 40)
+
+        self.set_feature_checkout("ai/task-unrelated-change-" + suffix)
+        with self.assertRaises(ContextError):
+            self.context()
+
+    def test_invalid_clarification_branch_cannot_fall_back_to_a_legacy_checkout(self):
+        suffix = self.task_id.replace("-", "")
+        self.set_feature_checkout("ai/task-" + suffix)
+        for branch in (None, "ai/task-other-" + "f" * 32, "ai/task-../../" + suffix,
+                       "ai/task-修复-" + suffix, "ai/task-" + "a" * 49 + "-" + suffix):
+            with self.subTest(branch=branch):
+                self.set_feature_evidence("clarify", clarification={"git_branch": branch})
+                with self.assertRaises(ContextError):
+                    self.context()
+
     def test_feature_signs_only_current_approval_and_test_artifact(self):
         from workflow_approval import verify_approval
         claims = verify_approval(self.context()["approval"], self.key, 1001)
