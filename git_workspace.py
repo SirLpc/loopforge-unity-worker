@@ -466,7 +466,7 @@ class GitWorkspace:
         if self.git(ctx, "show-ref", "--verify", "--quiet", f"refs/heads/{other}", allowed=(0, 1))[0] == 0:
             raise StageError("workspace_changed", "Both the temporary and final task branch already exist")
         if current == source:
-            self.git(ctx, "branch", "-m", "--", destination)
+            self.git(ctx, "branch", "-m", "--", source, destination)
             self.checkout_is(ctx, {"task_branch": destination}, base)
 
     def snapshot(self, ctx, task, *, check_meta=False):

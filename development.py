@@ -974,9 +974,10 @@ class DevelopmentWorker:
             title, slug = clarification.pop("git_title"), clarification.pop("git_slug")
             if named:
                 requirement = self.clean_output(ctx.task["requirement"])
-                title, branch = task_git_names(task_id, requirement, title, slug)
+                title, branch = task_git_names(task_id, requirement, title, slug, redact=self.clean_output)
                 clarification.update(git_title=title, git_branch=branch)
                 ctx.save(pending_git_clarification=clarification)
+                clarification = ctx.task["pending_git_clarification"]
         if named:
             branch = clarification["git_branch"]
             if not valid_task_branch(branch, task_id):

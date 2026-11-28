@@ -387,6 +387,43 @@ class PlanningTests(unittest.TestCase):
         self.assertNotIn(TOKEN.lower(), task['task_branch'])
         self.assertTrue(task['task_branch'].startswith('ai/task-xiu-fu-cai-dan-'))
 
+    def test_git_metadata_remains_redacted_after_normalization(self):
+        original = self.agent.clarify
+
+        def clarify(ctx, briefing):
+            title = '修复菜单 ' + TOKEN[:12] + '\u202e' + TOKEN[12:]
+            return {**original(ctx, briefing), 'git_title': title, 'git_slug': TOKEN.upper()}
+
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        with patch.object(self.agent, 'clarify', side_effect=clarify):
+            job = self.wait(self.action(task_id, 'clarify'))
+        self.assertEqual(job['status'], 'succeeded', job)
+        task = self.task(task_id)
+        actual = git(self.project, 'branch', '--show-current')
+        self.assertEqual(actual, task['clarification']['git_branch'])
+        self.assertEqual(task['task_branch'], actual)
+        self.assertNotIn(TOKEN, actual)
+        self.assertNotIn(TOKEN, task['clarification']['git_title'])
+        self.assertNotIn(TOKEN, next(self.root.rglob('*-unity-clarification.json')).read_text(encoding='utf-8'))
+
+    def test_checkout_race_cannot_rename_an_unrelated_branch(self):
+        from git_workspace import GitWorkspace
+
+        original = GitWorkspace.git
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        main = git(self.project, 'rev-parse', 'main')
+
+        def switch_before_rename(workspace, ctx, *args, **kwargs):
+            if args[:2] == ('branch', '-m'):
+                git(self.project, 'switch', 'main')
+            return original(workspace, ctx, *args, **kwargs)
+
+        with patch.object(GitWorkspace, 'git', switch_before_rename):
+            job = self.wait(self.action(task_id, 'clarify'))
+        self.assertEqual(job.get('failure_kind'), 'workspace_changed', job)
+        self.assertEqual(git(self.project, 'branch', '--show-current'), 'main')
+        self.assertEqual(git(self.project, 'rev-parse', 'main'), main)
+
     def test_staged_plan_freeze_rejects_stale_workspace_and_plan(self):
         task_id = self.create(workflow_mode='staged-feature', workflow_project_id='Game_Project-1')
         self.assertEqual(self.wait(self.action(task_id, 'clarify'))['status'], 'succeeded')

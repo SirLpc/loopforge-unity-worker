@@ -1,6 +1,7 @@
 """Unity Worker task references shared by the Worker and LoopForge relay."""
 
 import re
+from collections.abc import Callable
 from unicodedata import category, normalize
 
 
@@ -39,15 +40,19 @@ def _clean_title(value: str) -> str:
     return title if any(char.isalnum() for char in title) else ""
 
 
-def task_git_names(task_id: str, requirement: str, title: str, slug: str) -> tuple[str, str]:
+def task_git_names(task_id: str, requirement: str, title: str, slug: str,
+                   *, redact: Callable[[str], str] = str) -> tuple[str, str]:
     title = _clean_title(title) or next(filter(None, map(_clean_title, requirement.splitlines())), "")
+    title = _clean_title(redact(title))
     slug = slug.strip().lower()
-    if not BRANCH_SLUG.fullmatch(slug):
+    if not BRANCH_SLUG.fullmatch(slug) or redact(slug) != slug:
         from pypinyin import lazy_pinyin
 
         words = "-".join(lazy_pinyin(normalize("NFKD", title))).lower()
         slug = re.sub(r"[^a-z0-9]+", "-", words).strip("-")
-    slug = slug[:MAX_BRANCH_SLUG].rstrip("-") or "unity-change"
+    slug = slug[:MAX_BRANCH_SLUG].rstrip("-")
+    if not slug or redact(slug) != slug:
+        slug = "unity-change"
     return title or "Unity 任务", f"{TASK_BRANCH_PREFIX}{slug}-{task_id.replace('-', '')}"
 
 
