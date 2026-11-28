@@ -73,6 +73,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Staged feature preview failed' }
 
 新版 SOP 的每轮开发或返工编译通过后，Worker 将该版本追加并推送到同一条任务分支。人工验收时，在「待审交付物」中打开测试报告，按报告开头的分支和完整 SHA 检出。发起 MR 使用中继签发的授权核对同一提交，交付汇总记录归还结果。已创建的任务沿用创建时的发布方式。
 
+#### 任务分支和提交标题
+
+新任务复用「需求定型」生成的英文摘要和中文标题。例如，修复暂停菜单焦点的分支是 `ai/task-fix-pause-menu-focus-<任务 UUID>`，实现提交标题为 `实现：修复暂停菜单焦点`，主线合并提交标题为 `合入：修复暂停菜单焦点`。分支摘要使用 ASCII。英文摘要无效时从标题转成拼音。提交正文保留完整任务 ID，检查点还会记录实现轮次。
+
+升级时先更新 Runner 的上下文中继，再安装 `requirements.txt` 并更新 Worker。中继兼容升级前后两种分支格式。现有工作流定义可直接使用新版 Worker，新任务在需求定型阶段固定分支名，已创建的任务沿用原分支。若需要回退 Worker，先完成已经采用新格式的任务。
+
 #### 人工验收后直接合入主线
 
 先升级 Worker 和中继，然后在所选命名池的 `[pools.game]` 配置中设置 `direct_merge = true`（将 `game` 换成真实池名）。安装器会核对该池的本地配置和 Worker 返回的开关，以及 Worker 声明的 `staged-feature-checkpoints` 和 `staged-feature-direct-merge` 能力。在上面的 PowerShell 预览命令之前执行 `$stagedArgs += '--direct-merge'`，核对预览文件中「人工验收 → 合入主线 → 交付汇总」的连线，再用同一组参数和本次预览的 `--expected-revision` 发布。旧运行仍按其冻结的 MR 图完成交付。
