@@ -18,6 +18,7 @@ from worker_config import PROJECT_VERSION, system_env
 CACHES = {"library", "temp", "logs", "obj", "usersettings", ".vs", ".idea", "memorycaptures"}
 OUTPUTS = {"build", "builds", "artifacts", "testresults", "recordings"}
 PROTECTED = {"main", "master", "develop", "development", "trunk"}
+UTF8_COMMIT = ("-c", "i18n.commitEncoding=UTF-8")
 GIT_CONTROLS = {".git", ".gitmodules", ".lfsconfig", ".gitattributes"}
 SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".codex", ".azure", "secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".kdbx"}
@@ -577,7 +578,7 @@ class GitWorkspace:
         self.stage_paths(ctx, [entry["path"] for entry in snapshot.changes])
         if self.text(ctx, "write-tree") != snapshot.tree:
             raise StageError("workspace_changed", "The staged tree no longer matches the approved revision")
-        self.git(ctx, "commit", "-F", "-", data=(message + "\n").encode("utf-8"))
+        self.git(ctx, *UTF8_COMMIT, "commit", "-F", "-", data=(message + "\n").encode("utf-8"))
         commit = self.text(ctx, "rev-parse", "HEAD")
         if (not SHA.fullmatch(commit) or self.text(ctx, "rev-parse", "HEAD^{tree}") != snapshot.tree
                 or self.text(ctx, "rev-parse", "HEAD^") != task["base_commit"]):
@@ -589,7 +590,7 @@ class GitWorkspace:
         # remote task branch accumulates the compiled rounds.
         signing = self.text(ctx, "config", "--bool", "--get", "commit.gpgSign", allowed=(0, 1))
         options = ("-S",) if signing == "true" else ()
-        commit = self.text(ctx, "commit-tree", snapshot.tree, "-p", parent, *options, "-F", "-",
+        commit = self.text(ctx, *UTF8_COMMIT, "commit-tree", snapshot.tree, "-p", parent, *options, "-F", "-",
                            data=(message + "\n").encode("utf-8"))
         if not SHA.fullmatch(commit):
             raise StageError("git_failed", "Git returned an invalid checkpoint commit")

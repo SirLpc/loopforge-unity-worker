@@ -49,3 +49,13 @@ def task_git_names(task_id: str, requirement: str, title: str, slug: str) -> tup
         slug = re.sub(r"[^a-z0-9]+", "-", words).strip("-")
     slug = slug[:MAX_BRANCH_SLUG].rstrip("-") or "unity-change"
     return title or "Unity 任务", f"{TASK_BRANCH_PREFIX}{slug}-{task_id.replace('-', '')}"
+
+
+def task_commit_message(task: dict, action: str, *, attempt: int | None = None) -> str | None:
+    title = (task.get("clarification") or {}).get("git_title")
+    if not title:
+        return None
+    message = f"{action}：{title}\n\nUnity-Task: {task['task_id']}"
+    if attempt is not None:
+        message += f"\nImplementation-Round: {attempt + 1}"
+    return message

@@ -913,7 +913,10 @@ class WorkflowTests(WorkflowFixture):
         with self.client() as client:
             task = self.create(client)
             self.assertEqual(self.stage(client, task, "run")["status"], "succeeded")
-            self.approve(client, task)
+            approval = client.post(f"/api/v1/tasks/{task}/approve", headers={"Authorization": f"Bearer {APPROVER}"},
+                                   json={"request_id": str(uuid4()), "revision": self.task(client, task)["revision"],
+                                         "approver": "Tester", "commit_message": "手动填写的提交标题"})
+            self.assertEqual(approval.status_code, 202, approval.text)
             with patch("git_workspace.GitWorkspace.push", side_effect=StageError("git_failed", "fixture remote offline")):
                 self.assertEqual(self.stage(client, task, "commit")["status"], "failed")
             before = self.task(client, task)
@@ -923,3 +926,4 @@ class WorkflowTests(WorkflowFixture):
             after = self.task(client, task)
             self.assertEqual(after["commit_sha"], before["commit_sha"])
             self.assertEqual(git(self.remote, "rev-parse", after["task_branch"]), before["commit_sha"])
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", after["task_branch"]), "手动填写的提交标题")

@@ -93,6 +93,7 @@ class DirectMergeTests(unittest.TestCase):
             self.assertEqual(git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
                              [candidate.commit_sha, base, source])
             self.assertEqual(candidate.tree_sha, git(checkout, "rev-parse", "HEAD^{tree}"))
+            self.assertEqual(git(checkout, "log", "-1", "--format=%s", candidate.commit_sha), "Merge approved Unity task")
             self.assertEqual(git(checkout, "branch", "--show-current"), "")
             self.assertEqual((checkout / "hello.txt").read_text(), "approved source\n")
             self.assertEqual((checkout / "main-only.txt").read_text(), "new main content\n")
@@ -773,6 +774,8 @@ class DirectMergeTests(unittest.TestCase):
         from direct_merge import land_approved
         with test_directory() as root:
             ctx, remote, checkout, source, base, revision = self.approved_conflict(root)
+            ctx.task["clarification"] = {"git_title": "修复暂停菜单焦点"}
+            git(checkout, "config", "i18n.commitEncoding", "ISO-8859-1")
             def solve(_, candidate):
                 self.assertEqual(candidate.conflict_paths, (SCRIPT,))
                 write(checkout, SCRIPT, SOURCE)
@@ -791,6 +794,8 @@ class DirectMergeTests(unittest.TestCase):
             self.assertEqual(receipt["conflict_paths"], [SCRIPT])
             self.assertEqual(receipt["verification"], {"candidate_check": receipt["merge_sha"]})
             self.assert_remote_refs(remote, receipt["merge_sha"], source)
+            self.assertEqual(git(remote, "log", "-1", "--format=%s", "main"), "合入：修复暂停菜单焦点")
+            self.assertEqual(git(remote, "log", "-1", "--format=%b", "main"), f"Unity-Task: {TASK_ID}")
 
     def test_recovers_solver_commit_if_candidate_journal_save_was_interrupted(self):
         from direct_merge import land_approved

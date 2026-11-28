@@ -14,7 +14,7 @@ from uuid import uuid4
 from artifacts import RunContext, log_page, redact_text, safe_child
 from codex_executor import IMPLEMENT_RULES, REVIEW_RULES, STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
-from git_naming import legacy_task_branch, task_git_names, valid_task_branch
+from git_naming import legacy_task_branch, task_commit_message, task_git_names, valid_task_branch
 from git_workspace import GitWorkspace
 from pool_scheduler import PoolScheduler, RequestConflict
 from process_runner import ProcessRunner, StageError
@@ -1068,7 +1068,8 @@ class DevelopmentWorker:
                 git.confirm_checkpoint(ctx, task, checkpoint)
                 ctx.save(compile_checkpoint={**checkpoint, "confirmed": True})
             parent = checkpoint["commit_sha"] if checkpoint else task["base_commit"]
-            message = f"Unity task {task['task_id']} implementation round {attempt + 1}"
+            message = (task_commit_message(task, "实现", attempt=attempt)
+                       or f"Unity task {task['task_id']} implementation round {attempt + 1}")
             commit = git.checkpoint_commit(ctx, snapshot, parent, message)
             checkpoint = {"commit_sha": commit, "revision": snapshot.tree, "parent": parent,
                           "implementation_attempt": attempt, "confirmed": False}
@@ -1327,7 +1328,9 @@ class DevelopmentWorker:
             snapshot = ctx.workspace.git.snapshot(ctx, task, check_meta=True)
             if snapshot.tree != task["approved_revision"]:
                 raise StageError("workspace_changed", "Reviewed files changed after approval. Revalidate and obtain a new approval.")
-            commit = ctx.workspace.git.commit(ctx, task, snapshot, task["approval"]["commit_message"] or f"AI task {task['task_id']}")
+            message = (task["approval"]["commit_message"] or task_commit_message(
+                task, "实现", attempt=task.get("implementation_attempt")) or f"AI task {task['task_id']}")
+            commit = ctx.workspace.git.commit(ctx, task, snapshot, message)
             ctx.save(commit_sha=commit, **({"push_state": "ready"} if staged else {}))
         if staged and task.get("push_state") != "ready":
             # A pre-journal staged task with a saved SHA has the same uncertainty as an interrupted push.

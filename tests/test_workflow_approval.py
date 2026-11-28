@@ -125,7 +125,8 @@ class WorkflowDeliveryTests(WorkflowFixture):
         from git_workspace import GitWorkspace
 
         with self.delivery_client() as client:
-            task_id = self.accepted_staged_plan(client, publish_checkpoints=True)
+            task_id = self.accepted_staged_plan(client, publish_checkpoints=True, requirement="修复暂停菜单焦点")
+            git(self.project, "config", "i18n.commitEncoding", "ISO-8859-1")
             for stage in ("implement", "compile"):
                 result = self.stage(client, task_id, stage)
                 self.assertEqual(result["status"], "succeeded", result)
@@ -133,6 +134,9 @@ class WorkflowDeliveryTests(WorkflowFixture):
             branch = first["task_branch"]
             first_sha = git(self.remote, "rev-parse", branch)
             self.assertEqual(first["compile_report"]["checkout"], {"branch": branch, "commit_sha": first_sha})
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", first_sha), "实现：修复暂停菜单焦点")
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%b", first_sha),
+                             f"Unity-Task: {task_id}\nImplementation-Round: 1")
             self.assertEqual(git(self.project, "rev-parse", "HEAD"), first["base_commit"])
             for stage in ("review", "test"):
                 result = self.stage(client, task_id, stage)
@@ -161,6 +165,9 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertNotEqual(sha, first_sha)
             self.assertEqual(git(self.remote, "rev-parse", sha + "^"), first_sha)
             self.assertEqual(git(self.remote, "rev-parse", sha + "^{tree}"), task["revision"])
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", sha), "实现：修复暂停菜单焦点")
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%b", sha),
+                             f"Unity-Task: {task_id}\nImplementation-Round: 2")
             self.assertEqual(task["verification"]["checkout"], {"branch": branch, "commit_sha": sha})
             self.assertIsNone(task["commit_sha"])
             stale = envelope(first_claims, self.key, int(time.time()))
@@ -213,10 +220,12 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(result["failure_kind"], "git_failed", result)
             branch = self.task(client, task_id)["task_branch"]
             sha = git(self.remote, "rev-parse", branch)
+            message = git(self.remote, "log", "-1", "--format=%B", sha)
             result = self.stage(client, task_id, "compile")
             self.assertEqual(result["status"], "succeeded", result)
             self.assertEqual(result["stage_result"]["checkout"], {"branch": branch, "commit_sha": sha})
             self.assertEqual(git(self.remote, "rev-parse", branch), sha)
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%B", sha), message)
 
     def test_checkpoint_does_not_overwrite_a_concurrently_created_task_branch(self):
         from git_workspace import GitWorkspace
@@ -272,6 +281,8 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(result["status"], "succeeded", result)
             self.assertEqual(result["stage_result"]["mr_status"], "pending")
             self.assertEqual(git(self.remote, "rev-parse", task["task_branch"] + "^{tree}"), task["revision"])
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", task["task_branch"]),
+                             "实现：Change the greeting")
             self.assertEqual(git(self.remote, "rev-parse", "main"), task["base_commit"])
             replay = self.deliver(client, task, signed({}, now + 1), request_id)
             self.assertEqual(replay.json()["job_id"], job.json()["job_id"])
@@ -593,6 +604,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
             request_id = str(uuid4())
             job = self.merge_job(client, task, request_id)
             self.assertEqual((job["action"], job["status"]), ("merge", "succeeded"), job)
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", "main"), "合入：Change the greeting")
             self.assertEqual(self.merge_job(client, task, request_id)["job_id"], job["job_id"])
             self.assertEqual(self.deliver(client, task, envelope(claims, self.key, now), request_id).status_code, 409)
             self.stage(client, task_id, "release")
@@ -699,6 +711,8 @@ class WorkflowDeliveryTests(WorkflowFixture):
                                      ("playmode", {"assembly": "PlayTests", "fixtures": ["Game.UnitTests"]}, candidate)])
             current = self.task(client, task_id)
             self.assertEqual(git(self.remote, "rev-parse", "main"), current["delivery"]["merge_sha"])
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", "main"), "合入：Change the greeting")
+            self.assertEqual(git(self.remote, "log", "-1", "--format=%b", "main"), f"Unity-Task: {task_id}")
             self.assertEqual(git(self.project, "branch", "--show-current"), task["task_branch"])
             self.assertEqual(git(self.project, "rev-parse", "HEAD"), task["verification"]["checkout"]["commit_sha"])
             for key in ("test_report", "compile_report", "review_result", "verification"):
@@ -888,7 +902,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(dirty["failure_kind"], "dirty_workspace")
             self.assertTrue((self.project / "extra.meta").exists())
             (self.project / "extra.meta").rename(self.root / "archived-extra.meta")
-            pin_ref = "refs/unity-worker/direct-merge/" + task["task_branch"].split("/")[-1]
+            pin_ref = "refs/unity-worker/direct-merge/task-" + task_id.replace("-", "")
             git(self.project, "update-ref", pin_ref, source, base)
             wrong_pin = self.stage(client, task_id, "release")
             self.assertEqual(wrong_pin["failure_kind"], "workspace_changed")
@@ -965,7 +979,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
                 (self.root / "archived-conflict.txt").write_bytes((self.project / "Example.cs").read_bytes())
                 git(self.project, "merge", "--abort")
             git(self.project, "switch", task["task_branch"])
-            pin_ref = "refs/unity-worker/direct-merge/" + task["task_branch"].split("/")[-1]
+            pin_ref = "refs/unity-worker/direct-merge/task-" + task_id.replace("-", "")
             pin = git(self.project, "rev-parse", pin_ref)
             self.assertEqual(pin, journal.get("merge_sha", base))
 

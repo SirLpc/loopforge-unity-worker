@@ -9,8 +9,8 @@ from hashlib import file_digest, sha256
 from pathlib import PurePosixPath
 from uuid import uuid4
 
-from git_naming import legacy_task_branch, matches_task_branch
-from git_workspace import SHA, GitWorkspace
+from git_naming import legacy_task_branch, matches_task_branch, task_commit_message
+from git_workspace import SHA, UTF8_COMMIT, GitWorkspace
 from process_runner import StageError
 
 
@@ -535,8 +535,9 @@ class DirectMergeGit:
             raise StageError("workspace_changed", "The automatic merge tree changed during candidate preparation")
         signing = workspace.text(ctx, "config", "--bool", "--get", "commit.gpgSign", allowed=(0, 1))
         options = ("-S",) if signing == "true" else ()
-        sha = workspace.text(ctx, "commit-tree", tree, "-p", candidate.base_sha, "-p", candidate.source_sha,
-                             *options, "-F", "-", data=b"Merge approved Unity task\n")
+        message = task_commit_message(task, "合入") or "Merge approved Unity task"
+        sha = workspace.text(ctx, *UTF8_COMMIT, "commit-tree", tree, "-p", candidate.base_sha, "-p", candidate.source_sha,
+                             *options, "-F", "-", data=(message + "\n").encode("utf-8"))
         candidate = replace(candidate, commit_sha=sha, tree_sha=tree, index_entries=(), outside_fingerprints=(),
                             task_branch=None, remote_identity=None)
         self._assert_candidate_identity(ctx, candidate)
