@@ -14,6 +14,7 @@ from uuid import uuid4
 from artifacts import RunContext, log_page, redact_text, safe_child
 from codex_executor import IMPLEMENT_RULES, REVIEW_RULES, STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
+from git_naming import legacy_task_branch, task_git_names, valid_task_branch
 from git_workspace import GitWorkspace
 from pool_scheduler import PoolScheduler, RequestConflict
 from process_runner import ProcessRunner, StageError
@@ -376,7 +377,7 @@ class DevelopmentWorker:
             "commit_sha": None, "pushed": False, "cancel_requested": False,
         }
         if task.get("workflow_mode") == "staged-feature":
-            task.update(implementation_attempt=0, verification=None)
+            task.update(implementation_attempt=0, verification=None, git_naming_version=1)
         return task
 
     @staticmethod
@@ -885,6 +886,7 @@ class DevelopmentWorker:
                                 stage_result=task["delivery"], exit_code=0)
                 task.update(lease=False, released_at=timestamp)
             if action == "clarify" and not error:
+                task.pop("pending_git_clarification", None)
                 task.update(status="pending", current_stage="clarified", clarification=result,
                             failure_kind=None, error_message=None, exit_code=0)
             if action == "plan" and not error:
@@ -955,7 +957,7 @@ class DevelopmentWorker:
     def stage_prepare(self, ctx):
         ctx.workspace.unity.validate()
         task = ctx.task
-        branch = "ai/task-" + task["task_id"].replace("-", "")
+        branch = legacy_task_branch(task["task_id"])
         prepared = ctx.workspace.git.prepare(ctx, branch)
         ctx.save(**prepared)
         return {"base_commit": prepared["base_commit"], "task_branch": branch}
@@ -964,7 +966,23 @@ class DevelopmentWorker:
         ctx.save(status="clarifying", current_stage="clarify", finished_at=None)
         if not ctx.task["base_commit"]:
             self.stage_prepare(ctx)
-        clarification = self.clean_output(clarify_requirements(ctx))
+        task_id = ctx.task["task_id"]
+        named = ctx.task.get("git_naming_version") == 1
+        clarification = ctx.task.get("pending_git_clarification")
+        if clarification is None:
+            clarification = self.clean_output(clarify_requirements(ctx))
+            title, slug = clarification.pop("git_title"), clarification.pop("git_slug")
+            if named:
+                requirement = self.clean_output(ctx.task["requirement"])
+                title, branch = task_git_names(task_id, requirement, title, slug)
+                clarification.update(git_title=title, git_branch=branch)
+                ctx.save(pending_git_clarification=clarification)
+        if named:
+            branch = clarification["git_branch"]
+            if not valid_task_branch(branch, task_id):
+                raise StageError("workspace_changed", "Recorded task branch does not match its task")
+            ctx.workspace.git.rename_task_branch(ctx, legacy_task_branch(task_id), branch, ctx.task["base_commit"])
+            ctx.save(task_branch=branch)
         path = ctx.artifact("unity-clarification", ".json", "clarification")
         path.write_text(json.dumps(clarification, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return clarification

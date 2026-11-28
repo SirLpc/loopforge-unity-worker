@@ -9,6 +9,7 @@ from hashlib import file_digest, sha256
 from pathlib import PurePosixPath
 from uuid import uuid4
 
+from git_naming import legacy_task_branch, matches_task_branch
 from git_workspace import SHA, GitWorkspace
 from process_runner import StageError
 
@@ -334,10 +335,9 @@ class DirectMergeGit:
 
     @staticmethod
     def _pin_ref(task):
-        branch = task["task_branch"]
-        if not re.fullmatch(r"ai/task-[0-9a-f]{32}", branch):
+        if not matches_task_branch(task):
             raise StageError("unsafe_change", "The merge requires a generated task branch")
-        return "refs/unity-worker/direct-merge/" + branch.rsplit("/", 1)[1]
+        return "refs/unity-worker/direct-merge/" + legacy_task_branch(task["task_id"]).split("/", 1)[1]
 
     def _current_branch(self, ctx):
         return self.workspace.text(ctx, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
@@ -514,9 +514,10 @@ class DirectMergeGit:
 
     def _task_for_candidate(self, ctx, candidate):
         # The transient conflict candidate belongs to the task that set the base pin.
-        if not candidate.task_branch or not candidate.remote_identity:
+        task = ctx.task
+        if (not candidate.task_branch or not candidate.remote_identity
+                or candidate.task_branch != task["task_branch"] or candidate.remote_identity != task["remote_identity"]):
             raise StageError("workspace_changed", "The in-progress candidate requires its Worker task")
-        task = {"task_branch": candidate.task_branch, "remote_identity": candidate.remote_identity}
         if self.workspace.text(ctx, "rev-parse", "--verify", self._pin_ref(task)) != candidate.base_sha:
             raise StageError("workspace_changed", "The in-progress merge does not match the Worker operation")
         return task

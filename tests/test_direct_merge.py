@@ -10,6 +10,7 @@ import test_workspace
 
 
 git = test_workspace.git
+TASK_ID = "11111111-1111-1111-1111-111111111111"
 TASK_BRANCH = "ai/task-" + "1" * 32
 SCRIPT = "Assets/物品 代码.cs"
 META = b"guid: " + b"a" * 32 + b"\n"
@@ -41,6 +42,8 @@ class DirectMergeTests(unittest.TestCase):
         author = root / "author"
         git(root, "clone", str(remote), str(author))
         task = workspace.prepare(ctx, TASK_BRANCH)
+        task["task_id"] = TASK_ID
+        ctx.task = task
         return workspace, ctx, remote, checkout, author, task
 
     def publish(self, checkout, branch, *, staged=False):
@@ -53,6 +56,26 @@ class DirectMergeTests(unittest.TestCase):
     def assert_remote_refs(self, remote, base, source):
         self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), base)
         self.assertEqual(git(remote, "rev-parse", f"refs/heads/{TASK_BRANCH}"), source)
+
+    def test_semantic_branch_uses_task_identity_for_the_merge_pin(self):
+        from direct_merge import DirectMergeGit
+
+        with test_directory() as root:
+            workspace, ctx, _, checkout, _, task = self.repository(root)
+            branch = "ai/task-fix-pause-menu-focus-" + "1" * 32
+            alternate = "ai/task-similar-change-" + "1" * 32
+            git(checkout, "branch", "-m", "--", branch)
+            task.update(task_branch=branch, clarification={"git_branch": branch})
+            for bad in (alternate, "ai/task-fix-pause-menu-focus-" + "2" * 32):
+                with self.subTest(branch=bad), self.assertRaises(StageError):
+                    workspace.assert_task_push_target(ctx, {**task, "task_branch": bad})
+            write(checkout, "hello.txt", b"readable branch source\n")
+            source = self.publish(checkout, branch)
+            merge = DirectMergeGit(workspace)
+            base = merge.read_target(ctx, task)
+            candidate = merge.begin(ctx, task, source, base)
+            self.assertEqual(git(checkout, "rev-parse", "refs/unity-worker/direct-merge/task-" + "1" * 32),
+                             candidate.commit_sha)
 
     def test_clean_candidate_preserves_both_parents_and_source_ref(self):
         with test_directory() as root:

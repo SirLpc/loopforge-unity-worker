@@ -1,10 +1,12 @@
 """Unity Worker task references shared by the Worker and LoopForge relay."""
 
 import re
+from unicodedata import category, normalize
 
 
 TASK_BRANCH_PREFIX = "ai/task-"
 MAX_BRANCH_SLUG = 48
+MAX_TASK_TITLE = 60
 BRANCH_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TASK_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -21,3 +23,29 @@ def valid_task_branch(branch: object, task_id: object) -> bool:
     name, separator, suffix = branch.removeprefix(TASK_BRANCH_PREFIX).rpartition("-")
     return (branch.startswith(TASK_BRANCH_PREFIX) and separator == "-" and suffix == task_id.replace("-", "")
             and len(name) <= MAX_BRANCH_SLUG and BRANCH_SLUG.fullmatch(name) is not None)
+
+
+def matches_task_branch(task: dict) -> bool:
+    task_id, branch = task.get("task_id"), task.get("task_branch")
+    if not valid_task_branch(branch, task_id):
+        return False
+    clarification = task.get("clarification") or {}
+    return branch == clarification.get("git_branch", legacy_task_branch(task_id))
+
+
+def _clean_title(value: str) -> str:
+    visible = "".join(char for char in value if char.isspace() or not category(char).startswith("C"))
+    title = " ".join(visible.split()).strip(" #`*_~>-\u3000")[:MAX_TASK_TITLE].rstrip()
+    return title if any(char.isalnum() for char in title) else ""
+
+
+def task_git_names(task_id: str, requirement: str, title: str, slug: str) -> tuple[str, str]:
+    title = _clean_title(title) or next(filter(None, map(_clean_title, requirement.splitlines())), "")
+    slug = slug.strip().lower()
+    if not BRANCH_SLUG.fullmatch(slug):
+        from pypinyin import lazy_pinyin
+
+        words = "-".join(lazy_pinyin(normalize("NFKD", title))).lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", words).strip("-")
+    slug = slug[:MAX_BRANCH_SLUG].rstrip("-") or "unity-change"
+    return title or "Unity 任务", f"{TASK_BRANCH_PREFIX}{slug}-{task_id.replace('-', '')}"

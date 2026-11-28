@@ -250,6 +250,7 @@ class WorkspaceTests(unittest.TestCase):
             git(project, "push", "origin", "main")
             branch = "ai/task-" + "1" * 32
             task = workspace.prepare(ctx, branch)
+            task["task_id"] = "11111111-1111-1111-1111-111111111111"
             self.assertTrue(task["lfs"])
             self.assertTrue((project / ".git/lfs/objects").is_dir())
             self.assertEqual((project / "Large.asset").read_bytes(), payload)

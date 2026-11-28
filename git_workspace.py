@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from git_naming import matches_task_branch
 from process_runner import StageError
 from unity_executor import assert_unity_closed
 from worker_config import PROJECT_VERSION, system_env
@@ -455,6 +456,18 @@ class GitWorkspace:
         if branch != task["task_branch"] or head != commit:
             raise StageError("workspace_changed", "The task branch or its HEAD changed outside the Worker")
 
+    def rename_task_branch(self, ctx, source: str, destination: str, base: str) -> None:
+        self.clean(ctx)
+        current = self.text(ctx, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
+        if current not in {source, destination} or self.text(ctx, "rev-parse", "HEAD") != base:
+            raise StageError("workspace_changed", "The task branch or its HEAD changed before naming")
+        other = destination if current == source else source
+        if self.git(ctx, "show-ref", "--verify", "--quiet", f"refs/heads/{other}", allowed=(0, 1))[0] == 0:
+            raise StageError("workspace_changed", "Both the temporary and final task branch already exist")
+        if current == source:
+            self.git(ctx, "branch", "-m", "--", destination)
+            self.checkout_is(ctx, {"task_branch": destination}, base)
+
     def snapshot(self, ctx, task, *, check_meta=False):
         self.checkout_is(ctx, task, task["base_commit"])
         self.assert_submodules_clean(ctx)
@@ -623,7 +636,7 @@ class GitWorkspace:
 
     def assert_task_push_target(self, ctx, task):
         branch = task["task_branch"]
-        if (not re.fullmatch(r"ai/task-[0-9a-f]{32}", branch)
+        if (not matches_task_branch(task)
                 or branch.casefold() in PROTECTED | {self.cfg.base_branch.casefold()}):
             raise StageError("unsafe_change", "Only the generated task branch can be pushed")
         if self.remote_identity(ctx) != task["remote_identity"]:

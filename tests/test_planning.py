@@ -303,6 +303,90 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(planned['planning']['source_evidence'][0], {'path': 'hello.txt', 'line': 1, 'excerpt': 'old'})
         self.assertEqual(self.action(task_id, 'implement').status_code, 409)
 
+    def test_staged_clarification_freezes_readable_branch_before_planning(self):
+        original = self.agent.clarify
+
+        def clarify(ctx, briefing):
+            return {**original(ctx, briefing), 'git_title': '修复暂停菜单焦点', 'git_slug': 'fix-pause-menu-focus'}
+
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        with patch.object(self.agent, 'clarify', side_effect=clarify):
+            job = self.wait(self.action(task_id, 'clarify'))
+        self.assertEqual(job['status'], 'succeeded', job)
+        task = self.task(task_id)
+        branch = 'ai/task-fix-pause-menu-focus-' + task_id.replace('-', '')
+        self.assertEqual(task['clarification']['git_branch'], branch)
+        self.assertEqual(task['clarification']['git_title'], '修复暂停菜单焦点')
+        self.assertEqual(task['task_branch'], branch)
+        self.assertEqual(git(self.project, 'branch', '--show-current'), branch)
+        self.assertEqual(task['base_commit'], git(self.project, 'rev-parse', 'HEAD'))
+
+    def test_staged_clarification_reuses_the_same_branch_after_rename_interruption(self):
+        from git_workspace import GitWorkspace
+
+        original = GitWorkspace.git
+        for after_rename in (False, True):
+            with self.subTest(after_rename=after_rename):
+                task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+
+                def interrupt(workspace, ctx, *args, **kwargs):
+                    if args[:2] == ('branch', '-m'):
+                        if after_rename:
+                            original(workspace, ctx, *args, **kwargs)
+                        raise StageError('git_failed', 'Interrupted around branch rename')
+                    return original(workspace, ctx, *args, **kwargs)
+
+                with patch.object(GitWorkspace, 'git', interrupt):
+                    failed = self.wait(self.action(task_id, 'clarify'))
+                self.assertEqual(failed['failure_kind'], 'git_failed', failed)
+                self.assertEqual(self.action(task_id, 'plan').status_code, 409)
+                base = git(self.project, 'rev-parse', 'HEAD')
+                with patch.object(self.agent, 'clarify', side_effect=AssertionError('Already clarified')):
+                    job = self.wait(self.action(task_id, 'clarify'))
+                self.assertEqual(job['status'], 'succeeded', job)
+                branch = 'ai/task-change-the-greeting-' + task_id.replace('-', '')
+                self.assertEqual(self.task(task_id)['task_branch'], branch)
+                self.assertEqual(git(self.project, 'branch', '--show-current'), branch)
+                self.assertEqual(git(self.project, 'rev-parse', 'HEAD'), base)
+                self.assertEqual(self.action(task_id, 'cancel').status_code, 202)
+                self.assertEqual(self.wait(self.action(task_id, 'release'))['status'], 'succeeded')
+
+    def test_staged_clarification_preserves_a_conflicting_local_branch(self):
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        branch = 'ai/task-change-the-greeting-' + task_id.replace('-', '')
+        git(self.project, 'branch', branch, 'HEAD')
+        before = git(self.project, 'rev-parse', branch)
+        job = self.wait(self.action(task_id, 'clarify'))
+        self.assertEqual(job['failure_kind'], 'workspace_changed', job)
+        self.assertEqual(git(self.project, 'rev-parse', branch), before)
+        self.assertEqual(git(self.project, 'branch', '--show-current'), 'ai/task-' + task_id.replace('-', ''))
+
+    def test_existing_staged_task_keeps_its_legacy_branch(self):
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        store = self.client.app.state.worker.store
+        with store.connect(write=True) as db:
+            task = store.task(db, task_id)
+            task.pop('git_naming_version', None)
+            store.save_task(db, task)
+        self.assertEqual(self.wait(self.action(task_id, 'clarify'))['status'], 'succeeded')
+        task = self.task(task_id)
+        self.assertNotIn('git_branch', task['clarification'])
+        self.assertEqual(task['task_branch'], 'ai/task-' + task_id.replace('-', ''))
+
+    def test_worker_redacts_known_credentials_before_creating_git_names(self):
+        original = self.agent.clarify
+
+        def clarify(ctx, briefing):
+            return {**original(ctx, briefing), 'git_title': '修复菜单 ' + TOKEN, 'git_slug': TOKEN}
+
+        task_id = self.create(workflow_mode='staged-feature', workflow_project_id='game')
+        with patch.object(self.agent, 'clarify', side_effect=clarify):
+            self.assertEqual(self.wait(self.action(task_id, 'clarify'))['status'], 'succeeded')
+        task = self.task(task_id)
+        self.assertNotIn(TOKEN, task['clarification']['git_title'])
+        self.assertNotIn(TOKEN.lower(), task['task_branch'])
+        self.assertTrue(task['task_branch'].startswith('ai/task-xiu-fu-cai-dan-'))
+
     def test_staged_plan_freeze_rejects_stale_workspace_and_plan(self):
         task_id = self.create(workflow_mode='staged-feature', workflow_project_id='Game_Project-1')
         self.assertEqual(self.wait(self.action(task_id, 'clarify'))['status'], 'succeeded')
