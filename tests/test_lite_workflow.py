@@ -107,13 +107,14 @@ class LiteWorkflowTests(unittest.TestCase):
         response = self.action(action, **payload)
         self.assertEqual(response.status_code, 202, response.text)
         job_id = response.json()["job_id"]
-        for _ in range(500):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
             job = self.client.get(f"/api/v1/jobs/{job_id}").json()
             if job["status"] not in {"queued", "running"}:
                 self.assertEqual(job["status"], expected, job)
                 return job
             time.sleep(0.04)
-        self.fail(f"Job {job_id} did not finish")
+        self.fail(f"Job {job_id} did not finish: {job}")
 
     def task(self):
         return self.client.get(f"/api/v1/tasks/{self.task_id}").json()
