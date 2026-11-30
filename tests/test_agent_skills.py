@@ -1,0 +1,112 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from codex_executor import CodexExecutor
+from process_runner import StageError
+
+
+class DevelopmentSkillsTests(unittest.TestCase):
+    def test_restored_skill_files_allow_the_same_implementation_to_retry(self):
+        from development import DevelopmentWorker, REWORK_RETRYABLE
+
+        worker = object.__new__(DevelopmentWorker)
+        task = {"workflow_mode": "staged-feature", "status": "failed",
+                "current_stage": "implement", "failure_kind": "skills_unavailable"}
+        self.assertEqual(worker.next_stage(task), "implement")
+        self.assertIn("skills_unavailable", REWORK_RETRYABLE)
+
+    def test_configured_superpowers_instructions_reach_codex_stdin(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            skills = root / "pinned" / "skills"
+            files = {
+                "test-driven-development/SKILL.md": "TDD fixture instructions",
+                "test-driven-development/writing-good-tests.md": "Testing reference fixture",
+                "verification-before-completion/SKILL.md": "Verification fixture instructions",
+            }
+            for name, content in files.items():
+                path = skills / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            worker = CodexExecutor(SimpleNamespace(
+                codex_exe=str(root / "codex.exe"), codex_home=root / "codex-home",
+                codex_sandbox="mxc", project=root / "checkout", codex_timeout=30,
+                superpowers_skills=skills,
+            ))
+            stdout = root / "stdout"
+            stdout.write_text('{"type":"thread.started","thread_id":"development-1"}\n', encoding="utf-8")
+            ctx = SimpleNamespace(prefix=lambda label: root / label, run=Mock())
+
+            def run(argv, label, **kwargs):
+                output = Path(argv[argv.index("--output-last-message") + 1])
+                output.write_text(
+                    '{"success":true,"summary":"implemented","changed_files":[],"implementation_notes":[],"known_issues":[]}',
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(exit_code=0, stdout=stdout)
+
+            ctx.run.side_effect = run
+            with patch.object(worker, "capabilities", return_value="--json"), patch.object(worker, "verify_sandbox"):
+                result = worker.execute(ctx, "approved plan", superpowers=True)
+                for content in (*files.values(), "approved plan"):
+                    self.assertIn(content, ctx.run.call_args.kwargs["data"].decode())
+                self.assertEqual(result["superpowers"]["source"], "pinned")
+                self.assertEqual(len(result["superpowers"]["files"]), 3)
+                (skills / "verification-before-completion" / "SKILL.md").unlink()
+                ctx.run.reset_mock()
+                with self.assertRaisesRegex(StageError, "Superpowers"):
+                    worker.execute(ctx, "approved plan", superpowers=True)
+                ctx.run.assert_not_called()
+                plain = worker.execute(ctx, "delivery conflict")
+                self.assertNotIn("superpowers", plain)
+                self.assertEqual(ctx.run.call_args.kwargs["data"], b"delivery conflict")
+
+
+class OCRTests(unittest.TestCase):
+    def test_delegate_uses_the_frozen_revision_and_records_exclusions(self):
+        from review_ocr import collect_ocr_evidence, validate_ocr_coverage
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            base, commit, tree = "a" * 40, "b" * 40, "c" * 40
+            paths = [{"path": "A.cs", "status": "M"}, {"path": "A.cs.meta", "status": "M"}]
+            preview = {
+                "schema_version": 1, "mode": "range", "from": base, "to": commit, "merge_base": base,
+                "reviewable_files": [{"path": "A.cs", "status": "M"}],
+                "excluded_files": [{"path": "A.cs.meta", "status": "M", "reason": "rules"}],
+            }
+            git = Mock(root=root / "repo")
+            git.text.side_effect = [tree, base, "", "100644 blob " + "d" * 40, "100644 blob " + "e" * 40]
+            git.git.side_effect = [(0, b'{"rules":[{"path":"**/*.cs","rule":"docs/review.md"}]}'),
+                                   (0, b"Check the baseline fixture rule.")]
+            ctx = SimpleNamespace(task={"base_commit": base}, workspace=SimpleNamespace(git=git),
+                                  settings=SimpleNamespace(ocr_exe=str(root / "opencodereview.exe"), git_timeout=30),
+                                  directory=root, run=Mock())
+            responses = iter(["open-code-review v1.13.12", json.dumps(preview),
+                              json.dumps({"schema_version": 1, "groups": []})])
+
+            def run(argv, label, **kwargs):
+                self.assertNotEqual(kwargs["cwd"], git.root)
+                self.assertEqual(kwargs["env"]["GIT_DIR"], str(git.root / ".git"))
+                self.assertEqual(kwargs["env"]["GIT_WORK_TREE"], str(kwargs["cwd"]))
+                self.assertEqual((kwargs["cwd"] / "docs/review.md").read_bytes(), b"Check the baseline fixture rule.")
+                stdout = root / label
+                stdout.write_text(next(responses), encoding="utf-8")
+                return SimpleNamespace(exit_code=0, stdout=stdout)
+
+            ctx.run.side_effect = run
+            evidence = collect_ocr_evidence(ctx, SimpleNamespace(tree=tree, changes=paths), commit)
+            self.assertEqual(git.text.call_args_list[0].args, (ctx, "rev-parse", "--verify", commit + "^{tree}"))
+            rule = ctx.run.call_args.args[0]
+            self.assertEqual(rule[-2:], ["--", "A.cs"])
+            self.assertEqual(rule[rule.index("--from") + 1], base)
+            self.assertEqual(rule[rule.index("--to") + 1], commit)
+            self.assertEqual(evidence["excluded_files"], preview["excluded_files"])
+            self.assertEqual(evidence["revision"], tree)
+            with self.assertRaisesRegex(StageError, "coverage"):
+                validate_ocr_coverage(evidence, [], verdict="pass")
+            self.assertEqual(validate_ocr_coverage(evidence, ["A.cs"], verdict="pass"), ["A.cs"])

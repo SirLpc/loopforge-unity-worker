@@ -1,5 +1,6 @@
 """Codex implementation, read-only planning, and independent review sessions."""
 
+import hashlib
 import json
 import os
 import re
@@ -48,8 +49,13 @@ class ReviewResult(StructuredOutput):
         return self
 
 
+class OCRReviewResult(ReviewResult):
+    reviewed_files: list[str]
+
+
 class AgentExecutor(Protocol):
-    def execute(self, ctx, prompt: str, *, review: bool = False) -> dict: ...
+    def execute(self, ctx, prompt: str, *, review: bool = False, ocr: bool = False,
+                superpowers: bool = False) -> dict: ...
 
     def clarify(self, ctx, briefing: dict) -> dict: ...
 
@@ -76,6 +82,31 @@ Their absence alone must not block this review or be reported as a defect. Recor
 checks in the summary without claiming they passed. Request changes for concrete defects in
 the implementation or test design, including missing coverage required by the approved plan.
 Use blocked if missing static evidence prevents a meaningful review of the change."""
+
+SUPERPOWERS_FILES = (
+    "test-driven-development/SKILL.md",
+    "test-driven-development/writing-good-tests.md",
+    "verification-before-completion/SKILL.md",
+)
+
+
+def development_skills(root):
+    sections, files = [], {}
+    for name in SUPERPOWERS_FILES:
+        path = root / name
+        try:
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError("Expected a regular file in the configured directory")
+            with path.open("rb") as source:
+                raw = source.read(65_537)
+            if not raw.strip() or len(raw) > 65_536:
+                raise ValueError("Invalid skill length")
+            content = raw.decode("utf-8")
+        except (OSError, ValueError) as error:
+            raise StageError("skills_unavailable", f"Cannot load configured Superpowers file {name}") from error
+        sections.append(f"## Superpowers / {name}\n\n{content}")
+        files[name] = hashlib.sha256(raw).hexdigest()
+    return "\n\n".join(sections), {"source": root.parent.name, "files": files}
 
 
 def session_id(path):
@@ -251,12 +282,22 @@ class CodexExecutor:
         prompt = PLANNING_RULES + "\n\nTask and baseline data:\n" + json.dumps(briefing, ensure_ascii=False)
         return self._execute(ctx, prompt, "plan", PlanResult)
 
-    def execute(self, ctx, prompt, *, review=False):
+    def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
         if review:
-            return self._execute(ctx, prompt, "review", ReviewResult)
-        return self._execute(ctx, prompt, "implement", ImplementationResult)
+            return self._execute(ctx, prompt, "review", OCRReviewResult if ocr else ReviewResult)
+        if not superpowers:
+            return self._execute(ctx, prompt, "implement", ImplementationResult)
+        instructions, evidence = development_skills(self.cfg.superpowers_skills)
+        prompt = (
+            "Apply the following operator-provided Superpowers skills while implementing the approved plan. "
+            "The Worker retains control of Git and Unity execution. Apply TDD and fresh verification where "
+            "the node permits execution, prepare the applicable Unity tests for the Worker, and report "
+            "pending checks accurately. Follow the Worker task and output contract for permitted operations.\n\n"
+            f"{instructions}\n\n# Worker task\n\n{prompt}"
+        )
+        return self._execute(ctx, prompt, "implement", ImplementationResult, superpowers=evidence)
 
-    def _execute(self, ctx, prompt, action, model):
+    def _execute(self, ctx, prompt, action, model, *, superpowers=None):
         env = self.environment()
         help_text = self.capabilities(ctx, env)
         review = action == "review"
@@ -286,6 +327,8 @@ class CodexExecutor:
         )
         identifier = session_id(process.stdout) if json_events else None
         metadata = {"session_id": identifier, "exit_code": process.exit_code}
+        if superpowers:
+            metadata["superpowers"] = superpowers
         if process.exit_code:
             raise StageError("review_blocked" if review else "agent_failed", "Codex exited unsuccessfully",
                              process.exit_code, metadata)

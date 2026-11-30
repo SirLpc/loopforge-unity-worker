@@ -20,6 +20,7 @@ from pool_scheduler import PoolScheduler, RequestConflict
 from process_runner import ProcessRunner, StageError
 from planning import assert_baseline, clarify_requirements, investigate
 from pull_requests import HostedPullRequests
+from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
 from worker_config import (
@@ -50,7 +51,7 @@ MERGE_RETRYABLE = {"git_failed", "timeout", "workspace_in_use", "license_failed"
                    "test_execution_failed", "push_failed", "recovered", "report_io_failed"}
 
 REWORK_RETRYABLE = {"git_failed", "timeout", "workspace_in_use", "dirty_workspace", "workspace_changed",
-                    "unsupported", "recovered", "report_io_failed"}
+                    "unsupported", "recovered", "report_io_failed", "skills_unavailable"}
 
 
 class TaskNotFound(Exception):
@@ -443,6 +444,8 @@ class DevelopmentWorker:
                 return "prepare"
             if stage == "fix" and task.get("rework_pending"):
                 return None
+            if stage in {"implement", "fix"} and failure == "skills_unavailable":
+                return stage
             if staged_feature and stage == "implement" and failure in {"git_failed", "timeout"}:
                 return "implement"
             if staged_feature and stage in {"compile", "review", "test"} and failure == "report_io_failed":
@@ -1016,7 +1019,9 @@ class DevelopmentWorker:
         if diagnostics:
             info["previous_failure"] = diagnostics
         try:
-            result = ctx.workspace.agent.execute(ctx, IMPLEMENT_RULES + "\n\n" + json.dumps(info, ensure_ascii=False))
+            options = {"superpowers": True} if getattr(ctx.settings, "superpowers_skills", None) else {}
+            result = ctx.workspace.agent.execute(
+                ctx, IMPLEMENT_RULES + "\n\n" + json.dumps(info, ensure_ascii=False), **options)
         except StageError as error:
             ctx.save(agent_session_id=error.result.get("session_id"))
             raise
@@ -1180,10 +1185,23 @@ class DevelopmentWorker:
         if staged_feature:
             rules += "\n\n" + STAGED_FEATURE_REVIEW_RULES
             inputs.update(review_phase="before_tests", test_selection=task.get("test_selection"))
-        review_input = ctx.artifact("review-input", ".json", "review_input")
-        review_input.write_text(json.dumps(inputs, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
-            review = ctx.workspace.agent.execute(ctx, rules + "\n\n" + json.dumps(inputs, ensure_ascii=False), review=True)
+            options = {"review": True}
+            if getattr(ctx.settings, "ocr_exe", None):
+                checkout = task["compile_report"].get("checkout") or {}
+                evidence = collect_ocr_evidence(ctx, snapshot, checkout.get("commit_sha"))
+                inputs["ocr"] = evidence
+                rules += "\n\n" + OCR_REVIEW_RULES
+                options["ocr"] = True
+            review_input = ctx.artifact("review-input", ".json", "review_input")
+            review_input.write_text(json.dumps(inputs, ensure_ascii=False, indent=2), encoding="utf-8")
+            review = ctx.workspace.agent.execute(ctx, rules + "\n\n" + json.dumps(inputs, ensure_ascii=False), **options)
+            if options.get("ocr"):
+                reviewed = validate_ocr_coverage(evidence, review.pop("reviewed_files"), verdict=review["verdict"])
+                review["ocr"] = {key: value for key, value in evidence.items() if key != "rules"}
+                review["ocr"]["reviewed_files"] = reviewed
+                review["ocr"]["missing_files"] = sorted(
+                    {entry["path"] for entry in evidence["reviewable_files"]} - set(reviewed))
         except StageError as error:
             ctx.save(review_result={"verdict": "blocked", "summary": str(error), "issues": [], **error.result})
             raise

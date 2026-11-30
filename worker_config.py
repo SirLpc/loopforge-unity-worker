@@ -97,6 +97,8 @@ class Settings:
     codex_home: Path | None = None
     codex_timeout: int = 1800
     codex_sandbox: str = "mxc"
+    superpowers_skills: Path | None = None
+    ocr_exe: str | None = None
     max_fixes: int = 3
     test_modes: tuple = ("editmode", "playmode")
     max_diff_bytes: int = 2_000_000
@@ -187,6 +189,15 @@ class Settings:
             codex_home = Path(codex_home).resolve(strict=not defer_paths)
             if codex_home.is_relative_to(checkout) or checkout.is_relative_to(codex_home):
                 raise ValueError("Use a separate worker Codex home outside the Unity project")
+        superpowers_skills = get("superpowers_skills", "UNITY_SUPERPOWERS_SKILLS")
+        if superpowers_skills:
+            skills_path = Path(superpowers_skills)
+            if not skills_path.is_absolute():
+                raise ValueError("Configure an absolute Superpowers skills directory")
+            superpowers_skills = skills_path.resolve(strict=True)
+            if not superpowers_skills.is_dir() or any(overlaps(superpowers_skills, target)
+                                                      for target in (checkout, logs)):
+                raise ValueError("Keep Superpowers skills outside the checkout and Worker state")
         def relative_paths(key):
             paths = config.get(key, [])
             if (not isinstance(paths, list) or any(
@@ -219,6 +230,8 @@ class Settings:
             init_submodules=str(submodules).lower() == "true",
             codex_exe=executable(get("codex_exe", "UNITY_CODEX_EXE"), required=False),
             codex_home=codex_home, codex_timeout=positive("codex_timeout", "UNITY_CODEX_TIMEOUT", 1800),
+            superpowers_skills=superpowers_skills or None,
+            ocr_exe=executable(get("ocr_exe", "UNITY_OCR_EXE"), required=False),
             codex_sandbox=sandbox, max_fixes=max_fixes, test_modes=tuple(modes),
             max_diff_bytes=positive("max_diff_bytes", "UNITY_MAX_DIFF_BYTES", 2_000_000),
             git_root=checkout, expected_remote_identity=config.get("remote_identity"), allowed_tracked_outputs=allowed_outputs, ignored_cache_paths=ignored_cache_paths,
@@ -341,7 +354,7 @@ def load_service_settings(*, config=None) -> ServiceSettings:
         if not isinstance(entries, list) or not entries:
             raise ValueError("Configure at least one slot for each pool")
         policy = {key: value for key, value in definition.items() if key not in ("slots", "pr")}
-        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home"}) & policy.keys():
+        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home", "superpowers_skills", "ocr_exe"}) & policy.keys():
             raise ValueError("Configure Codex and state at service level, and checkout paths per slot")
         pool_slots = []
         for entry in entries:

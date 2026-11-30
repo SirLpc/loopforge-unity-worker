@@ -3,6 +3,8 @@ logs = 'C:\UnityWorkerData\state'
 codex_exe = 'C:\Tools\codex\codex.exe'
 codex_home = 'C:\UnityWorkerData\codex-home'
 codex_sandbox = "mxc"
+# superpowers_skills = 'C:\UnityWorkerData\superpowers\7.0.1\skills'
+# ocr_exe = 'C:\Tools\open-code-review\opencodereview.exe'
 
 default_pool = "game"
 legacy_slot = "worker-01"

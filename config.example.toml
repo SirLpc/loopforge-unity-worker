@@ -21,6 +21,8 @@ init_submodules = false
 # codex_exe = 'D:\UnityWorkers\tools\codex\codex.exe'
 # All pools and slots of this Worker reuse this one login.
 # codex_home = 'D:\UnityWorkers\codex-home'
+# superpowers_skills = 'D:\UnityWorkers\tools\superpowers\7.0.1\skills'
+# ocr_exe = 'D:\UnityWorkers\tools\open-code-review\opencodereview.exe'
 codex_sandbox = 'mxc'
 codex_timeout = 1800
 max_fixes = 3

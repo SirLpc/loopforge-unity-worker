@@ -27,6 +27,10 @@ $env:UNITY_WORKER_APPROVAL_TOKEN = [System.Net.NetworkCredential]::new('', (Read
 
 Codex 配置使用 Windows 原生 codex.exe。npm 安装的 PowerShell 和 CMD 包装器可以用来查询版本，Worker 进程使用 vendor 目录内的可执行文件。将 UNITY_CODEX_HOME 或 codex_home 指到专用且已初始化的目录。用专用账号在该 CODEX_HOME 登录一次，或为服务注入专用 OPENAI_API_KEY / CODEX_API_KEY。该 Worker 的所有池和槽位共用这份登录，每个任务仍启动独立 Codex 会话。每次服务首次用到 Codex 时检测 --version、exec --help 和 sandbox --help。0.172.0 的 MXC 实现及审查权限探针已实测。默认使用 mxc，允许在管理员已预配的机器上选择 elevated。权限探针失败时任务会停止。
 
+在服务级配置 `superpowers_skills` 或 `UNITY_SUPERPOWERS_SKILLS`，可让开发节点加载固定版本的 Superpowers `skills` 目录。Worker 将测试驱动开发、测试参考和完成前验证的内容传入开发会话，并在实现报告中记录来源和文件 SHA-256。目录由操作员管理，放在 Git 检出和 Worker 状态之外。
+
+配置 `ocr_exe` 或 `UNITY_OCR_EXE` 后，独立评审节点使用原生 Windows Open Code Review CLI 的委托模式。使用 v1.11.1 或更高版本，如 npm 安装中平台专用包的 `opencodereview.exe`。Worker 对编译通过的 Git 树解析文件清单，项目评审规则取自任务基线。评审仍使用独立 Codex 会话及其登录。评审报告记录 OCR 版本、提交、文件覆盖和排除原因。
+
 Unity 位于仓库子目录时，`project` 指向 Unity 工程，`git_root` 指向独立 Git 检出根。为项目在首次启动前恢复其固定版本依赖。`ignored_cache_paths` 可登记 Git 已忽略的具体依赖缓存路径。`allowed_tracked_outputs` 可登记基础树中的具体历史产物，任务修改这些文件时会被阻断。
 
 配置 `[test_assemblies]` 后，每个开发任务必须提供 `test_selection`。键为 `editmode` 或 `playmode`，值为包含 `assembly` 和 `fixtures` 的列表。填写完整测试类名，由 Worker 生成程序集和测试筛选参数，并在 XML 中核对每个夹具实际运行。省略 `[test_assemblies]` 时沿用既有测试模式。
