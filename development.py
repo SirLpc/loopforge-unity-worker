@@ -1,5 +1,6 @@
 """Persist and execute the fixed Unity development stages under one worker lease."""
 
+import hashlib
 import json
 import logging
 import threading
@@ -12,13 +13,16 @@ from typing import get_args
 from uuid import uuid4
 
 from artifacts import RunContext, log_page, redact_text, safe_child
-from codex_executor import IMPLEMENT_RULES, REVIEW_RULES, STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor
+from codex_executor import (
+    IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
+    STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
+)
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
 from git_naming import legacy_task_branch, task_commit_message, task_git_names, valid_task_branch
-from git_workspace import GitWorkspace
+from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
 from process_runner import ProcessRunner, StageError
-from planning import assert_baseline, clarify_requirements, investigate
+from planning import assert_baseline, clarify_requirements, investigate, investigate_lite, validate_lite_test_selection
 from pull_requests import HostedPullRequests
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, now, signature
@@ -81,7 +85,7 @@ def freeze_plan(task):
     plan = task["planning"]
     task.update(status="pending", current_stage="plan_accepted", plan=plan["plan"],
                 acceptance_criteria=plan["acceptance_criteria"], approved_plan_digest=plan["plan_digest"])
-    if plan["test_selection"]:
+    if plan["test_selection"] or task.get("workflow_id"):
         task["test_selection"] = plan["test_selection"]
 
 
@@ -109,6 +113,7 @@ def stage_finalizes_with_job(task, action):
     return task.get("workflow_mode") == "staged-feature" and (
         (action == "rework" and stage == "fix") or (action in {"run", "test"} and stage == "test")
         or (action == stage and stage in {"compile", "review"})
+        or (task.get("workflow_id") and action == stage == "prepare")
     )
 
 
@@ -330,6 +335,11 @@ class DevelopmentWorker:
             capabilities = ["staged-feature", "staged-feature-checkpoints", "staged-feature-direct-merge"]
             if self.cfg.legacy.superpowers_skills and self.cfg.legacy.ponytail_skill:
                 capabilities.append("staged-feature-tdd")
+                configured = self.cfg.legacy
+                if (configured.ocr_exe and configured.ponytail_skill.is_file()
+                        and all((configured.superpowers_skills / name).is_file()
+                                for name in (*LITE_DESIGN_SKILL_FILES, *LITE_DEVELOPMENT_SKILL_FILES))):
+                    capabilities.append("staged-feature-lite")
         return {"worker_id": self.cfg.worker_id, "status": status, "task_id": current.get("task_id"),
                 "current_stage": current.get("current_stage"), **({"capabilities": capabilities} if capabilities else {})}
 
@@ -473,6 +483,7 @@ class DevelopmentWorker:
     def check_action(self, db, task, action, payload, *, after_job=None):
         status, stage = task["status"], task["current_stage"]
         staged_feature = task.get("workflow_mode") == "staged-feature"
+        lite = bool(task.get("workflow_id"))
         if self.stopping:
             raise RequestConflict("Worker is shutting down")
         active_job = self.store.active_job(db, task["task_id"])
@@ -493,12 +504,18 @@ class DevelopmentWorker:
                         and (status == "completed" or self.recovered_delivery_release(db, task))):
                     return
             raise RequestConflict("Resolve the direct delivery and restore the task checkout before release")
-        elif action == "clarify" and staged_feature:
+        elif lite and action == "prepare":
+            if status in {"pending", "failed"} and stage in {"created", "prepare"}:
+                if task["lease"] or task["slot_id"] is None:
+                    return
+        elif action == "clarify" and staged_feature and not lite:
             if (status in {"pending", "failed"} and stage in {"created", "clarify"}
                     and (task["lease"] or task["slot_id"] is None)):
                 return
         elif action == "plan" and task.get("planning_profile") and not task.get("approved_plan_digest"):
-            if staged_feature and not (task["lease"] and task.get("clarification")):
+            if lite and (not task["lease"] or not task.get("baseline") or stage not in {"prepared", "plan", "plan_ready"}):
+                raise RequestConflict("Pass the Unity baseline in the assigned task branch before planning")
+            if staged_feature and not lite and not (task["lease"] and task.get("clarification")):
                 raise RequestConflict("Clarify the requirement in the assigned workspace before planning")
             if (status in {"pending", "failed", "awaiting_plan_approval"}
                     and (task["lease"] or task["slot_id"] is None)):
@@ -568,7 +585,8 @@ class DevelopmentWorker:
             raise RequestConflict("Workflow delivery requires a staged feature")
         verification = task.get("verification") or {}
         expected = {
-            "project_id": task["workflow_project_id"], "workflow_id": task["workflow_project_id"] + "-feature",
+            "project_id": task["workflow_project_id"],
+            "workflow_id": task.get("workflow_id") or task["workflow_project_id"] + "-feature",
             "workflow_run_id": task["workflow_run_id"], "task_id": task["task_id"], "pool_id": task["pool_id"],
             "slot_id": task["slot_id"], "base_commit": task["base_commit"], "plan_digest": task.get("approved_plan_digest"),
             "revision": task["revision"], "implementation_attempt": task["implementation_attempt"],
@@ -845,7 +863,7 @@ class DevelopmentWorker:
                 if not preserve_task or kind == "recovery_required":
                     task.update(status=state, finished_at=timestamp, failure_kind=kind, error_message=message,
                                 stage_result=job["stage_result"], exit_code=error.exit_code)
-                if kind == "baseline_asset_metadata":
+                if kind == "baseline_asset_metadata" and not task.get("workflow_id"):
                     # The preflight runs before creating a task branch.
                     task.update(lease=False, released_at=timestamp)
                 if action == "commit" and kind in {"workspace_changed", "dirty_workspace", "unsafe_change", "asset_metadata"}:
@@ -872,7 +890,7 @@ class DevelopmentWorker:
                 freeze_plan(task)
             if not error and stage_finalizes_with_job(task, action):
                 running, finished = STAGES[task["current_stage"]]
-                status = "awaiting_approval" if finished == "reviewed" else running
+                status = {"reviewed": "awaiting_approval", "prepared": "pending"}.get(finished, running)
                 task.update(status=status, current_stage=finished, stage_result=result,
                             failure_kind=None, error_message=None, exit_code=0)
                 if finished == "tested":
@@ -930,12 +948,53 @@ class DevelopmentWorker:
         return result
 
     def stage_prepare(self, ctx):
+        if ctx.task.get("workflow_id"):
+            return self.prepare_lite(ctx)
         ctx.workspace.unity.validate()
         task = ctx.task
         branch = legacy_task_branch(task["task_id"])
         prepared = ctx.workspace.git.prepare(ctx, branch)
         ctx.save(**prepared)
         return {"base_commit": prepared["base_commit"], "task_branch": branch}
+
+    def adopt_phase_commit(self, ctx, key, snapshot=None, message=None, **evidence):
+        git, task = ctx.workspace.git, ctx.task
+        receipt = task.get(key)
+        if receipt is None:
+            commit = git.checkpoint_commit(ctx, snapshot, task_checkout(task), message)
+            receipt = {"commit_sha": commit, "tree": snapshot.tree, **evidence}
+            ctx.save(**{key: receipt})
+        git.adopt_checkpoint(ctx, {**ctx.task, "approved_revision": receipt["tree"]}, receipt["commit_sha"])
+        return receipt
+
+    def prepare_lite(self, ctx):
+        task, git = ctx.task, ctx.workspace.git
+        if not task["base_commit"]:
+            branch = legacy_task_branch(task["task_id"])
+            ctx.save(**git.prepare(ctx, branch, repair_baseline=True))
+        if task.get("baseline"):
+            assert_baseline(ctx)
+            return task["baseline"]
+        base = task["base_commit"]
+        receipt = task.get("baseline_checkpoint")
+        if receipt is None:
+            repaired = git.repair_baseline_asset_meta(ctx, base)
+            snapshot = git.snapshot(ctx, task, check_meta=True)
+            compiled = self.run_unity_for_revision(ctx, "compile", snapshot.tree)
+            if repaired:
+                receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint", snapshot,
+                                                 "fix: restore Unity baseline metadata",
+                                                 repaired_paths=repaired, compile=compiled)
+        else:
+            receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint")
+        prepared = receipt["commit_sha"] if receipt else base
+        git.assert_baseline_asset_meta(ctx, prepared)
+        result = {"base_commit": base, "prepared_commit": prepared, "task_branch": task["task_branch"],
+                  "repair_commit": prepared if receipt else None,
+                  "repaired_paths": receipt["repaired_paths"] if receipt else [],
+                  "compile": receipt["compile"] if receipt else compiled}
+        ctx.save(prepared_commit=prepared, working_commit=prepared, baseline=result)
+        return result
 
     def build_clarification(self, ctx):
         ctx.save(status="clarifying", current_stage="clarify", finished_at=None)
@@ -967,7 +1026,7 @@ class DevelopmentWorker:
         ctx.save(status="planning", current_stage="plan", finished_at=None)
         if not ctx.task["base_commit"]:
             self.stage_prepare(ctx)
-        plan = self.clean_output(investigate(ctx))
+        plan = self.build_lite_documents(ctx) if ctx.task.get("workflow_id") else self.clean_output(investigate(ctx))
         plan["plan_digest"] = signature({**plan, "task_id": ctx.task["task_id"],
                                          "slot_id": ctx.task["slot_id"], "base_commit": ctx.task["base_commit"],
                                          "plan_version": ctx.task["plan_version"]})
@@ -975,27 +1034,69 @@ class DevelopmentWorker:
         path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return plan
 
+    def build_lite_documents(self, ctx):
+        task, git = ctx.task, ctx.workspace.git
+        plan = task.get("lite_plan_draft")
+        if plan is None:
+            plan = self.clean_output(investigate_lite(ctx))
+            ctx.save(lite_plan_draft=plan)
+        stem = f"{task['created_at'][:10]}-unity-{task['task_id']}"
+        paths = {"spec": f"docs/superpowers/specs/{stem}-design.md", "plan": f"docs/superpowers/plans/{stem}.md"}
+        if task.get("plan_checkpoint") is None:
+            for name, path in paths.items():
+                git.check_path(path)
+                destination = git.root / path
+                content = (plan[name].strip() + "\n").encode("utf-8")
+                if destination.exists() and destination.read_bytes() != content:
+                    raise StageError("dirty_workspace", "An existing design document differs from this task")
+                if not destination.exists():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(content)
+            snapshot = git.snapshot(ctx, task)
+            if set(git.paths_between(ctx, task_checkout(task), snapshot.tree)) != set(paths.values()):
+                raise StageError("dirty_workspace", "The design commit must contain only this task's two documents")
+            receipt = self.adopt_phase_commit(ctx, "plan_checkpoint", snapshot, "docs: plan Unity feature")
+        else:
+            receipt = self.adopt_phase_commit(ctx, "plan_checkpoint")
+        commit = receipt["commit_sha"]
+        documents = {"commit_sha": commit}
+        plan = dict(plan)
+        for name, path in paths.items():
+            raw = git.git(ctx, "show", f"{commit}:{path}", limit=100_000)[1]
+            plan[name] = raw.decode("utf-8")
+            documents[name] = {"path": path, "sha256": hashlib.sha256(raw).hexdigest()}
+        ctx.save(working_commit=commit)
+        return {**plan, "documents": documents}
+
     @staticmethod
     def brief(task):
         briefing = {key: task[key] for key in ("requirement", "plan", "acceptance_criteria", "project_rules")}
         if scope := (task.get("planning") or {}).get("scope"):
             briefing["scope"] = scope
+        if task.get("workflow_id"):
+            briefing["manual_validation"] = task["planning"]["manual_validation"]
+            briefing["manual_reason"] = task["planning"]["manual_reason"]
+            briefing["spec"] = task["planning"]["spec"]
         return briefing
 
     def agent_implementation(self, ctx, diagnostics=None):
-        ctx.workspace.git.checkout_is(ctx, ctx.task, ctx.task["base_commit"])
+        git, task = ctx.workspace.git, ctx.task
+        git.checkout_is(ctx, task, task_checkout(task))
         ctx.save(**validation_reset(ctx.task), revision=None, agent_session_id=None)
         info = self.brief(ctx.task)
         if ctx.task.get("test_selection"):
             info["test_selection"] = ctx.task["test_selection"]
         if diagnostics:
             info["previous_failure"] = diagnostics
-        red = prepare_red(ctx, info, self.run_unity_for_revision) if ctx.task.get("workflow_mode") == "staged-feature" else None
+        require_red = task.get("workflow_mode") == "staged-feature" and (
+            not task.get("workflow_id") or task.get("test_selection"))
+        red = prepare_red(ctx, info, self.run_unity_for_revision) if require_red else None
         if red:
             info["verified_red"] = red
         try:
             options = {"superpowers": True} if (
-                getattr(ctx.settings, "superpowers_skills", None) or getattr(ctx.settings, "ponytail_skill", None)
+                task.get("workflow_id") or getattr(ctx.settings, "superpowers_skills", None)
+                or getattr(ctx.settings, "ponytail_skill", None)
             ) else {}
             if red and red.get("coverage_only"):
                 result = {"success": True, "summary": "Added regression coverage to the verified behavior", **red["skills"]}
@@ -1009,10 +1110,16 @@ class DevelopmentWorker:
             ctx.save(agent_session_id=error.result.get("session_id"))
             raise
         ctx.save(agent_session_id=result.get("session_id"))
-        snapshot = ctx.workspace.git.snapshot(ctx, ctx.task)
+        snapshot = git.snapshot(ctx, ctx.task)
         if red:
             assert_test_files_unchanged(ctx, snapshot.tree)
-        if not snapshot.changes:
+        if task.get("workflow_id"):
+            paths = git.paths_between(ctx, task_checkout(task), snapshot.tree)
+            if not require_red and any(path.lower().endswith((".cs", ".asmdef", ".asmref")) for path in paths):
+                raise StageError("plan_evidence_invalid", "Script or assembly changes require a Unity test scope")
+        else:
+            paths = snapshot.changes
+        if not paths:
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result={
             **result, "changed_files": [entry["path"] for entry in snapshot.changes],
@@ -1047,7 +1154,7 @@ class DevelopmentWorker:
         result = self.run_unity_for_revision(ctx, "compile", before.tree)
         result["revision"] = before.tree
         ctx.save(compile_report=result)
-        if publish:
+        if publish and not ctx.task.get("workflow_id"):
             ctx.workspace.git.check_meta(before.changes)
             result["checkout"] = self.publish_compile_checkpoint(ctx, before)
             ctx.save(compile_report=result)
@@ -1061,12 +1168,14 @@ class DevelopmentWorker:
             if checkpoint and not checkpoint["confirmed"]:
                 git.confirm_checkpoint(ctx, task, checkpoint)
                 ctx.save(compile_checkpoint={**checkpoint, "confirmed": True})
-            parent = checkpoint["commit_sha"] if checkpoint else task["base_commit"]
+            parent = checkpoint["commit_sha"] if checkpoint else task_checkout(task)
             message = (task_commit_message(task, "实现", attempt=attempt)
                        or f"Unity task {task['task_id']} implementation round {attempt + 1}")
             commit = git.checkpoint_commit(ctx, snapshot, parent, message)
             checkpoint = {"commit_sha": commit, "revision": snapshot.tree, "parent": parent,
                           "implementation_attempt": attempt, "confirmed": False}
+            if task.get("workflow_id"):
+                checkpoint["previous_remote"] = parent if task.get("compile_checkpoint") else ""
             ctx.save(compile_checkpoint=checkpoint)
         git.confirm_checkpoint(ctx, task, checkpoint)
         ctx.save(compile_checkpoint={**checkpoint, "confirmed": True})
@@ -1109,21 +1218,29 @@ class DevelopmentWorker:
     def stage_test(self, ctx):
         revision = ctx.task["compile_report"]["revision"]
         staged_feature = ctx.task.get("workflow_mode") == "staged-feature"
+        lite = bool(ctx.task.get("workflow_id"))
         self.assert_same_revision(ctx, revision)
         selection = ctx.task.get("test_selection")
-        if staged_feature and not selection:
+        if staged_feature and not lite and not selection:
             raise StageError("unsupported", "Staged features require an approved EditMode test scope")
         try:
-            validate_test_selection(selection, ctx.settings.test_assemblies)
+            if lite:
+                validate_lite_test_selection(selection, ctx.settings.test_assemblies,
+                                             ctx.task["planning"]["manual_validation"])
+            else:
+                validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:
             raise StageError("unsupported", str(error)) from error
         if staged_feature:
             if set(selection) - set(ctx.settings.test_modes):
                 raise StageError("unsupported", "An approved Unity test mode is disabled")
-            assert_test_files_unchanged(ctx, revision)
-        selected_modes = tuple(mode for mode in ctx.settings.test_modes if not selection or mode in selection)
-        reports = {mode: {"status": "not_run", "reason": "No approved scope for this mode" if selection
-                          else "Disabled in Worker configuration"}
+            if selection:
+                assert_test_files_unchanged(ctx, revision)
+        selected_modes = tuple(mode for mode in ctx.settings.test_modes
+                               if (not lite and not selection) or mode in (selection or {}))
+        skipped_reason = (ctx.task["planning"]["manual_validation"] if lite and not selection
+                          else "No approved scope for this mode" if selection else "Disabled in Worker configuration")
+        reports = {mode: {"status": "not_run", "reason": skipped_reason}
                    for mode in ("editmode", "playmode") if mode not in selected_modes}
         ctx.save(test_report=reports)
         for mode in selected_modes:
@@ -1153,6 +1270,12 @@ class DevelopmentWorker:
             ctx.save(test_report=reports)
 
         if ctx.task.get("publish_checkpoints"):
+            if lite:
+                snapshot = ctx.workspace.git.snapshot(ctx, ctx.task, check_meta=True)
+                if snapshot.tree != revision:
+                    raise StageError("workspace_changed", "The verified implementation changed before publication")
+                checkout = self.publish_compile_checkpoint(ctx, snapshot)
+                ctx.save(compile_report={**ctx.task["compile_report"], "checkout": checkout})
             self.verified_checkout(ctx, ctx.task["compile_report"]["checkout"])
         return reports
 
@@ -1182,6 +1305,8 @@ class DevelopmentWorker:
             inputs.update(test_selection=task.get("test_selection"), tdd_red=task.get("tdd_red"))
         try:
             options = {"review": True}
+            if task.get("workflow_id") and not getattr(ctx.settings, "ocr_exe", None):
+                raise StageError("review_blocked", "Configure Open Code Review Delegate for this workflow")
             if getattr(ctx.settings, "ocr_exe", None):
                 checkout = task["compile_report"].get("checkout") or {}
                 evidence = collect_ocr_evidence(ctx, snapshot, checkout.get("commit_sha"))
@@ -1261,10 +1386,15 @@ class DevelopmentWorker:
     def verify_merge(self, ctx, candidate):
         git = DirectMergeGit(ctx.workspace.git)
         selection = ctx.task.get("test_selection")
-        if not selection or selection != ctx.task["planning"].get("test_selection"):
+        lite = bool(ctx.task.get("workflow_id"))
+        if (not lite and not selection) or selection != ctx.task["planning"].get("test_selection"):
             raise StageError("verification_failed", "The approved test selection changed")
         try:
-            validate_test_selection(selection, ctx.settings.test_assemblies)
+            if lite:
+                validate_lite_test_selection(selection, ctx.settings.test_assemblies,
+                                             ctx.task["planning"]["manual_validation"])
+            else:
+                validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:
             raise StageError("verification_failed", str(error)) from error
         if set(selection) - set(ctx.settings.test_modes):

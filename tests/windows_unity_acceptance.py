@@ -25,7 +25,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compile-only", action="store_true")
     mode.add_argument("--direct-merge", action="store_true")
+    parser.add_argument("--feature-lite", action="store_true")
+    parser.add_argument("--ocr-exe", type=Path)
     args = parser.parse_args()
+    if args.feature_lite and (not args.direct_merge or not args.ocr_exe):
+        parser.error("--feature-lite requires --direct-merge and the installed --ocr-exe")
     exe = str(args.unity_exe.resolve(strict=True))
     version = unity_product_version(exe)
     if not version:
@@ -74,7 +78,7 @@ def main():
             for mode in MODES:
                 scope = {"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}
                 print("baseline", unity.run(ctx, mode.lower(), scope=scope), flush=True)
-            direct_merge_acceptance(root, settings)
+            direct_merge_acceptance(root, settings, args.ocr_exe, lite=args.feature_lite)
             return 0
         if not args.compile_only:
             for mode in ("editmode", "playmode"):
@@ -130,6 +134,14 @@ class MergeFixtureAgent:
                 "test_selection": {mode.lower(): [{"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}]
                                    for mode in MODES}}
 
+    def design_lite(self, ctx, briefing):
+        plan = self.plan(ctx, briefing)
+        return {**{key: plan[key] for key in ("requirement_summary", "acceptance_criteria",
+                                             "source_evidence", "test_selection")},
+                "spec": "# Feature value\n\nShow the new feature value in both modes.",
+                "plan": "# Implementation\n\nChange the Feature constant and run the two selected fixtures.",
+                "manual_validation": "", "manual_reason": "", "questions": []}
+
     def prepare_tdd_tests(self, ctx, prompt):
         value = int(ctx.task["requirement"].split()[-1])
         for mode in MODES:
@@ -144,7 +156,7 @@ class MergeFixtureAgent:
             for mode in MODES
         ]}
 
-    def execute(self, ctx, prompt, *, review=False):
+    def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
         project = ctx.settings.project
         value = int(ctx.task["requirement"].split()[-1])
         script = project / SCRIPT
@@ -152,8 +164,12 @@ class MergeFixtureAgent:
             candidate = '"merge_sha"' in prompt
             expected = sample(value, value if candidate else value - 1)
             check(script.read_text() == expected, "Review saw an unexpected fixture resolution")
-            return {"verdict": "pass", "summary": "Checked both constant values", "issues": [],
-                    "session_id": "candidate-review" if candidate else "implementation-review"}
+            result = {"verdict": "pass", "summary": "Checked both constant values", "issues": [],
+                      "session_id": "candidate-review" if candidate else "implementation-review"}
+            if ocr:
+                inputs = json.loads(prompt.rsplit("\n\n", 1)[1])
+                result["reviewed_files"] = [row["path"] for row in inputs["ocr"]["reviewable_files"]]
+            return result
         changed = [SCRIPT]
         if prompt.startswith("Resolve the listed C# content conflicts"):
             check("<<<<<<<" in script.read_text(), "Expected Git conflict markers")
@@ -188,7 +204,7 @@ def fixture_transport(checkout, remote, *args):
     return git(checkout, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", *args)
 
 
-def direct_merge_acceptance(root, unity):
+def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False):
     from fastapi.testclient import TestClient
     from test_workspace import git
     from worker import create_app
@@ -210,16 +226,17 @@ def direct_merge_acceptance(root, unity):
     identity = hashlib.sha256("\0".join([remote.as_posix()] * 2).encode()).hexdigest()
     settings = Settings(**vars(unity), logs=root / "logs", token=secrets.token_hex(32), git_exe=shutil.which("git"),
                         workflow_approval_key=secrets.token_hex(32), expected_remote_identity=identity, max_fixes=0,
-                        test_assemblies={mode.lower(): (f"Acceptance.{mode}",) for mode in MODES})
+                        test_assemblies={mode.lower(): (f"Acceptance.{mode}",) for mode in MODES},
+                        ocr_exe=str(ocr_exe.resolve(strict=True)) if ocr_exe else None)
     slot = SlotSettings("slot", "acceptance", True, settings)
     pool = PoolSettings("acceptance", identity, (slot,), direct_merge=True)
     app = create_app(ServiceSettings(pool.id, slot.id, {pool.id: pool}), agent=MergeFixtureAgent())
     with TestClient(app, headers={"Authorization": f"Bearer {settings.token}"}) as client:
         for value in (1, 2):
-            merge_case(client, settings, remote, author, value)
+            merge_case(client, settings, remote, author, value, lite=lite)
 
 
-def merge_case(client, settings, remote, author, value):
+def merge_case(client, settings, remote, author, value, *, lite=False):
     from artifacts import task_directory
     from test_workflow_approval import claims_for
     from test_workspace import git
@@ -233,7 +250,7 @@ def merge_case(client, settings, remote, author, value):
     task_id = post("/api/v1/planning-tasks", workflow_run_id="run-" + uuid4().hex, workflow_mode="staged-feature",
                    workflow_project_id="Acceptance", planning_profile="feature", pool_id="acceptance",
                    requirement=f"Set the feature value to {value}", publish_checkpoints=True,
-                   delivery_mode="direct-merge")["task_id"]
+                   delivery_mode="direct-merge", **({"workflow_id": "Acceptance-feature-lite"} if lite else {}))["task_id"]
     path = f"/api/v1/tasks/{task_id}"
     directory = task_directory(settings.logs, task_id)
 
@@ -257,9 +274,15 @@ def merge_case(client, settings, remote, author, value):
             time.sleep(1)
         raise TimeoutError(f"{action} job {job_id} exceeded its acceptance deadline")
 
-    stage("clarify")
+    stage("prepare" if lite else "clarify")
     stage("plan")
     planned = task()
+    if lite:
+        check(planned["baseline"]["compile"]["exit_code"] == 0, "Lite prepare did not compile the baseline")
+        docs = planned["planning"]["documents"]
+        for name in ("spec", "plan"):
+            check(hashlib.sha256(planned["planning"][name].encode()).hexdigest() == docs[name]["sha256"],
+                  "Lite documents do not agree with the commit evidence")
     stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
           plan_digest=planned["planning"]["plan_digest"])
     developed = stage("run")
@@ -277,6 +300,8 @@ def merge_case(client, settings, remote, author, value):
     stage("review")
     approved = task()
     claims = claims_for(approved)
+    if lite:
+        claims["workflow_id"] = "Acceptance-feature-lite"
     source = claims["commit_sha"]
     fixture_transport(author, remote, "pull", "--ff-only", "origin", "main")
     (author / SCRIPT).write_text(sample(value - 1, value), encoding="utf-8")

@@ -1,0 +1,152 @@
+import hashlib
+import os
+import secrets
+import sys
+import time
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from support import test_directory
+from test_mvp import TOKEN
+from test_workflow import FixtureRunner
+from test_workflow_approval import claims_for
+from test_workspace import git, repository
+from worker import create_app
+from worker_config import PoolSettings, ServiceSettings, Settings, SlotSettings
+from workflow_approval import sign_approval
+
+
+WORKFLOW = "game-feature-lite"
+
+
+class VisualAgent:
+    def design_lite(self, ctx, briefing):
+        return {
+            "requirement_summary": "Update the greeting artwork notes",
+            "spec": "# Greeting artwork\n\nUse the new greeting on the artwork.\n",
+            "plan": "# Artwork notes\n\nUpdate the source notes and inspect the written text.\n",
+            "acceptance_criteria": ["The artwork notes use the new greeting"],
+            "source_evidence": [{"path": "hello.txt", "line": 1, "excerpt": "old"}],
+            "test_selection": {"editmode": [], "playmode": []},
+            "manual_validation": "Inspect the greeting artwork visually.",
+            "manual_reason": "The change concerns the appearance of the greeting artwork.",
+            "questions": [],
+        }
+
+    def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
+        if review:
+            return {"verdict": "pass", "summary": "Artwork notes verified", "issues": [],
+                    "reviewed_files": [], "session_id": "review-lite"}
+        (ctx.settings.project / "hello.txt").write_text("new artwork greeting\n", encoding="utf-8")
+        return {"success": True, "summary": "Updated notes", "changed_files": ["hello.txt"],
+                "implementation_notes": [], "known_issues": [], "session_id": "implementation-lite"}
+
+
+class LiteWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(test_directory())
+        self.remote, self.project, self.logs = repository(self.root)
+        fetch = git(self.project, "remote", "get-url", "origin")
+        push = git(self.project, "remote", "get-url", "--push", "origin")
+        identity = hashlib.sha256((fetch + "\0" + push).encode()).hexdigest()
+        self.key = secrets.token_hex(32)
+        env = {"UNITY_EXE": sys.executable, "UNITY_PROJECT": str(self.project),
+               "UNITY_WORKER_LOGS": str(self.logs), "UNITY_WORKER_TOKEN": TOKEN}
+        self.enterContext(patch.dict(os.environ, env))
+        self.enterContext(patch("unity_executor.unity_product_version", return_value="2022.3.62f3"))
+        settings = replace(Settings.load(), expected_remote_identity=identity, workflow_approval_key=self.key,
+                           ocr_exe=sys.executable)
+        slot = SlotSettings("slot", "game", True, settings)
+        pool = PoolSettings("game", identity, (slot,), direct_merge=True)
+        app = create_app(ServiceSettings("game", "slot", {"game": pool}), runner=FixtureRunner(self.root),
+                         agent=VisualAgent())
+        self.client = self.enterContext(TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"}))
+        self.enterContext(patch("development.collect_ocr_evidence", return_value={
+            "mode": "delegation", "rules": [], "reviewable_files": [], "excluded_files": []}))
+
+    def create(self, **extra):
+        body = {"request_id": str(uuid4()), "workflow_run_id": "run-lite",
+                "workflow_project_id": "game", "workflow_mode": "staged-feature",
+                "workflow_id": WORKFLOW, "planning_profile": "feature", "pool_id": "game",
+                "publish_checkpoints": True, "delivery_mode": "direct-merge",
+                "requirement": "Update the greeting artwork notes", **extra}
+        return self.client.post("/api/v1/planning-tasks", json=body)
+
+    def action(self, action, **payload):
+        return self.client.post(f"/api/v1/tasks/{self.task_id}/{action}",
+                                json={"request_id": str(uuid4()), **payload})
+
+    def stage(self, action, **payload):
+        response = self.action(action, **payload)
+        self.assertEqual(response.status_code, 202, response.text)
+        job_id = response.json()["job_id"]
+        for _ in range(500):
+            job = self.client.get(f"/api/v1/jobs/{job_id}").json()
+            if job["status"] not in {"queued", "running"}:
+                self.assertEqual(job["status"], "succeeded", job)
+                return job
+            time.sleep(0.04)
+        self.fail(f"Job {job_id} did not finish")
+
+    def task(self):
+        return self.client.get(f"/api/v1/tasks/{self.task_id}").json()
+
+    def test_prepare_plan_candidate_and_approved_merge(self):
+        asset = self.project / "Assets/Icon.png"
+        asset.parent.mkdir()
+        asset.write_bytes(b"same fixture image")
+        meta = asset.with_suffix(".png.meta")
+        meta_contents = b"fileFormatVersion: 2\nguid: " + b"a" * 32 + b"\n"
+        meta.write_bytes(meta_contents)
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Track asset identity")
+        git(self.project, "rm", "Assets/Icon.png.meta")
+        git(self.project, "commit", "-m", "Baseline metadata regression")
+        git(self.project, "push", "origin", "main")
+        base = git(self.remote, "rev-parse", "main")
+
+        created = self.create()
+        self.assertEqual(created.status_code, 202, created.text)
+        self.task_id = created.json()["task_id"]
+        self.assertEqual(self.action("plan", feedback="").status_code, 409)
+
+        self.stage("prepare")
+        prepared = self.task()
+        self.assertEqual(prepared["base_commit"], base)
+        self.assertGreater(len(prepared["baseline"]["repaired_paths"]), 0)
+        self.assertEqual(git(self.project, "rev-parse", prepared["prepared_commit"] + "^"), base)
+        self.assertEqual(meta.read_bytes(), meta_contents)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), base)
+
+        self.stage("plan", feedback="")
+        plan = self.task()["planning"]
+        documents = plan["documents"]
+        plan_commit = documents["commit_sha"]
+        self.assertEqual(git(self.project, "rev-parse", plan_commit + "^"), prepared["prepared_commit"])
+        for name in ("spec", "plan"):
+            record = documents[name]
+            self.assertEqual(hashlib.sha256(plan[name].encode()).hexdigest(), record["sha256"])
+            self.assertEqual(git(self.project, "show", f"{plan_commit}:{record['path']}"), plan[name].strip())
+        self.stage("accept-plan", slot_id=prepared["slot_id"], base_commit=base, plan_digest=plan["plan_digest"])
+        self.stage("run")
+        verified = self.task()
+        source = verified["verification"]["checkout"]["commit_sha"]
+        self.assertEqual(git(self.remote, "rev-parse", source + "^"), plan_commit)
+        self.assertEqual(git(self.remote, "show", f"{source}:hello.txt"), "new artwork greeting")
+        self.stage("review")
+
+        claims = {**claims_for(self.task()), "delivery_mode": "direct-merge"}
+        self.assertEqual(self.action("workflow-deliver", approval=sign_approval(
+            claims, self.key, time.time())).status_code, 409)
+        proof = sign_approval({**claims, "workflow_id": WORKFLOW}, self.key, time.time())
+        self.stage("workflow-deliver", approval=proof)
+        self.stage("release")
+        self.assertFalse(self.task()["lease"])
+        self.assertEqual(git(self.remote, "show", "main:hello.txt"), "new artwork greeting")
+
+    def test_workflow_id_cannot_target_a_different_project(self):
+        self.assertEqual(self.create(workflow_id="other-feature-lite").status_code, 422)

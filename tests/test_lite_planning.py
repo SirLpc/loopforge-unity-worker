@@ -29,6 +29,7 @@ def response(excerpt="old"):
         "source_evidence": [{"path": "hello.txt", "line": 1, "excerpt": excerpt}],
         "test_selection": {"editmode": [], "playmode": [PLAYMODE]},
         "manual_validation": "",
+        "manual_reason": "",
         "questions": [],
     }
 
@@ -94,7 +95,7 @@ class LitePlanningTests(unittest.TestCase):
         self.agent.design_lite.return_value = {
             "requirement_summary": "", "spec": "", "plan": "", "acceptance_criteria": [],
             "source_evidence": [], "test_selection": {"editmode": [], "playmode": []},
-            "manual_validation": "", "questions": [question],
+            "manual_validation": "", "manual_reason": "", "questions": [question],
         }
         with self.assertRaises(StageError) as caught:
             planning.investigate_lite(self.ctx)
@@ -134,11 +135,17 @@ class LitePlanningTests(unittest.TestCase):
         self.agent.design_lite.return_value = {
             **response(), "test_selection": {"editmode": [], "playmode": []}, "manual_validation": reason,
         }
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+        self.agent.design_lite.return_value["manual_reason"] = "The fixture needs a visual judgment about the icon."
         result = planning.investigate_lite(self.ctx)
         self.assertEqual(result["test_selection"], {})
         self.assertEqual(result["manual_validation"], reason)
         with self.assertRaises(ValueError):
             planning.validate_lite_test_selection({}, ALLOWED, "  ")
+        with self.assertRaises(ValueError):
+            planning.validate_lite_test_selection({}, ALLOWED, "TBD")
 
 
 class LiteCodexSkillsTests(unittest.TestCase):

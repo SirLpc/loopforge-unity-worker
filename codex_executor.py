@@ -332,7 +332,7 @@ class CodexExecutor:
         return self._execute(ctx, prompt, "prepare-tdd-tests", RedTestPlan, skills=evidence)
 
     def development_prompt(self, ctx, prompt, *, required=False):
-        lite = getattr(ctx, "task", {}).get("workflow_id") == "unity-ai-development-feature-lite"
+        lite = bool(getattr(ctx, "task", {}).get("workflow_id"))
         root = getattr(self.cfg, "superpowers_skills", None)
         ponytail = getattr(self.cfg, "ponytail_skill", None)
         if lite or required:
@@ -349,13 +349,19 @@ class CodexExecutor:
             content, digest = read_development_skill(ponytail, "Ponytail skill")
             sections.append(f"## Ponytail (full)\n\n{content}")
             evidence["ponytail"] = {"name": "ponytail", "sha256": digest}
-        return "\n\n".join([
+        worker_controls = (
+            "The Worker runs the plan, tracks execution, verifies and stages the task. Do not create worktrees, "
+            "write process ledgers, dispatch other agents or ask for approvals. The dedicated review node "
+            "performs independent review, and the Worker runs tests and commits. Use the skills within this "
+            "division of responsibilities."
+        ) if lite else ""
+        return "\n\n".join(filter(None, [
             "Follow the configured development skills within the approved task and project rules. "
             "Use Ponytail to reuse existing code and keep the change small. "
             "The Worker manages Git and Unity. Complete every required TDD and verification step and report "
             "the results you observed. Follow the Worker task and structured output contract.",
-            *sections, "# Worker task", prompt,
-        ]), evidence
+            worker_controls, *sections, "# Worker task", prompt,
+        ])), evidence
 
     def _execute(self, ctx, prompt, action, model, *, skills=None):
         env = self.environment()

@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES
+from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES, task_checkout
 from process_runner import StageError
 from worker_config import validate_test_selection
 
@@ -70,6 +70,7 @@ class LitePlanResult(PlanModel):
     source_evidence: list[Citation] = Field(max_length=12)
     test_selection: TestModes
     manual_validation: str = Field(max_length=4000)
+    manual_reason: str = Field(max_length=2000)
     questions: list[ClarificationItem] = Field(max_length=20)
 
 
@@ -116,8 +117,9 @@ and the whole nonblank trimmed line at that position, from the prepared checkout
 Choose only configured test assemblies and literal fully qualified fixture classes. Each mode is
 a list of assembly/fixtures objects, with an empty list to omit that mode. Either mode can be selected
 on its own. For an asset or visual change without a suitable automated fixture, both modes may be
-empty if manual_validation explains why and gives reproducible acceptance checks after import and
-compile. Otherwise manual_validation can be empty. Reflect the selected validation in the plan.
+empty if manual_reason explains why an automated fixture is inapplicable and manual_validation gives
+reproducible acceptance checks after import and compile. Otherwise these can be empty.
+Reflect the selected validation in the plan.
 The Worker will run verification, write the Markdown files and manage Git.
 Return questions only for missing critical input that prevents an actionable plan after considering
 the source, baseline and feedback. In that case keep the other fields empty, including both mode
@@ -147,7 +149,7 @@ def validate_lite_test_selection(selection, allowed, manual_validation):
         raise ValueError("Provide test scopes and a manual validation string")
     if selection:
         validate_selected_scopes(selection, allowed, allow_playmode_only=True)
-    elif not manual_validation.strip():
+    elif manual_validation.strip().casefold().rstrip(".") in {"", "tbd", "n/a", "none", "待定", "无"}:
         raise ValueError("A compile-only plan requires reproducible manual validation")
 
 
@@ -161,9 +163,13 @@ def check_citations(ctx, citations, *, commit=None):
         if (path.is_absolute() or path.as_posix() != citation.path or any(c in citation.path for c in "\\:\0\r\n")
                 or not lowered or any(p == ".." or p == ".git" or p in SENSITIVE_DIRS or p.startswith(".env")
                                      for p in lowered) or path.suffix.casefold() in SECRET_SUFFIXES
-                or workspace.cache(citation.path) or workspace.output(citation.path)):
+                or workspace.cache(citation.path) or workspace.output(citation.path)
+                or citation.path in getattr(workspace, "allowed_tracked_outputs", ())):
             raise StageError("plan_evidence_invalid", "A planning citation refers to an unsupported path")
         if citation.path not in files:
+            entry = workspace.text(ctx, "--literal-pathspecs", "ls-tree", commit, "--", citation.path)
+            if not entry.startswith(("100644 blob ", "100755 blob ")):
+                raise StageError("plan_evidence_invalid", "A citation must name a regular source file")
             code, raw = workspace.git(ctx, "cat-file", "blob", f"{commit}:{citation.path}",
                                       allowed=(0, 128), limit=1_000_000)
             if code or b"\0" in raw:
@@ -175,7 +181,7 @@ def check_citations(ctx, citations, *, commit=None):
 
 
 def assert_baseline(ctx, *, commit=None):
-    ctx.workspace.git.checkout_is(ctx, ctx.task, commit or ctx.task["base_commit"])
+    ctx.workspace.git.checkout_is(ctx, ctx.task, commit or task_checkout(ctx.task))
     ctx.workspace.git.assert_clean(ctx)
 
 
@@ -250,7 +256,7 @@ def investigate(ctx):
 
 def investigate_lite(ctx):
     task = ctx.task
-    commit = task.get("working_commit") or task["base_commit"]
+    commit = task_checkout(task)
     assert_baseline(ctx, commit=commit)
     baseline = task["baseline"]
     allowed = ctx.settings.test_assemblies
@@ -271,6 +277,8 @@ def investigate_lite(ctx):
             raise ValueError("The design lacks required documents, acceptance criteria or source evidence")
         final_scopes = selection(value.test_selection)
         validate_lite_test_selection(final_scopes, allowed, value.manual_validation)
+        if not final_scopes and not value.manual_reason:
+            raise ValueError("A compile-only plan requires a reason for the manual scope")
     except ValueError as error:
         raise StageError("plan_evidence_invalid", "Planning output lacks valid documents, source evidence or test scopes") from error
     check_citations(ctx, value.source_evidence, commit=commit)

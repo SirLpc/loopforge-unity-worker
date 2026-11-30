@@ -24,6 +24,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 Criterion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000)]
 WorkflowRunId = Annotated[str, Field(pattern=r"^run-[A-Za-z0-9_-]{1,120}$")]
 WorkflowProjectId = Annotated[str, Field(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+WorkflowId = Annotated[str, Field(max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
 Action = Literal["clarify", "prepare", "implement", "compile", "test", "review", "fix", "run", "cancel", "release", "pr"]
 
 
@@ -68,6 +69,7 @@ class PlanningTaskRequest(OperationRequest):
     workflow_run_id: WorkflowRunId
     workflow_mode: Literal["staged-feature"] | None = None
     workflow_project_id: WorkflowProjectId | None = None
+    workflow_id: WorkflowId | None = None
     publish_checkpoints: Literal[True] | None = None
     delivery_mode: Literal["direct-merge"] | None = None
     requirement: Text
@@ -81,6 +83,11 @@ class PlanningTaskRequest(OperationRequest):
             raise ValueError("Direct merge requires tested commit checkpoints")
         if self.publish_checkpoints and (self.workflow_mode != "staged-feature" or self.planning_profile != "feature"):
             raise ValueError("Checkpoint publication requires a staged feature task")
+        if self.workflow_id is not None and (
+            self.workflow_mode != "staged-feature" or self.workflow_id != f"{self.workflow_project_id}-feature-lite"
+            or self.delivery_mode != "direct-merge"
+        ):
+            raise ValueError("The lite workflow requires its project and direct-merge checkpoints")
         return self
 
 
@@ -275,7 +282,7 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
         payload = payload_for(request)
         if payload["pool_id"] in (None, cfg.default_pool):
             del payload["pool_id"]
-        for field in ("workflow_mode", "workflow_project_id", "publish_checkpoints", "delivery_mode"):
+        for field in ("workflow_mode", "workflow_project_id", "workflow_id", "publish_checkpoints", "delivery_mode"):
             if payload[field] is None:
                 del payload[field]
         try:
