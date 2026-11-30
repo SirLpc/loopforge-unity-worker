@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from git_naming import legacy_task_branch
 from process_runner import StageError
@@ -192,6 +194,45 @@ class LiteGitTests(unittest.TestCase):
         self.assertEqual(error.exception.kind, "baseline_asset_metadata")
         self.assertIn("Assets/Icon.png.meta", str(error.exception))
         self.assertFalse((self.project / "Assets/Icon.png.meta").exists())
+
+    def test_malformed_history_still_provides_evidence_of_a_competing_guid(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        self.write("Assets/Icon.png.meta", metadata(OTHER_GUID).replace(b"guid: ", b"guid:  "))
+        self.commit_main("Assign a second GUID with bad formatting")
+        self.remove("Assets/Icon.png.meta")
+        commit = self.commit_main("Remove the conflicting metadata")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("multiple GUIDs", str(error.exception))
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_interrupted_write_keeps_the_baseline_metadata_available_for_retry(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        malformed = metadata(ORIGINAL_GUID).replace(b"guid: ", b"guid:  ")
+        self.write("Assets/Icon.png.meta", malformed)
+        commit = self.commit_main("Corrupt GUID spacing")
+        self.prepare(repair_baseline=True)
+        destination = self.project / "Assets/Icon.png.meta"
+        write_bytes = Path.write_bytes
+
+        def interrupt_write(path, content):
+            write_bytes(path, content[:10])
+            raise OSError("simulated interruption during metadata write")
+
+        with patch.object(Path, "write_bytes", interrupt_write):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                self.repair(commit)
+
+        self.assertEqual(destination.read_bytes(), malformed)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertEqual(self.repair(commit), ["Assets/Icon.png.meta"])
+        self.assertEqual(destination.read_bytes(), metadata(ORIGINAL_GUID))
 
     def test_blocks_reused_guid_without_writing_other_valid_repairs(self):
         self.seed_asset("Assets/First.png", THIRD_GUID)

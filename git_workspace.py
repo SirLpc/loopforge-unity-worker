@@ -418,6 +418,7 @@ class GitWorkspace:
                             "--no-renames", commit, "--", asset, path, limit=None)
         content = guid = None
         seen = set()
+        known_guids = set()
         for ancestor in history.splitlines():
             entries = self.tree_entries(ctx, ancestor, asset, path)
             if identity(entries.get(asset)) != current:
@@ -428,14 +429,16 @@ class GitWorkspace:
                 continue
             seen.add(oid)
             candidate = self.git(ctx, "cat-file", "blob", oid)[1]
-            fields = list(GUID_FIELD.finditer(candidate))
-            if b"\0" in candidate or len(fields) != 1 or not GUID.fullmatch(fields[0].group()):
+            if b"\0" in candidate:
                 continue
-            value = fields[0][1].strip()
-            if guid is not None and guid.lower() != value.lower():
+            fields = list(GUID_FIELD.finditer(candidate))
+            # A malformed record can still contradict the identity of a valid record.
+            for field in fields:
+                known_guids.update(GUID_VALUE.findall(field[1].lower()))
+            if len(known_guids) > 1:
                 raise baseline_meta_error(commit, path, "multiple GUIDs in the history of this asset")
-            if guid is None:
-                guid, content = value, candidate
+            if guid is None and len(fields) == 1 and GUID.fullmatch(fields[0].group()):
+                guid, content = fields[0][1].strip(), candidate
         if guid is None:
             raise baseline_meta_error(commit, path, "no valid metadata for the same asset in the first-parent history")
         return guid, content
@@ -513,9 +516,18 @@ class GitWorkspace:
         for path in sorted(missing - written):
             if (self.root / path).exists():
                 raise baseline_meta_error(commit, path, "the destination is already present in the checkout")
-        for path, content in proposals.items():
-            if path not in written:
-                (self.root / path).write_bytes(content)
+        if len(written) < len(proposals):
+            # Keep the scratch file on the checkout volume and outside Git status.
+            with TemporaryDirectory(prefix="unity-worker-meta-", dir=self.root / ".git") as scratch:
+                temp = Path(scratch) / "metadata"
+                for path, content in proposals.items():
+                    if path in written:
+                        continue
+                    destination = self.root / path
+                    temp.write_bytes(content)
+                    if path in invalid:
+                        temp.chmod(destination.stat().st_mode)
+                    temp.replace(destination)
         return list(proposals)
 
     def uses_lfs(self, ctx, revision):
