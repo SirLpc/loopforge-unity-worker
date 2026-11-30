@@ -1,16 +1,15 @@
 """Build and verify a disposable merge candidate in the resident Unity checkout."""
 
 import json
-import os
 import re
 import stat
 from dataclasses import dataclass, field, replace
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import PurePosixPath
 from uuid import uuid4
 
 from git_naming import legacy_task_branch, matches_task_branch, task_commit_message
-from git_workspace import SHA, UTF8_COMMIT, GitWorkspace
+from git_workspace import SHA, UTF8_COMMIT, GitWorkspace, IndexEntry
 from process_runner import StageError
 
 
@@ -19,14 +18,6 @@ CONFLICT_MARKERS = re.compile(
 )
 LFS_POINTER = re.compile(rb"^(?:\xef\xbb\xbf)?version https?://(?:git-lfs.github.com/spec/v1|hawser.github.com/spec/v1)(?:\r?\n|$)")
 MAX_CONFLICT_BYTES = 8_000_000
-
-
-@dataclass(frozen=True)
-class IndexEntry:
-    path: str
-    mode: str
-    blob: str
-    stage: int
 
 
 @dataclass(frozen=True)
@@ -113,7 +104,7 @@ class DirectMergeGit:
         candidate = MergeCandidate(source_sha, base_sha)
         self._assert_merge_state(ctx, candidate)
         if code:
-            entries = self._index_entries(ctx)
+            entries = self.workspace.index_entries(ctx)
             paths = tuple(sorted({entry.path for entry in entries if entry.stage}))
             if not paths:
                 raise StageError("merge_conflict", "Git did not produce a resolvable content conflict")
@@ -123,7 +114,7 @@ class DirectMergeGit:
             workspace.assert_submodules_clean(ctx)
             workspace.hydrate_submodules(ctx)
             self._assert_working_scope(ctx, conflicted=paths)
-            return replace(candidate, outside_fingerprints=self._worktree_fingerprints(ctx, entries))
+            return replace(candidate, outside_fingerprints=self.workspace.worktree_fingerprints(ctx, entries))
         return self._finish(ctx, task, candidate, url)
 
     def resolve(self, ctx, candidate: MergeCandidate) -> MergeCandidate:
@@ -134,10 +125,10 @@ class DirectMergeGit:
         workspace.assert_submodules_clean(ctx)
         entries = candidate.index_entries
         paths = candidate.conflict_paths
-        if not paths or self._index_entries(ctx) != entries:
+        if not paths or self.workspace.index_entries(ctx) != entries:
             raise StageError("merge_resolution_scope", "The merge index changed outside Worker staging")
         self._assert_working_scope(ctx, conflicted=paths)
-        actual_fingerprints = dict(self._worktree_fingerprints(ctx, entries))
+        actual_fingerprints = dict(self.workspace.worktree_fingerprints(ctx, entries))
         raw_edits = [path for path, original in candidate.outside_fingerprints
                      if actual_fingerprints.pop(path, None) != original]
         if raw_edits or actual_fingerprints:
@@ -158,7 +149,7 @@ class DirectMergeGit:
         for path in paths:
             workspace.stage_paths(ctx, [path])
 
-        actual = self._index_entries(ctx)
+        actual = self.workspace.index_entries(ctx)
         original_outside = tuple(entry for entry in entries if not entry.stage)
         staged_outside = tuple(entry for entry in actual if entry.path not in paths)
         if staged_outside != original_outside or any(entry.stage for entry in actual):
@@ -256,7 +247,7 @@ class DirectMergeGit:
             record = json.loads(workspace.git(ctx, "cat-file", "blob", record_sha)[1])
             if record["source"] != source_sha or record["candidate"] != owned:
                 raise StageError("dirty_workspace", "The restore checkout record does not match the task and candidate")
-            self._assert_restore_scope(ctx, owned, record["modules"])
+            workspace.assert_hydration_scope(ctx, owned, record["modules"])
             workspace.validate_unity_revision(ctx, source_sha)
             lfs = workspace.validate_lfs_filters(ctx, source_sha)
             workspace.hydrate_checkout(ctx, lfs=lfs, lfs_remote=workspace.cfg.git_remote, lfs_url=url)
@@ -269,7 +260,7 @@ class DirectMergeGit:
 
     def _record_restore_checkout(self, ctx, ref, recorded, source, owned):
         workspace = self.workspace
-        record = json.dumps({"source": source, "candidate": owned, "modules": self._module_fingerprints(ctx)},
+        record = json.dumps({"source": source, "candidate": owned, "modules": workspace.module_fingerprints(ctx)},
                             sort_keys=True).encode("ascii")
         record_sha = workspace.text(ctx, "hash-object", "-w", "--stdin", data=record)
         if recorded and recorded != record_sha:
@@ -277,56 +268,6 @@ class DirectMergeGit:
         if not recorded:
             workspace.git(ctx, "update-ref", ref, record_sha, "0" * len(record_sha))
         return record_sha
-
-    def _assert_restore_scope(self, ctx, owned, expected_modules):
-        workspace = self.workspace
-        rows = workspace.status(ctx)
-        workspace.assert_submodules_clean(ctx, ignore_submodule_heads=True)
-        moving = self._moving_submodules(ctx, owned) if (workspace.root / ".gitmodules").is_file() else {}
-        moving_roots = set(moving.values())
-        dirty = [path for state, path in rows if state != " M" or path not in moving_roots]
-        if dirty:
-            raise StageError("dirty_workspace", "The restored task branch has local changes",
-                             result={"dirty_paths": dirty[:30]})
-        if moving:
-            actual_modules = self._module_fingerprints(ctx, moving=moving)
-            relevant_modules = {name: digest for name, digest in expected_modules.items()
-                                if any(PurePosixPath(name).is_relative_to(parent) for parent in moving)}
-            if not set(map(str, moving)).issubset(actual_modules) or actual_modules != relevant_modules:
-                raise StageError("dirty_workspace", "A moving submodule differs from its recorded worktree bytes",
-                                 result={"dirty_paths": sorted(str(path) for path in moving)[:30]})
-
-    def _moving_submodules(self, ctx, owned):
-        workspace = self.workspace
-        _, output = workspace.git(
-            ctx, "submodule", "foreach", "--quiet", "--recursive",
-            'actual=$(git rev-parse HEAD) && printf "%s\\000%s\\000%s\\000" "$displaypath" "$sha1" "$actual"',
-        )
-        paths = output.decode("utf-8").split("\0")
-        checkout_links = {PurePosixPath(): self._gitlinks(ctx, workspace.root, owned)}
-        roots = {}
-        moving = {}
-        for raw_path, expected, actual in zip(paths[0:-1:3], paths[1::3], paths[2::3]):
-            path = PurePosixPath(raw_path)
-            parent = next(parent for parent in path.parents if parent in checkout_links)
-            previous = checkout_links[parent].get(path.relative_to(parent).as_posix())
-            roots[path] = roots.get(parent, raw_path)
-            if actual != expected:
-                if actual != previous:
-                    raise StageError("dirty_workspace", "A submodule checkout changed outside the merge operation",
-                                     result={"dirty_paths": [raw_path]})
-                moving[path] = roots[path]
-            checkout_links[path] = self._gitlinks(ctx, workspace.root / raw_path, previous) if previous else {}
-        return moving
-
-    def _gitlinks(self, ctx, checkout, revision):
-        _, output = self.workspace.git(ctx, "-C", str(checkout), "ls-tree", "-r", "-z", revision, limit=None)
-        links = {}
-        for raw in output.split(b"\0"):
-            if raw.startswith(b"160000 commit "):
-                entry, path = raw.decode("utf-8").split("\t", 1)
-                links[path] = entry.rsplit(" ", 1)[1]
-        return links
 
     @staticmethod
     def _require_sha(sha):
@@ -362,74 +303,6 @@ class DirectMergeGit:
         if (marker.is_symlink() or not marker.is_file()
                 or marker.read_bytes().splitlines() != [candidate.source_sha.encode("ascii")]):
             raise StageError("workspace_changed", "The in-progress Git merge changed outside the Worker")
-
-    def _index_entries(self, ctx):
-        output = self.workspace.git(ctx, "ls-files", "--stage", "-z", limit=None)[1]
-        return tuple(self._parse_index_entries(output))
-
-    @staticmethod
-    def _parse_index_entries(output):
-        for row in output.decode("utf-8").split("\0"):
-            if row:
-                header, path = row.split("\t", 1)
-                mode, blob, stage = header.split()
-                yield IndexEntry(path, mode, blob, int(stage))
-
-    def _submodule_indexes(self, ctx):
-        workspace = self.workspace
-        if not (workspace.root / ".gitmodules").is_file():
-            return
-        _, output = workspace.git(
-            ctx, "submodule", "foreach", "--quiet", "--recursive",
-            'printf "%s\\000" "$displaypath" && git ls-files --stage -z && printf "\\000"',
-            limit=None,
-        )
-        for module in output.split(b"\0\0"):
-            if module:
-                directory, _, index = module.partition(b"\0")
-                yield directory.decode("utf-8"), self._parse_index_entries(index)
-
-    def _module_fingerprints(self, ctx, *, moving=None):
-        hashes = {}
-        for directory, entries in self._submodule_indexes(ctx):
-            path = PurePosixPath(directory)
-            if moving is not None and not any(path.is_relative_to(parent) for parent in moving):
-                continue
-            digest = sha256()
-            for name, fingerprint in self._tracked_fingerprints(entries, prefix=directory + "/"):
-                digest.update(name.encode("utf-8") + b"\0" + fingerprint)
-            hashes[directory] = digest.hexdigest()
-        return hashes
-
-    def _worktree_fingerprints(self, ctx, entries):
-        fingerprints = list(self._tracked_fingerprints(entries))
-        for directory, index in self._submodule_indexes(ctx):
-            fingerprints.extend(self._tracked_fingerprints(index, prefix=directory + "/"))
-        return tuple(fingerprints)
-
-    def _tracked_fingerprints(self, entries, *, prefix=""):
-        workspace = self.workspace
-        paths = (prefix + entry.path for entry in entries if entry.stage == 0 and entry.mode != "160000")
-        checked_directories = set()
-        for path in paths:
-            local = workspace.root / path
-            try:
-                if local.parent not in checked_directories:
-                    if local.parent.resolve(strict=True) != local.parent:
-                        raise OSError("linked directory")
-                    checked_directories.add(local.parent)
-                mode = local.lstat().st_mode
-                if stat.S_ISLNK(mode):
-                    digest = b"L" + sha256(os.fsencode(os.readlink(local))).digest()
-                elif stat.S_ISREG(mode):
-                    with local.open("rb") as stream:
-                        digest = b"F" + file_digest(stream, "sha256").digest()
-                else:
-                    raise OSError("unsupported tracked file type")
-            except (OSError, RuntimeError) as error:
-                raise StageError("merge_resolution_scope", "Cannot verify a tracked file outside the conflict paths",
-                                 result={"dirty_paths": [path]}) from error
-            yield path, digest
 
     def _blob(self, ctx, sha):
         return self.workspace.git(ctx, "cat-file", "blob", sha, limit=MAX_CONFLICT_BYTES)[1]

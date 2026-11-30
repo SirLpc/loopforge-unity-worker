@@ -93,6 +93,55 @@ class LiteGitTests(unittest.TestCase):
         self.assertEqual(git(self.project, "branch", "--show-current"), self.branch)
         self.assertEqual(git(self.project, "status", "--porcelain"), "")
 
+    def test_prepare_retry_hydrates_only_the_recorded_submodule_head(self):
+        module = self.root / "dependency"
+        git(self.root, "init", "--initial-branch=main", str(module))
+        (module / "asset.txt").write_text("old\n")
+        git(module, "add", "asset.txt")
+        git(module, "commit", "-m", "Original dependency")
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "Packages/Fixture")
+        self.commit_main("Track dependency")
+        checkout = self.project / "Packages/Fixture"
+        original = git(checkout, "rev-parse", "HEAD")
+        (module / "asset.txt").write_text("new\n")
+        git(module, "commit", "-am", "Upgrade dependency")
+        target = git(module, "rev-parse", "HEAD")
+        git(checkout, "fetch", "origin")
+        author = self.root / "author"
+        git(self.root, "clone", str(self.remote), str(author))
+        git(author, "update-index", "--cacheinfo", f"160000,{target},Packages/Fixture")
+        git(author, "commit", "-m", "Update dependency")
+        git(author, "push", "origin", "main")
+        selected = git(author, "rev-parse", "HEAD")
+        with patch.object(self.workspace, "hydrate_checkout", side_effect=StageError("git_failed", "interrupted")):
+            with self.assertRaisesRegex(StageError, "interrupted"):
+                self.prepare(repair_baseline=True)
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), selected)
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), original)
+
+        (checkout / "asset.txt").write_text("operator edit\n")
+        with self.assertRaises(StageError):
+            self.prepare(repair_baseline=True)
+        git(checkout, "add", "asset.txt")
+        with self.assertRaises(StageError):
+            self.prepare(repair_baseline=True)
+        self.assertEqual((checkout / "asset.txt").read_text(), "operator edit\n")
+        git(checkout, "commit", "-m", "Operator commit")
+        foreign = git(checkout, "rev-parse", "HEAD")
+        with self.assertRaises(StageError):
+            self.prepare(repair_baseline=True)
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), foreign)
+
+        git(checkout, "switch", "--detach", original)
+        git(self.project, "add", "--", "Packages/Fixture")
+        with self.assertRaises(StageError):
+            self.prepare(repair_baseline=True)
+        git(self.project, "restore", "--staged", "--", "Packages/Fixture")
+        self.assertEqual(self.prepare(repair_baseline=True)["base_commit"], selected)
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), target)
+        self.assertEqual((checkout / "asset.txt").read_text(), "new\n")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
     def test_recovers_exact_asset_and_folder_meta_from_history(self):
         self.seed_asset("Assets/Art/Icon.png")
         self.write("Assets/Art.meta", metadata(OTHER_GUID))

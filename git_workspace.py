@@ -2,8 +2,9 @@
 
 import os
 import re
+import stat
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -69,6 +70,14 @@ def outside_cache(path: Path, target: Path) -> Path:
             raise StageError("unsafe_cache", "The cache overlaps Git or Git LFS storage")
         return existing / path.relative_to(ancestor)
     raise StageError("unsafe_cache", "Could not determine the Git storage location")
+
+
+@dataclass(frozen=True)
+class IndexEntry:
+    path: str
+    mode: str
+    blob: str
+    stage: int
 
 
 @dataclass(frozen=True)
@@ -277,6 +286,120 @@ class GitWorkspace:
         _, hidden = self.git(ctx, *scopes, "git ls-files -v -z", limit=None, read=has_hidden_index_entries)
         if changes or hidden:
             raise StageError("dirty_workspace", "An initialized submodule has local files, index flags or an unfinished operation.")
+
+    def assert_hydration_scope(self, ctx, previous_commit, expected_modules):
+        rows = self.status(ctx)
+        self.assert_submodules_clean(ctx, ignore_submodule_heads=True)
+        moving = self._moving_submodules(ctx, previous_commit) if (self.root / ".gitmodules").is_file() else {}
+        moving_roots = set(moving.values())
+        dirty = [path for state, path in rows if state != " M" or path not in moving_roots]
+        if dirty:
+            raise StageError("dirty_workspace", "The checkout has local changes before hydration",
+                             result={"dirty_paths": dirty[:30]})
+        if moving:
+            actual_modules = self.module_fingerprints(ctx, moving=moving)
+            relevant_modules = {name: digest for name, digest in expected_modules.items()
+                                if any(PurePosixPath(name).is_relative_to(parent) for parent in moving)}
+            if not set(map(str, moving)).issubset(actual_modules) or actual_modules != relevant_modules:
+                raise StageError("dirty_workspace", "A moving submodule differs from its recorded worktree bytes",
+                                 result={"dirty_paths": sorted(str(path) for path in moving)[:30]})
+
+    def _moving_submodules(self, ctx, previous_commit):
+        _, output = self.git(
+            ctx, "submodule", "foreach", "--quiet", "--recursive",
+            'actual=$(git rev-parse HEAD) && printf "%s\\000%s\\000%s\\000" "$displaypath" "$sha1" "$actual"',
+        )
+        paths = output.decode("utf-8").split("\0")
+        checkout_links = {PurePosixPath(): self._gitlinks(ctx, self.root, previous_commit)}
+        roots = {}
+        moving = {}
+        for raw_path, expected, actual in zip(paths[0:-1:3], paths[1::3], paths[2::3]):
+            path = PurePosixPath(raw_path)
+            parent = next(parent for parent in path.parents if parent in checkout_links)
+            previous = checkout_links[parent].get(path.relative_to(parent).as_posix())
+            roots[path] = roots.get(parent, raw_path)
+            if actual != expected:
+                if actual != previous:
+                    raise StageError("dirty_workspace", "A submodule checkout changed outside the recorded checkout operation",
+                                     result={"dirty_paths": [raw_path]})
+                moving[path] = roots[path]
+            checkout_links[path] = self._gitlinks(ctx, self.root / raw_path, previous) if previous else {}
+        return moving
+
+    def _gitlinks(self, ctx, checkout, revision):
+        _, output = self.git(ctx, "-C", str(checkout), "ls-tree", "-r", "-z", revision, limit=None)
+        links = {}
+        for raw in output.split(b"\0"):
+            if raw.startswith(b"160000 commit "):
+                entry, path = raw.decode("utf-8").split("\t", 1)
+                links[path] = entry.rsplit(" ", 1)[1]
+        return links
+
+    def index_entries(self, ctx):
+        output = self.git(ctx, "ls-files", "--stage", "-z", limit=None)[1]
+        return tuple(self._parse_index_entries(output))
+
+    @staticmethod
+    def _parse_index_entries(output):
+        for row in output.decode("utf-8").split("\0"):
+            if row:
+                header, path = row.split("\t", 1)
+                mode, blob, stage = header.split()
+                yield IndexEntry(path, mode, blob, int(stage))
+
+    def _submodule_indexes(self, ctx):
+        if not (self.root / ".gitmodules").is_file():
+            return
+        _, output = self.git(
+            ctx, "submodule", "foreach", "--quiet", "--recursive",
+            'printf "%s\\000" "$displaypath" && git ls-files --stage -z && printf "\\000"',
+            limit=None,
+        )
+        for module in output.split(b"\0\0"):
+            if module:
+                directory, _, index = module.partition(b"\0")
+                yield directory.decode("utf-8"), self._parse_index_entries(index)
+
+    def module_fingerprints(self, ctx, *, moving=None):
+        hashes = {}
+        for directory, entries in self._submodule_indexes(ctx):
+            path = PurePosixPath(directory)
+            if moving is not None and not any(path.is_relative_to(parent) for parent in moving):
+                continue
+            digest = sha256()
+            for name, fingerprint in self._tracked_fingerprints(entries, prefix=directory + "/", error_kind="dirty_workspace"):
+                digest.update(name.encode("utf-8") + b"\0" + fingerprint)
+            hashes[directory] = digest.hexdigest()
+        return hashes
+
+    def worktree_fingerprints(self, ctx, entries):
+        fingerprints = list(self._tracked_fingerprints(entries))
+        for directory, index in self._submodule_indexes(ctx):
+            fingerprints.extend(self._tracked_fingerprints(index, prefix=directory + "/"))
+        return tuple(fingerprints)
+
+    def _tracked_fingerprints(self, entries, *, prefix="", error_kind="merge_resolution_scope"):
+        paths = (prefix + entry.path for entry in entries if entry.stage == 0 and entry.mode != "160000")
+        checked_directories = set()
+        for path in paths:
+            local = self.root / path
+            try:
+                if local.parent not in checked_directories:
+                    if local.parent.resolve(strict=True) != local.parent:
+                        raise OSError("linked directory")
+                    checked_directories.add(local.parent)
+                mode = local.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    digest = b"L" + sha256(os.fsencode(os.readlink(local))).digest()
+                elif stat.S_ISREG(mode):
+                    with local.open("rb") as stream:
+                        digest = b"F" + file_digest(stream, "sha256").digest()
+                else:
+                    raise OSError("unsupported tracked file type")
+            except (OSError, RuntimeError) as error:
+                raise StageError(error_kind, "Cannot verify a tracked checkout file",
+                                 result={"dirty_paths": [path]}) from error
+            yield path, digest
 
     def assert_safe_tree(self, ctx, revision):
         for path in getattr(self.cfg, "ignored_cache_paths", ()):
@@ -583,7 +706,13 @@ class GitWorkspace:
             self.git(ctx, "lfs", "pull", remote)
 
     def prepare(self, ctx, branch, *, repair_baseline=False):
-        self.clean(ctx)
+        self.validate(ctx)
+        assignment = ctx.task.get("prepare_assignment") if repair_baseline else None
+        if (assignment and self.text(ctx, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1)) == branch
+                and self.text(ctx, "rev-parse", "HEAD") == assignment["base_commit"]):
+            self.assert_hydration_scope(ctx, assignment["previous_head"], assignment.get("modules", {}))
+        else:
+            self.assert_clean(ctx)
         self.assert_safe_tree(ctx, "HEAD")
         cfg = self.cfg
         remote_identity = self.remote_identity(ctx)
@@ -591,7 +720,6 @@ class GitWorkspace:
         if expected_remote is not None and remote_identity != expected_remote:
             raise StageError("remote_mismatch", "The workspace Git remote differs from its pool")
         self.text(ctx, "check-ref-format", "--branch", cfg.base_branch)
-        assignment = ctx.task.get("prepare_assignment") if repair_baseline else None
         if assignment:
             if (assignment["base_branch"], assignment["task_branch"], assignment["remote_identity"]) != (
                     cfg.base_branch, branch, remote_identity):
@@ -611,7 +739,8 @@ class GitWorkspace:
             raise StageError("workspace_changed", "Partially prepared task branch no longer matches the fetched base")
         if repair_baseline and not assignment:
             assignment = {"base_branch": cfg.base_branch, "task_branch": branch, "base_commit": commit,
-                          "remote_identity": remote_identity, "previous_branch": current, "previous_head": head}
+                          "remote_identity": remote_identity, "previous_branch": current, "previous_head": head,
+                          "modules": self.module_fingerprints(ctx) if head != commit else {}}
             ctx.save(prepare_assignment=assignment)
         if current != branch:
             if assignment and (current, head) != (assignment["previous_branch"], assignment["previous_head"]):
