@@ -157,6 +157,66 @@ class FeatureContextTests(unittest.TestCase):
             self.set_feature_evidence(node, verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
                                                           "implementation_attempt": 1, "checkout": checkout})
 
+    def use_lite_snapshot(self):
+        import hashlib
+        wf, nodes = self.run["workflowSnapshot"], self.run["nodes"]
+        wf["id"] = self.run["workflowId"] = PROJECT + "-feature-lite"
+        order = ("prepare", "design", "implement", "review", "accept", "merge")
+        wf["nodes"] = [{"id": n, "type": "script"} for n in order]
+        wf["nodes"][4].update(type="approval", taskPrompt=self.relay.DIRECT_MERGE_CONSENT, rejectTo="implement")
+        wf["edges"] = [{"source": a, "target": b, "when": "success"} for a, b in zip(order, order[1:])]
+        nodes["prepare"], nodes["merge"] = nodes.pop("clarify"), nodes.pop("mr")
+        del nodes["deliver"]
+        branch = "ai/task-" + self.task_id.replace("-", "")
+        self.set_feature_checkout(branch)
+        for meta in self.run["artifacts"]:
+            if meta["nodeId"] == "accept":
+                continue
+            changes = {"workflow_id": wf["id"]}
+            if meta["nodeId"] == "clarify":
+                meta.update(nodeId="prepare", name="unity-baseline")
+                changes.update(node_id="prepare", task_branch=branch, prepared_commit="b" * 40)
+            self.set_feature_evidence(meta["nodeId"], **changes)
+        documents = {"commit_sha": "c" * 40}
+        for name in ("spec", "plan"):
+            raw = ("# " + name + "\n").encode()
+            meta = dict(id="doc-" + name, runId=self.run_id, nodeId="design", attempt=3,
+                        name=name, sha256=hashlib.sha256(raw).hexdigest())
+            self.run["artifacts"].append(meta)
+            self.bodies[meta["id"]] = raw
+            documents[name] = {"path": "docs/superpowers/" + name + "s/task.md", "sha256": meta["sha256"]}
+        self.set_feature_evidence("design", documents=documents)
+
+    def test_lite_approval_requires_the_matching_six_node_graph_and_archived_documents(self):
+        from workflow_approval import verify_approval
+        self.use_lite_snapshot()
+        claims = verify_approval(self.context()["approval"], self.key, 1001)
+        self.assertEqual((claims["workflow_id"], claims["delivery_mode"], claims["commit_sha"]),
+                         (PROJECT + "-feature-lite", "direct-merge", "d" * 40))
+        wf = self.run["workflowSnapshot"]
+        for target, change in ((wf, {"id": PROJECT + "-feature"}), (self.run, {"workflowId": PROJECT + "-feature"}),
+                               (wf, {"edges": wf["edges"][:-1]}), (wf["nodes"][4], {"taskPrompt": "Ship this"})):
+            with patch.dict(target, change), self.assertRaises(ContextError):
+                self.context()
+        with patch.dict(self.bodies, {"doc-plan": b"different"}), self.assertRaises(ContextError):
+            self.context()
+
+    def test_lite_design_receives_full_retry_reason(self):
+        self.use_lite_snapshot()
+        nodes = self.run["nodes"]
+        nodes["merge"]["status"] = "pending"
+        full = "需要验证角色碰撞" * 100
+        nodes["design"].update(status="running", feedback=self.relay.public_feedback(full),
+                               startedAt="2026-11-26T13:10:00Z")
+        self.run["telemetrySequence"] = 30
+        event = {"runId": self.run_id, "nodeId": "design", "name": "node.retry_requested", "sequence": 25,
+                 "category": "verification", "phase": "finish", "timestamp": "2026-11-26T13:05:00Z",
+                 "message": "从指定节点重跑：" + full}
+        page = {"runId": self.run_id, "sequence": 30, "events": [event], "hasMore": False}
+        ctx = self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000,
+                                         telemetry_reader=lambda _: page)
+        self.assertEqual(ctx["feedback"], full)
+
     def test_semantic_branch_is_bound_to_clarification_and_test_evidence(self):
         from workflow_approval import verify_approval
 
@@ -286,9 +346,16 @@ class FeatureContextTests(unittest.TestCase):
                 self.context()
 
     def test_reconstruct_clipped_rejection_from_scoped_telemetry_and_current_gate_context(self):
+        self.check_human_rework("mr")
+
+    def test_lite_human_rejection_forwards_full_feedback(self):
+        self.use_lite_snapshot()
+        self.check_human_rework("merge")
+
+    def check_human_rework(self, delivery_node):
         import hashlib
         nodes = self.run["nodes"]
-        nodes["mr"]["status"] = "pending"
+        nodes[delivery_node]["status"] = "pending"
         nodes["implement"]["status"] = "running"
         nodes["accept"]["status"] = "pending"
         reason = "修改树木" * 100
@@ -363,6 +430,10 @@ class FeatureContextTests(unittest.TestCase):
     def test_auto_rework_uses_the_frozen_acceptance_target_for_current_review_only(self):
         self.check_auto_rework("Dispose SerializedObject.")
 
+    def test_lite_auto_rework_checks_worker_workflow_and_review_outcome(self):
+        self.use_lite_snapshot()
+        self.check_auto_rework("Use SerializedObject.")
+
     def test_review_can_send_back_work_after_multiple_reworks(self):
         self.check_auto_rework("Cover visible drag.", completed_reworks=3)
 
@@ -393,6 +464,9 @@ class FeatureContextTests(unittest.TestCase):
         job_id = str(uuid4())
         worker_task = {**evidence, "job_id": job_id, "rework_job_id": job_id, "workflow_mode": "staged-feature", "lease": True,
                        "status": "failed", "current_stage": stage, "failure_kind": failure}
+        if workflow["id"].endswith("-feature-lite"):
+            result["checkout"] = evidence["verification"]["checkout"]
+            worker_task["review_result"] = result
         result["revision"] = evidence["revision"]
         job = {"task_id": self.task_id, "job_id": job_id, "action": stage, "status": "failed",
                "failure_kind": failure, "stage_result": result}
@@ -416,6 +490,13 @@ class FeatureContextTests(unittest.TestCase):
         self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
         self.assertEqual(writes, [{"nodeId": stage, "targetId": target, "reason": "独立评审要求修改：" + summary,
                                   "expected": {"status": "failed", "attempt": 3, "reworkCount": 0}}])
+        if workflow["id"].endswith("-feature-lite"):
+            with patch.dict(result, checkout={"branch": "different", "commit_sha": "c" * 40}):
+                self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
+                self.assertEqual(len(writes), 1)
+            with patch.dict(worker_task, workflow_id=PROJECT + "-feature"):
+                self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
+                self.assertEqual(len(writes), 1)
         earlier_graph = {"nodes": [*workflow["nodes"], {"id": "test", "type": "script"}],
                          "edges": [{**e, "target": "test"} if e["source"] == "review" else e for e in workflow["edges"]]
                                   + [{"source": "test", "target": "accept", "when": "success"}]}

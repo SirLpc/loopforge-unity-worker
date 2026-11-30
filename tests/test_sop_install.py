@@ -225,6 +225,85 @@ class InstallSopsTests(unittest.TestCase):
         args = ast.literal_eval(shlex.split(nodes[5]["script"])[-1].splitlines()[0].removeprefix("SOP_ARGS = "))
         self.assertEqual(args[0], "feature-merge")
 
+    def test_lite_preview_publish_and_select_default_preserve_project_and_other_workflows(self):
+        from copy import deepcopy
+
+        original = {"id": "garden-feature", "projectId": "garden", "name": "Unity 功能交付", "status": "published",
+                    "revision": 20, "publishedRevision": 20, "sandboxProfileId": "existing-sandbox",
+                    "tags": [install_sops.TAG], "projectCredentialIds": ["worker", "context"]}
+        books = [{"id": key, "name": key, "bindings": [{"id": "step-" + key, "workflowId": "garden-" + key,
+                                                        "order": 1, "assigneeUserId": 27}]}
+                 for key in ("feature", "ui", "product", "custom")]
+        books[0]["default"] = True
+        project = {"id": "garden", "workflowId": "garden-feature", "sopPlaybooks": deepcopy(books)}
+        lite_path = "/api/workflows/garden-feature-lite"
+        credentials = [{"id": "worker", "kind": "custom", "variables": ["UNITY_WORKER_URL", "UNITY_WORKER_TOKEN"]},
+                       {"id": "context", "kind": "custom", "variables": ["UNITY_PLANNING_CONTEXT_TOKEN"]}]
+        live = {lite_path: None, "/api/workflows/garden-feature": original, "/api/projects/garden": project,
+                "/api/projects/garden/credentials": {"credentials": credentials}}
+        writes = []
+        def api(method, path, value=None, *, missing=False):
+            if method == "GET":
+                return deepcopy(live[path])
+            writes.append((method, path))
+            if (method, path) == ("PUT", "/api/workflows"):
+                self.assertEqual(value["id"], "garden-feature-lite")
+                live[lite_path] = {**value, "createdAt": "now", "version": 1, "description": "", "revision": 1}
+                return deepcopy(live[lite_path])
+            if (method, path) == ("POST", lite_path + "/publish"):
+                live[lite_path].update(status="published", revision=2, publishedRevision=2)
+                return deepcopy(live[lite_path])
+            if (method, path) == ("PUT", "/api/projects"):
+                live["/api/projects/garden"] = deepcopy(value)
+                return deepcopy(value)
+            self.fail((method, path))
+        capabilities = ["staged-feature-checkpoints", "staged-feature-tdd", "staged-feature-direct-merge"]
+        self.responses["/api/v1/workers"]["workers"][0]["capabilities"] = capabilities
+        self.responses["/api/v1/pools"]["pools"][0].update(direct_merge=True, base_branch="main", remote_identity="a" * 64)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "worker.toml"
+            config.write_text('worker_id = "worker-host"\ndefault_pool = "game"\n[pools.game]\ndirect_merge = true\n'
+                              'remote_identity = "' + "a" * 64 + '"\n[[pools.game.slots]]\nid = "primary"\n'
+                              '[[pools.game.slots]]\nid = "reserve"\nenabled = false\n')
+            args = ["--feature-lite", "--config", str(config), "--output-dir", directory, "--project-id", "garden",
+                    "--worker-url", "https://worker.example.test"]
+            env = {"UNITY_FORMAL_STUDIO_TOKEN": "studio-token", "UNITY_WORKER_TOKEN": "worker-token"}
+            factory = lambda token, url: self.probe if token == "worker-token" else api
+            with patch.dict(os.environ, env, clear=True), patch.object(install_sops, "call_factory", side_effect=factory):
+                with self.assertRaisesRegex(RuntimeError, "capability"):
+                    install_sops.main(args)
+                capabilities.append("staged-feature-lite")
+                install_sops.main(args)
+                self.assertEqual(writes, [])
+                with self.assertRaisesRegex(RuntimeError, "revision"):
+                    install_sops.main(args + ["--publish", "--expected-revision", "1"])
+                install_sops.main(args + ["--publish", "--expected-revision", "0"])
+                self.assertEqual(writes, [("PUT", "/api/workflows"), ("POST", lite_path + "/publish")])
+                workflow = live[lite_path]
+                self.assertEqual(workflow["sandboxProfileId"], original["sandboxProfileId"])
+                self.assertEqual(workflow["projectCredentialIds"], original["projectCredentialIds"])
+                order = ["prepare", "design", "implement", "review", "accept", "merge"]
+                self.assertEqual([n["id"] for n in workflow["nodes"]], order)
+                self.assertEqual([(e["source"], e["target"]) for e in workflow["edges"]], list(zip(order, order[1:])))
+                self.assertEqual([(n["id"], n["rejectTo"], n["taskPrompt"]) for n in workflow["nodes"] if n["type"] == "approval"],
+                                 [("accept", "implement", install_sops.DIRECT_MERGE_CONSENT)])
+                self.assertTrue({"spec.md", "plan.md", "unity-planning.json"}.issubset(
+                    {artifact["path"] for artifact in workflow["nodes"][1]["artifactOutputs"]}))
+                self.assertEqual(project["sopPlaybooks"], books)
+                with patch.dict(os.environ, {"UNITY_FORMAL_STUDIO_TOKEN": "studio-token"}, clear=True):
+                    for _ in range(2):
+                        install_sops.main(["--feature-lite", "--set-default", "--project-id", "garden",
+                                           "--output-dir", directory])
+                self.assertEqual(writes.count(("PUT", "/api/projects")), 1)
+                updated = live["/api/projects/garden"]
+                self.assertEqual(updated["workflowId"], "garden-feature-lite")
+                preserved = deepcopy(books)
+                preserved[0].pop("default")
+                self.assertEqual(updated["sopPlaybooks"][:-1], preserved)
+                selected = [book for book in updated["sopPlaybooks"] if book.get("default")]
+                self.assertEqual([(book["id"], book["bindings"][0]["workflowId"]) for book in selected],
+                                 [("feature-lite", "garden-feature-lite")])
+
     def test_direct_merge_preflight_requires_worker_capability_and_selected_pool(self):
         worker = self.responses["/api/v1/workers"]["workers"][0]
         pool = self.responses["/api/v1/pools"]["pools"][0]

@@ -225,6 +225,12 @@ class ScriptTests(unittest.TestCase):
 
 class FeatureScriptTests(unittest.TestCase):
     def test_direct_merge_receipt_is_required_before_release(self):
+        self.check_merge_and_release(lite=False)
+
+    def test_lite_merge_reconnects_after_release_with_separate_receipts(self):
+        self.check_merge_and_release(lite=True)
+
+    def check_merge_and_release(self, lite):
         import hashlib
         import json
         from contextlib import chdir, redirect_stderr
@@ -267,6 +273,11 @@ class FeatureScriptTests(unittest.TestCase):
                  "stage_result": {"step": "compile"}}
         release = {"task_id": task_id, "job_id": release_id, "action": "release", "status": "succeeded",
                    "stage_result": {"released": True}}
+        if lite:
+            for bound in (source, task, ctx, claims):
+                bound["workflow_id"] = "garden-feature-lite"
+            task.update(test_selection={}, planning={"manual_validation": "Inspect the preview in the editor.", "test_selection": {}})
+            receipt["verification"]["runs"] = []
         ids, posts = {}, []
 
         def request(path, payload=None):
@@ -290,6 +301,8 @@ class FeatureScriptTests(unittest.TestCase):
                 task.update(lease=False)
             ids[payload["request_id"]] = job
             task.update(job_id=job["job_id"])
+            if lite and action == "release":
+                raise worker_client.ClientError("Lost release response")
             return job
 
         with (test_directory() as root, chdir(root), patch.object(worker_client, "planning_context", return_value=ctx),
@@ -321,6 +334,21 @@ class FeatureScriptTests(unittest.TestCase):
                         "source_sha": receipt["source_sha"], "base_sha": receipt["base_sha"],
                         "target_sha": receipt["target_sha"], "task_branch": checkout["branch"], "target_branch": "main",
                         "verification": receipt["verification"], "conflict_paths": ["Assets/Tree.cs"]})
+            if lite:
+                with patch.dict(task["planning"], manual_validation=""):
+                    self.assertEqual(worker_client.main(merge_args), 1)
+                with patch.dict(task["planning"], test_selection={"editmode": [selected]}):
+                    self.assertEqual(worker_client.main(merge_args), 1)
+                self.assertEqual(posts, ["workflow-deliver"])
+                self.assertEqual(worker_client.main(merge_args), 1)  # Release succeeded before a transport failure.
+                for attempt in (2, 3):
+                    ctx["node_attempt"] = attempt
+                    self.assertEqual(worker_client.main(merge_args), 0)
+                record = json.loads(Path("unity-delivery.json").read_bytes())
+                self.assertEqual((record["merge_job_id"], record["release_job_id"]), (merge_id, release_id))
+                self.assertEqual((record["delivery"], record["release"]["released"]), (receipt, True))
+                self.assertEqual(posts, ["workflow-deliver", "release"])
+                return
             for where, change in [(merge, {"action": "pr"}), (merge, {"stage_result": {}}),
                                   (receipt, {"target_branch": "foreign"}), (receipt, {"source_sha": "9" * 40}),
                                   (receipt, {"base_sha": "a" * 40}), (receipt, {"target_sha": "e" * 40}),
@@ -580,7 +608,10 @@ class FeatureScriptTests(unittest.TestCase):
             with self.subTest(direct=direct):
                 self.check_feature_stages(direct)
 
-    def check_feature_stages(self, direct):
+    def test_lite_prepares_archives_document_bytes_and_reworks_the_same_task(self):
+        self.check_feature_stages(True, lite=True)
+
+    def check_feature_stages(self, direct, lite=False):
         import hashlib
         import json
         from contextlib import chdir
@@ -601,6 +632,16 @@ class FeatureScriptTests(unittest.TestCase):
                "node_id": "clarify", "node_attempt": 1, "rework": 0, "feedback": "", "requirement": "Grow"}
         if direct:
             ctx["delivery_mode"] = "direct-merge"
+        initial = "prepare" if lite else "clarify"
+        if lite:
+            ctx.update(workflow_id="garden-feature-lite", feedback="Clarified visual acceptance")
+            planning.update(plan="# Plan\n步骤\n", spec="# Spec\r\n目标\r\n", test_selection={},
+                            manual_validation="Inspect the garden in the Game view.")
+            documents = {"commit_sha": "f" * 40}
+            for key, folder in (("plan", "plans"), ("spec", "specs")):
+                documents[key] = {"path": f"docs/superpowers/{folder}/{task_id}.md",
+                                  "sha256": hashlib.sha256(planning[key].encode()).hexdigest()}
+            planning["documents"] = documents
         jobs, ids, operations, recovered = {}, {}, [], {}
         pre_admission_drop = [True]
         def request(path, payload=None):
@@ -632,15 +673,21 @@ class FeatureScriptTests(unittest.TestCase):
                                  {"workflow_mode": "staged-feature", "workflow_project_id": "garden",
                                   "workflow_run_id": "run-90", "planning_profile": "feature", "pool_id": "pool",
                                   "requirement": "Grow"})
+                self.assertEqual(payload.get("workflow_id"), "garden-feature-lite" if lite else None)
                 self.assertIs(payload["publish_checkpoints"], True)
                 if direct:
                     self.assertEqual(payload["delivery_mode"], "direct-merge")
                 else:
                     self.assertNotIn("delivery_mode", payload)
                 task.update(payload)
+            elif action == "prepare" and lite:
+                task.update(task_branch=checkout["branch"], prepared_commit="b"*40, baseline={"compile": "passed"},
+                            slot_id="s1", lease=True, base_commit="a"*40, current_stage="prepared")
             elif action == "clarify":
                 task.update(clarification=scope, slot_id="s1", lease=True, base_commit="a" * 40, current_stage="clarified")
             elif action == "plan":
+                if lite:
+                    self.assertEqual(payload["feedback"], "Clarified visual acceptance")
                 task.update(planning=planning, current_stage="plan_ready", status="awaiting_plan_approval")
             elif action == "accept-plan":
                 job["status"] = "running"
@@ -652,6 +699,8 @@ class FeatureScriptTests(unittest.TestCase):
                             tdd_red={"runs": ["red.xml"]}, test_report={"editmode": {"status": "passed"}},
                             verification={"revision": revision, "implementation_attempt": task["implementation_attempt"],
                                           "test_job_id": job["job_id"], "checkout": checkout})
+                if lite:
+                    task.pop("tdd_red", None)
             elif action == "review":
                 self.assertEqual(task["current_stage"], "tested")
                 task.update(current_stage="reviewed", status="awaiting_approval",
@@ -677,10 +726,13 @@ class FeatureScriptTests(unittest.TestCase):
             mounted = Path(".agentflow/inputs")
             mounted.mkdir(parents=True)
             upstream = {}
-            for node, output in (("clarify", "scope"), ("design", "planning"), ("implement", "implementation"),
+            for node, output in ((initial, "baseline" if lite else "scope"), ("design", "planning"), ("implement", "implementation"),
                                  ("review", "review")):
                 ctx["node_id"] = node
                 if node == "design":
+                    if lite:
+                        with patch.dict(task, workflow_id="garden-feature"):
+                            self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
                     self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
                 args = ["feature-" + node, "--pool", "pool"]
                 self.assertEqual(worker_client.main(args), 0)
@@ -691,10 +743,19 @@ class FeatureScriptTests(unittest.TestCase):
                 (mounted / source.name).write_bytes(source.read_bytes())
                 upstream[node] = {"id": "artifact-" + node, "name": source.stem,
                                   "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+                if lite and node == "design":
+                    for key in ("spec", "plan"):
+                        self.assertEqual(Path(key + ".md").read_bytes(), planning[key].encode())
+                    self.assertEqual(json.loads(source.read_bytes())["documents"], documents)
+                    with patch.dict(documents["spec"], sha256="e" * 64):
+                        self.assertEqual(worker_client.main(args), 1)
                 ctx["upstream"] = upstream[node]
             self.assertEqual(json.loads(source.read_bytes())["verification"], task["verification"])
-            self.assertIn(checkout["commit_sha"], Path("test-report.md").read_text(encoding="utf-8"))
-            self.assertEqual(operations, ["planning-tasks", "clarify", "plan", "accept-plan", "run", "review"])
+            test_report = Path("test-report.md").read_text(encoding="utf-8")
+            self.assertIn(checkout["commit_sha"], test_report)
+            if lite:
+                self.assertIn(planning["manual_validation"], test_report)
+            self.assertEqual(operations, ["planning-tasks", initial, "plan", "accept-plan", "run", "review"])
 
             ctx.update(node_id="implement", node_attempt=3, rework=1, feedback="Use two trees", upstream=upstream["design"])
             self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)

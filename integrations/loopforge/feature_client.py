@@ -19,7 +19,7 @@ else:
 
 
 OUTPUTS = {
-    "clarify": ("unity-scope", "requirement"), "design": ("unity-planning", "design"),
+    "prepare": ("unity-baseline", "baseline"), "clarify": ("unity-scope", "requirement"), "design": ("unity-planning", "design"),
     "implement": ("unity-implementation", "implementation"), "review": ("unity-review", "review"),
     "mr": ("unity-delivery", "mr-body"),
     "merge": ("unity-delivery", "merge-report"), "deliver": (None, "delivery"),
@@ -69,8 +69,17 @@ def mounted_evidence(ref):
     raise api.ClientError("No mounted artifact matches the current platform digest")
 
 
+def save_bytes(path, data):
+    tmp = path.with_name("." + path.name + "." + uuid4().hex)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_report(node, sections, *, filename=None):
-    title = {"clarify": "需求定型", "design": "方案设计", "implement": "开发实现", "review": "独立评审",
+    title = {"prepare": "准备分支与 Unity 基线", "clarify": "需求定型", "design": "方案设计", "implement": "开发实现", "review": "独立评审",
              "test": "测试验证", "mr": "发起 MR", "merge": "合入主线", "deliver": "交付汇总"}[node]
     lines = ["# " + title, ""]
     for label, value in sections.items():
@@ -81,12 +90,7 @@ def write_report(node, sections, *, filename=None):
             lines.extend(["```json", json.dumps(value, ensure_ascii=False, indent=2), "```"])
         lines.append("")
     path = Path(filename or OUTPUTS[node][1] + ".md")
-    tmp = path.with_name("." + path.name + "." + uuid4().hex)
-    try:
-        tmp.write_text("\n".join(lines), encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    save_bytes(path, "\n".join(lines).encode("utf-8"))
 
 
 class FeatureStage:
@@ -98,11 +102,13 @@ class FeatureStage:
         self.direct = context.get("delivery_mode") == "direct-merge"
         require(context.get("delivery_mode") in (None, "direct-merge") and
                 self.node != ("mr" if self.direct else "merge"), "Signed context has a different delivery mode")
+        self.lite = context["workflow_id"] == context["workflow_project_id"] + "-feature-lite"
+        require(not self.lite or self.direct, "Lite delivery requires direct merge")
         self.attempt = context["node_attempt"]
         self.ref = context.get("upstream")
         self.source = mounted_evidence(self.ref) if self.ref else {}
         expected = "feature-" + ("delivery" if self.node == "deliver" else self.node)
-        require(expected == args.action and (self.node == "clarify") == (self.ref is None),
+        require(expected == args.action and (self.node == ("prepare" if self.lite else "clarify")) == (self.ref is None),
                 "Signed context belongs to a different stage")
         if self.source:
             require(all(self.source.get(k) == context[k] for k in SCOPE) and self.source["pool_id"] == args.pool,
@@ -116,6 +122,8 @@ class FeatureStage:
                        "request_id": api.operation_id(context["workflow_run_id"], "feature-create", 0)}
             if self.direct:
                 payload["delivery_mode"] = "direct-merge"
+            if self.lite:
+                payload["workflow_id"] = context["workflow_id"]
             created = client.request("/api/v1/planning-tasks", payload)
             self.create_job = created["job_id"]
             task_id = created["task_id"]
@@ -133,6 +141,7 @@ class FeatureStage:
                 and t.get("planning_profile") == "feature" and t.get("pool_id") == self.args.pool
                 and t.get("delivery_mode") == self.ctx.get("delivery_mode")
                 and (not self.direct or t.get("publish_checkpoints") is True)
+                and (not self.lite or t.get("workflow_id") == self.ctx["workflow_id"])
                 and all(t.get(k) == self.ctx[k] for k in ("workflow_run_id", "workflow_project_id")),
                 "Worker assignment does not match this staged feature")
         if self.source:
@@ -216,18 +225,49 @@ class FeatureStage:
         require(self.task["lease"], "No active clarification lease")
         return {"clarification": self.task["clarification"]}, {"需求": self.ctx["requirement"], "定型结果": self.task["clarification"]}
 
+    def prepare(self):
+        options = {"queue_wait_seconds": self.args.queue_wait_seconds} if self.args.queue_wait_seconds else {}
+        self.job("prepare", options, predecessor=self.create_job)
+        self.current("prepared")
+        require(self.task["lease"] and self.task["baseline"] and self.task["task_branch"]
+                and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", self.task["prepared_commit"]),
+                "Worker has no prepared baseline for the assigned branch")
+        fields = {k: self.task[k] for k in ("baseline", "prepared_commit", "task_branch")}
+        return fields, {"需求": self.ctx["requirement"], "任务分支": fields["task_branch"],
+                        "远端基线": self.task["base_commit"], "准备提交": fields["prepared_commit"], "基线检查": fields["baseline"]}
+
     def design(self):
-        require(self.task["clarification"] == self.source["clarification"] and self.task["lease"],
-                "Worker clarification differs from the current scope")
-        self.job("plan", {"feedback": ""}, predecessor=self.source["job_id"])
+        keys = ("baseline", "prepared_commit", "task_branch") if self.lite else ("clarification",)
+        require(self.task["lease"] and all(self.task[k] == self.source[k] for k in keys),
+                "Worker planning inputs differ from the current assignment")
+        self.job("plan", {"feedback": self.ctx["feedback"] if self.lite else ""}, predecessor=self.source["job_id"])
         self.current("plan_ready")
         plan = api.planning_artifact(self.task)
+        if self.lite:
+            planning = self.task["planning"]
+            documents = planning["documents"]
+            require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", documents["commit_sha"]),
+                    "Missing document commit")
+            for name in ("spec", "plan"):
+                info = documents[name]
+                require(isinstance(planning[name], str) and planning[name].strip(), "Missing committed " + name)
+                raw = planning[name].encode("utf-8")
+                require(re.fullmatch(r"docs/superpowers/" + name + r"s/[^/\\]+\.md", info["path"])
+                        and hashlib.sha256(raw).hexdigest() == info["sha256"],
+                        "Committed " + name + " differs from its recorded path or digest")
+                save_bytes(Path(name + ".md"), raw)
+            plan.update(documents=documents, manual_validation=planning["manual_validation"],
+                        prepared_commit=self.task["prepared_commit"])
         return plan, {"需求": plan["requirement_summary"], "方案": plan["plan"], "验收标准": plan["acceptance_criteria"],
                       "源码依据": plan["source_evidence"], "基线检查": plan["baseline"], "测试范围": plan["test_selection"]}
 
     def implement(self):
         plan = self.source
         api.check_planning_assignment(self.task, plan)
+        if self.lite:
+            require(self.task["prepared_commit"] == plan["prepared_commit"]
+                    and all(self.task["planning"][k] == plan[k] for k in ("documents", "manual_validation")),
+                    "The prepared commit or committed plan differs from the platform evidence")
         require(self.task["lease"], "Worker no longer holds the planning lease")
         if not self.task.get("approved_plan_digest"):
             self.job("accept-plan", {k: plan[k] for k in ("slot_id", "base_commit", "plan_digest")},
@@ -263,9 +303,10 @@ class FeatureStage:
             expected["checkout"] = compiled["checkout"]
         require(revision and compiled["revision"] == revision and verification == expected and self.task.get("test_report"),
                 "Worker lacks verification for the compiled candidate")
+        red = self.task.get("tdd_red") if self.lite else self.task["tdd_red"]
         fields = {"plan_digest": plan["plan_digest"], "revision": revision, "implementation_attempt": target,
                   "changed_files": self.task.get("changed_files", []), "compile_report": compiled,
-                  "tdd_red": self.task["tdd_red"], "verification": verification, "test_report": self.task["test_report"]}
+                  "tdd_red": red, "verification": verification, "test_report": self.task["test_report"]}
         return fields, {"修改": fields["changed_files"], "实现结果": self.task.get("implementation_result"),
                         "编译结果": compiled, "TDD 红灯": fields["tdd_red"], "测试结果与范围": fields["test_report"]}
 
@@ -279,7 +320,7 @@ class FeatureStage:
     def review(self):
         fields = self.checked_tests()
         require(self.task["compile_report"] == self.source["compile_report"]
-                and self.task["tdd_red"] == self.source["tdd_red"], "Worker development evidence changed")
+                and self.task.get("tdd_red") == self.source["tdd_red"], "Worker development evidence changed")
         self.job("review", predecessor=self.source["job_id"])
         self.current("reviewed")
         fields = self.checked_tests()
@@ -290,6 +331,8 @@ class FeatureStage:
         sections = {}
         if checkout:
             sections["待验收版本"] = f"- 分支 `{checkout['branch']}`\n- 提交 SHA `{checkout['commit_sha']}`"
+        if self.lite and self.task["planning"].get("manual_validation"):
+            sections["计划中的人工验收项"] = self.task["planning"]["manual_validation"]
         write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
                               "独立评审": result}, filename="test-report.md")
         return {**fields, "review_result": result}, {"独立评审": result}
@@ -319,9 +362,13 @@ class FeatureStage:
             require(previous.get("claims") == claims, "Worker is delivering a different approval")
         self.job("workflow-deliver", {"approval": approval}, version=claims["approval_artifact_id"],
                  predecessor=self.source["job_id"])
-        self.current("delivered")
+        # A lite node may reconnect after its own release was already admitted.
+        # The release operation receipt below binds the successor to this merge.
+        if not self.lite or self.task["job_id"] == self.last_job["job_id"]:
+            self.current("delivered")
+            require(self.task["status"] == "completed", "Worker did not complete delivery")
         self.checked_tests()
-        require(self.task["status"] == "completed" and self.task["approval"]["claims"] == claims,
+        require(self.task["approval"]["claims"] == claims,
                 "Worker did not finish this approved delivery")
         return fields, claims
 
@@ -376,7 +423,11 @@ class FeatureStage:
                     "Worker lacks passing compile or independent review for the landed candidate")
             runs = checks.get("runs") or []
             scopes = [(mode, scope) for mode, items in task["test_selection"].items() for scope in items]
-            require(scopes and len(runs) == len(scopes), "Worker did not retest every approved scope")
+            planning = task.get("planning") or {}
+            manual = planning.get("manual_validation")
+            compile_only = (self.lite and task["test_selection"] == planning.get("test_selection") == {}
+                            and isinstance(manual, str) and manual.strip())
+            require((scopes or compile_only) and isinstance(checks.get("runs"), list) and len(runs) == len(scopes), "Worker did not retest every approved scope")
             for run in runs:
                 key = (run.get("mode"), run.get("scope"))
                 require(key in scopes and run.get("exit_code") == 0 and run.get("passed", 0) > 0
@@ -386,8 +437,21 @@ class FeatureStage:
 
     def merge(self):
         fields, claims = self.approved_delivery()
-        delivery = self.confirmed_merge(self.last_job, claims)
-        return {**fields, "delivery": delivery, "approval_artifact_id": claims["approval_artifact_id"]}, {"主线合入回执": delivery}
+        merge = self.last_job
+        delivery = self.confirmed_merge(merge, claims)
+        fields.update(delivery=delivery, approval_artifact_id=claims["approval_artifact_id"])
+        sections = {"主线合入回执": delivery}
+        if self.lite:
+            self.job("release", version=claims["approval_artifact_id"], predecessor=merge["job_id"])
+            self.current("delivered")
+            self.checked_tests()
+            self.confirmed_merge(merge, claims)
+            released = self.last_job["stage_result"]
+            require(self.task["status"] == "completed" and self.task["lease"] is False
+                    and released.get("released") is True, "Worker did not confirm release")
+            fields.update(merge_job_id=merge["job_id"], release_job_id=self.last_job["job_id"], release=released)
+            sections["槽位归还"] = {"slot_id": self.task["slot_id"], **released}
+        return fields, sections
 
     def deliver(self):
         self.checked_tests()
@@ -443,7 +507,7 @@ def feature_main(argv):
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args(argv)
     if args.wait_seconds <= 0 or (args.queue_wait_seconds is not None and
-                                  (args.action != "feature-clarify" or not 1 <= args.queue_wait_seconds <= 86400)):
+                                  (args.action not in ("feature-clarify", "feature-prepare") or not 1 <= args.queue_wait_seconds <= 86400)):
         parser.error("Select a positive wait and a clarify queue timeout from 1 to 86400")
     def interrupt(signum, frame):
         raise api.Interrupted("Runner stopped the feature stage")

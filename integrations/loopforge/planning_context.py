@@ -98,7 +98,7 @@ def run_context(run, run_id, operation, project_id):
 
 
 FEATURE_NODES = {
-    "clarify": "unity-scope", "design": "unity-planning", "implement": "unity-implementation",
+    "prepare": "unity-baseline", "clarify": "unity-scope", "design": "unity-planning", "implement": "unity-implementation",
     "review": "unity-review", "accept": "decision",
     "mr": "unity-delivery", "merge": "unity-delivery", "deliver": None,
 }
@@ -210,11 +210,34 @@ def full_rejection_feedback(run, feedback, reader, telemetry_reader):
 
 
 
-def feature_order(wf):
+def design_retry_feedback(run, feedback, reader):
+    # The run detail clips long feedback at 800 bytes. Script retries store
+    # the complete operator reason in scoped control telemetry.
+    if len(feedback.encode()) <= 800 or not feedback.endswith("…"):
+        return feedback
+    event = latest_control(run, "design", {"node.retry_requested"}, reader)
+    if event:
+        label, _, reason = event["message"].partition("：")
+        if (label in {"从指定节点重跑", "从中断处继续"} and public_feedback(reason) == feedback
+                and len(reason) <= 4000 and "\0" not in reason
+                and control_time(event["timestamp"]) <= control_time(run["nodes"]["design"]["startedAt"])):
+            return reason
+    raise ContextError("Full design retry feedback is unavailable or exceeds the Worker limit")
+
+
+def feature_order(wf, project_id):
     kinds = [(n.get("id"), n.get("type")) for n in wf.get("nodes", [])]
     edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
     delivery_node = "merge" if ("merge", "script") in kinds else "mr"
-    order = ("clarify", "design", "implement", "review", "accept", delivery_node, "deliver")
+    if wf.get("id") == project_id + "-feature-lite":
+        order = ("prepare", "design", "implement", "review", "accept", "merge")
+        gate = next((n for n in wf["nodes"] if n.get("id") == "accept"), {})
+        if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT or gate.get("rejectTo") != "implement":
+            return ()
+    elif wf.get("id") == project_id + "-feature":
+        order = ("clarify", "design", "implement", "review", "accept", delivery_node, "deliver")
+    else:
+        return ()
     if (len(kinds) != len(order) or set(kinds) != {(n, "approval" if n == "accept" else "script") for n in order}
             or len(edges) != len(order) - 1 or set(edges) != {(a, b, "success") for a, b in zip(order, order[1:])}):
         return ()
@@ -224,11 +247,11 @@ def feature_order(wf):
 def feature_context(run, run_id, project_id, artifact_reader, approval_key, now, *, telemetry_reader=None):
     from workflow_approval import GIT_ID, sign_approval
 
-    workflow_id = project_id + "-feature"
+    workflow_id = run.get("workflowId")
     wf = run.get("workflowSnapshot", {})
-    order = feature_order(wf)
+    order = feature_order(wf, project_id)
     nodes = run.get("nodes", {})
-    if (run.get("id") != run_id or run.get("workflowId") != workflow_id or wf.get("id") != workflow_id
+    if (run.get("id") != run_id or wf.get("id") != workflow_id
             or wf.get("projectId") != project_id or run.get("executionContext", {}).get("projectId") != project_id
             or run.get("status") != "running" or run.get("pauseRequested") or run.get("cancelRequested")
             or not order or set(nodes) != set(order)):
@@ -247,19 +270,22 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
     scope = {"workflow_project_id": project_id, "workflow_id": workflow_id, "workflow_run_id": run_id}
     context = {**scope, "node_id": node, "node_attempt": attempt, "rework": rework, "feedback": feedback,
                "operation": "feature-" + ("delivery" if node == "deliver" else node)}
-    delivery_node = order[-2]
+    lite = order[0] == "prepare"
+    delivery_node = "merge" if lite else order[-2]
     direct = delivery_node == "merge"
     if direct:
         gate = next(n for n in wf["nodes"] if n["id"] == "accept")
         if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT:
             raise ContextError("Frozen approval gate must request direct merge of the tested commit")
         context["delivery_mode"] = "direct-merge"
+    if lite and node == "design":
+        context["feedback"] = design_retry_feedback(run, feedback, telemetry_reader)
     if node == "implement" and rework:
         try:
             context["feedback"] = full_rejection_feedback(run, feedback, artifact_reader, telemetry_reader)
         except (ContextError, KeyError, OSError, TypeError, ValueError) as error:
             context.update(feedback="", feedback_error=str(error))
-    if node == "clarify":
+    if node == order[0]:
         requirement = run.get("input", "").strip()
         if not 0 < len(requirement) <= 20000 or "\0" in requirement:
             raise ContextError("Unsupported feature requirement")
@@ -295,17 +321,30 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                     "parent_artifact_id": previous["id"] if previous else None}
         if not isinstance(record, dict) or any(k not in record or record[k] != v for k, v in expected.items()):
             raise ContextError("Feature evidence does not belong to the current execution chain")
-        if upstream == "clarify":
+        if upstream == order[0]:
             binding.update({k: record[k] for k in ASSIGNMENT})
             task_id = binding["task_id"]
             clarification = record.get("clarification", {})
             if not isinstance(clarification, dict) or not isinstance(task_id, str):
                 raise ContextError("Invalid task branch evidence")
-            task_branch = clarification.get("git_branch", legacy_task_branch(task_id))
+            if lite:
+                if not re.fullmatch(GIT_ID, record.get("prepared_commit") or ""):
+                    raise ContextError("Invalid prepared commit")
+                task_branch = record.get("task_branch")
+            else:
+                task_branch = clarification.get("git_branch", legacy_task_branch(task_id))
             if not valid_task_branch(task_branch, task_id):
                 raise ContextError("Invalid task branch evidence")
         if upstream == "design":
             binding["plan_digest"] = record["plan_digest"]
+            if lite:
+                documents = record.get("documents") or {}
+                if not re.fullmatch(GIT_ID, documents.get("commit_sha") or ""):
+                    raise ContextError("Missing committed planning documents")
+                for name in ("spec", "plan"):
+                    doc, _ = feature_artifact(run, "design", artifact_reader, name=name)
+                    if doc["sha256"] != documents.get(name, {}).get("sha256"):
+                        raise ContextError("Archived Markdown differs from the committed " + name)
         if upstream == "implement":
             if record.get("implementation_attempt") != rework:
                 raise ContextError("Stale implementation round")
@@ -374,10 +413,10 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
     path = "/api/runs/" + run_id
     run = platform_call(path)
     workflow = run.get("workflowSnapshot", {})
-    workflow_id = project_id + "-feature"
-    order = feature_order(workflow)
+    workflow_id = run.get("workflowId")
+    order = feature_order(workflow, project_id)
     nodes = run.get("nodes", {})
-    if (run.get("id") != run_id or run.get("workflowId") != workflow_id or workflow.get("id") != workflow_id
+    if (run.get("id") != run_id or workflow.get("id") != workflow_id
             or workflow.get("projectId") != project_id or run.get("executionContext", {}).get("projectId") != project_id
             or run.get("status") != "failed" or run.get("cancelRequested") or run.get("pauseRequested")
             or not order or set(nodes) != set(order)):
@@ -403,7 +442,8 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
             or job.get("status") != "failed" or job.get("failure_kind") != failure or not isinstance(verdict, dict)):
         return
     task = worker_call("/api/v1/tasks/" + task_id + "?include_rework=true")
-    if task.get("rework_job_id") != job_id:
+    if (task.get("rework_job_id") != job_id
+            or order[0] == "prepare" and task.get("workflow_id") != workflow_id):
         return
     if verdict.get("verdict") != "request_changes":
         return
@@ -424,6 +464,11 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
             or compiled.get("node_attempt") != target["attempt"]
             or any(task.get(key) != value or compiled.get(key) != value for key, value in binding.items())):
         return
+    if order[0] == "prepare":
+        verified = compiled.get("verification") or {}
+        if (task.get("review_result") != verdict or verified != task.get("verification") or not verified.get("checkout")
+                or verdict.get("checkout") != verified["checkout"]):
+            return
     platform_call(path + "/reject", {"nodeId": stage, "targetId": target_id, "reason": reason,
                                      "expected": {"status": "failed", "attempt": check_run["attempt"],
                                                   "reworkCount": check_run.get("reworkCount", 0)}})
@@ -525,7 +570,7 @@ def publish_workspace_contexts(workspace_root, context_secret, platform_call, pr
             run = platform_call("/api/runs/" + run_id)
             if (run.get("executionContext", {}).get("workspaceRunId") or run_id) != workspace_owner:
                 continue
-            if "clarify" in run.get("nodes", {}):
+            if any(node in run.get("nodes", {}) for node in ("clarify", "prepare")):
                 if not approval_key:
                     continue
                 def artifact_reader(identifier):
