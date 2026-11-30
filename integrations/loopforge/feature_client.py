@@ -210,9 +210,16 @@ class FeatureStage:
         evidence = {"Worker 作业": failure, "Worker 产物": references}
         if self.task.get("delivery"):
             evidence["已记录的交付"] = self.task["delivery"]
+        message = (f"Worker {action} job {job_id}: {job.get('failure_kind') or job['status']}. "
+                   f"{job.get('error_message') or ''} {' '.join(references)}").strip()
+        if self.lite and action == "plan" and job.get("failure_kind") == "planning_input_required":
+            questions = (job.get("stage_result") or {}).get("questions", [])
+            retry = (f"POST /api/runs/{self.ctx['workflow_run_id']}/retry "
+                     '{"nodeId":"design","reason":"在此填写以上问题的答案"}')
+            evidence["补充设计输入后重试"] = retry
+            message = "\n".join([message, *questions, retry])
         write_report(self.node, evidence)
-        raise api.ClientError(f"Worker {action} job {job_id}: {job.get('failure_kind') or job['status']}. "
-                              f"{job.get('error_message') or ''} {' '.join(references)}".strip())
+        raise api.ClientError(message)
 
     def current(self, stage):
         require(self.task["job_id"] == self.last_job["job_id"] and self.task["current_stage"] == stage,
@@ -333,6 +340,8 @@ class FeatureStage:
             sections["待验收版本"] = f"- 分支 `{checkout['branch']}`\n- 提交 SHA `{checkout['commit_sha']}`"
         if self.lite and self.task["planning"].get("manual_validation"):
             sections["计划中的人工验收项"] = self.task["planning"]["manual_validation"]
+            if reason := self.task["planning"].get("manual_reason"):
+                sections["采用人工验收的原因"] = reason
         write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
                               "独立评审": result}, filename="test-report.md")
         return {**fields, "review_result": result}, {"独立评审": result}

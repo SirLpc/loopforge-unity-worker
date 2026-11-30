@@ -516,19 +516,21 @@ class GitWorkspace:
         for path in sorted(missing - written):
             if (self.root / path).exists():
                 raise baseline_meta_error(commit, path, "the destination is already present in the checkout")
-        if len(written) < len(proposals):
-            # Keep the scratch file on the checkout volume and outside Git status.
-            with TemporaryDirectory(prefix="unity-worker-meta-", dir=self.root / ".git") as scratch:
-                temp = Path(scratch) / "metadata"
-                for path, content in proposals.items():
-                    if path in written:
-                        continue
-                    destination = self.root / path
-                    temp.write_bytes(content)
-                    if path in invalid:
-                        temp.chmod(destination.stat().st_mode)
-                    temp.replace(destination)
+        for path, content in proposals.items():
+            if path not in written:
+                self.write_worktree_file(path, content, preserve_mode=path in invalid)
         return list(proposals)
+
+    def write_worktree_file(self, path, content, *, preserve_mode=False):
+        # Partial writes stay on the checkout volume and outside Git status.
+        self.check_path(path)
+        destination = self.root / path
+        with TemporaryDirectory(prefix="unity-worker-write-", dir=self.root / ".git") as scratch:
+            temp = Path(scratch) / "content"
+            temp.write_bytes(content)
+            if preserve_mode:
+                temp.chmod(destination.stat().st_mode)
+            temp.replace(destination)
 
     def uses_lfs(self, ctx, revision):
         code, _ = self.git(ctx, "grep", "-I", "-l", "-F", "filter=lfs", revision,
@@ -589,18 +591,31 @@ class GitWorkspace:
         if expected_remote is not None and remote_identity != expected_remote:
             raise StageError("remote_mismatch", "The workspace Git remote differs from its pool")
         self.text(ctx, "check-ref-format", "--branch", cfg.base_branch)
-        self.git(ctx, "fetch", "--no-tags", "--no-recurse-submodules", "--", cfg.git_remote,
-                 f"refs/heads/{cfg.base_branch}")
-        commit = self.text(ctx, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        assignment = ctx.task.get("prepare_assignment") if repair_baseline else None
+        if assignment:
+            if (assignment["base_branch"], assignment["task_branch"], assignment["remote_identity"]) != (
+                    cfg.base_branch, branch, remote_identity):
+                raise StageError("workspace_changed", "Configured Git assignment changed during preparation")
+            commit = assignment["base_commit"]
+        else:
+            self.git(ctx, "fetch", "--no-tags", "--no-recurse-submodules", "--", cfg.git_remote,
+                     f"refs/heads/{cfg.base_branch}")
+            commit = self.text(ctx, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
         self.validate_unity_revision(ctx, commit)
         if not repair_baseline:
             self.assert_baseline_asset_meta(ctx, commit)
         lfs = self.validate_lfs_filters(ctx, commit)
         current = self.text(ctx, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
-        if current == branch:
-            if self.text(ctx, "rev-parse", "HEAD") != commit:
-                raise StageError("workspace_changed", "Partially prepared task branch no longer matches the fetched base")
-        else:
+        head = self.text(ctx, "rev-parse", "HEAD")
+        if current == branch and head != commit:
+            raise StageError("workspace_changed", "Partially prepared task branch no longer matches the fetched base")
+        if repair_baseline and not assignment:
+            assignment = {"base_branch": cfg.base_branch, "task_branch": branch, "base_commit": commit,
+                          "remote_identity": remote_identity, "previous_branch": current, "previous_head": head}
+            ctx.save(prepare_assignment=assignment)
+        if current != branch:
+            if assignment and (current, head) != (assignment["previous_branch"], assignment["previous_head"]):
+                raise StageError("workspace_changed", "Checkout changed since the task base was selected")
             self.git(ctx, "switch", "--no-overwrite-ignore", "--no-recurse-submodules", "-c", branch, commit)
         self.hydrate_checkout(ctx, lfs=lfs, lfs_remote=cfg.git_remote)
         self.assert_clean(ctx)

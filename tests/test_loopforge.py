@@ -389,6 +389,46 @@ class FeatureScriptTests(unittest.TestCase):
             self.assertEqual(posts, ["workflow-deliver", "release"])
             self.assertIn(receipt["target_sha"], Path("delivery.md").read_text(encoding="utf-8"))
 
+    def test_lite_design_failure_prints_critical_questions_and_current_run_retry(self):
+        from contextlib import chdir, redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from support import test_directory
+        from integrations.loopforge import feature_client, worker_client
+
+        task_id, job_id = str(uuid4()), str(uuid4())
+        context = {"workflow_project_id": "garden", "workflow_id": "garden-feature-lite",
+                   "workflow_run_id": "run-123", "node_id": "design", "node_attempt": 1, "rework": 0,
+                   "delivery_mode": "direct-merge", "upstream": {"id": "baseline-artifact"}, "feedback": ""}
+        task = {**context, "task_id": task_id, "pool_id": "pool", "slot_id": "slot", "base_commit": "a" * 40,
+                "prepared_commit": "a" * 40, "baseline": {"compile": "passed"}, "task_branch": "ai/task-design",
+                "job_id": job_id, "lease": True, "workflow_mode": "staged-feature", "planning_profile": "feature",
+                "publish_checkpoints": True, "artifacts": [], "status": "failed", "current_stage": "plan"}
+        questions = ["Which scene is the target?", "Which greeting is expected?"]
+        job = {"task_id": task_id, "job_id": job_id, "action": "plan", "status": "failed",
+               "failure_kind": "planning_input_required", "error_message": "Acceptance needs more information",
+               "stage_result": {"questions": questions}}
+
+        def request(path, payload=None):
+            if "/operations/" in path:
+                return {"job": job}
+            return job if "/jobs/" in path else task
+
+        stderr = StringIO()
+        with test_directory() as root, chdir(root), redirect_stderr(stderr), patch.object(
+                feature_client, "mounted_evidence", return_value=task), patch.object(
+                worker_client, "planning_context", return_value=context), patch.object(
+                worker_client, "Client", return_value=SimpleNamespace(request=request)):
+            self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
+        error = stderr.getvalue()
+        for question in questions:
+            self.assertIn(question, error)
+        self.assertIn("POST /api/runs/run-123/retry", error)
+        self.assertRegex(error, r'"nodeId"\s*:\s*"design"')
+        self.assertRegex(error, r'"reason"\s*:')
+        self.assertNotIn('"context"', error)
+
     def test_staged_review_reuses_rejected_job_without_resubmission(self):
         import json
         from contextlib import chdir
@@ -636,7 +676,8 @@ class FeatureScriptTests(unittest.TestCase):
         if lite:
             ctx.update(workflow_id="garden-feature-lite", feedback="Clarified visual acceptance")
             planning.update(plan="# Plan\n步骤\n", spec="# Spec\r\n目标\r\n", test_selection={},
-                            manual_validation="Inspect the garden in the Game view.")
+                            manual_validation="Inspect the garden in the Game view.",
+                            manual_reason="The garden composition requires a visual judgment.")
             documents = {"commit_sha": "f" * 40}
             for key, folder in (("plan", "plans"), ("spec", "specs")):
                 documents[key] = {"path": f"docs/superpowers/{folder}/{task_id}.md",
@@ -755,6 +796,7 @@ class FeatureScriptTests(unittest.TestCase):
             self.assertIn(checkout["commit_sha"], test_report)
             if lite:
                 self.assertIn(planning["manual_validation"], test_report)
+                self.assertIn(planning["manual_reason"], test_report)
             self.assertEqual(operations, ["planning-tasks", initial, "plan", "accept-plan", "run", "review"])
 
             ctx.update(node_id="implement", node_attempt=3, rework=1, feedback="Use two trees", upstream=upstream["design"])

@@ -534,7 +534,8 @@ class DevelopmentWorker:
                 raise RequestConflict("Rework does not match the current workflow run")
             attempt = task.get("implementation_attempt", 0)
             if (status == "failed" and stage == "fix" and task.get("rework_pending")
-                    and task["failure_kind"] in REWORK_RETRYABLE):
+                    and (task["failure_kind"] in REWORK_RETRYABLE or
+                         lite and not task.get("test_selection") and task["failure_kind"] == "no_changes")):
                 if (payload["implementation_attempt"] != attempt or payload["feedback"] != task["rework_feedback"]):
                     raise RequestConflict("Use the same implementation attempt and feedback to resume rework")
                 return
@@ -729,7 +730,8 @@ class DevelopmentWorker:
                     task.update(planning_feedback=payload["feedback"], planning=None,
                                 plan_version=task.get("plan_version", 0) + 1)
                 if action == "rework":
-                    if not task.get("rework_pending"):
+                    pending = task.get("rework_pending")
+                    if not pending:
                         if task.get("workflow_id"):
                             if task["failure_kind"] == "review_changes":
                                 task["rework_review"] = task["review_result"]
@@ -738,8 +740,10 @@ class DevelopmentWorker:
                         task.update(rework_pending=True, rework_base_tree=task["revision"],
                                     implementation_attempt=payload["implementation_attempt"],
                                     rework_feedback=payload["feedback"], retry_count=task["retry_count"] + 1)
-                    task.update(**validation_reset(task), status="fixing", current_stage="fix", revision=None, changed_files=[],
-                                implementation_result=None, agent_session_id=None, stage_result={}, failure_kind=None,
+                    # A completed compile-only edit can resume after its report was interrupted.
+                    if not (pending and task.get("workflow_id") and not task.get("test_selection")):
+                        task.update(revision=None, changed_files=[], implementation_result=None, agent_session_id=None)
+                    task.update(**validation_reset(task), status="fixing", current_stage="fix", stage_result={}, failure_kind=None,
                                 error_message=None, exit_code=None)
                 self.store.save_task(db, task)
                 self.store.save_job(db, job)
@@ -1048,6 +1052,7 @@ class DevelopmentWorker:
         stem = f"{task['created_at'][:10]}-unity-{task['task_id']}"
         paths = {"spec": f"docs/superpowers/specs/{stem}-design.md", "plan": f"docs/superpowers/plans/{stem}.md"}
         if task.get("plan_checkpoint") is None:
+            git.checkout_is(ctx, task, task_checkout(task))
             for name, path in paths.items():
                 git.check_path(path)
                 destination = git.root / path
@@ -1056,7 +1061,7 @@ class DevelopmentWorker:
                     raise StageError("dirty_workspace", "An existing design document differs from this task")
                 if not destination.exists():
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_bytes(content)
+                    git.write_worktree_file(path, content)
             snapshot = git.snapshot(ctx, task)
             if set(git.paths_between(ctx, task_checkout(task), snapshot.tree)) != set(paths.values()):
                 raise StageError("dirty_workspace", "The design commit must contain only this task's two documents")
@@ -1124,7 +1129,7 @@ class DevelopmentWorker:
                 raise StageError("plan_evidence_invalid", "Script or assembly changes require a Unity test scope")
         else:
             paths = snapshot.changes
-        if not paths:
+        if not paths or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree")):
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result={
             **result, "changed_files": [entry["path"] for entry in snapshot.changes],
@@ -1141,6 +1146,15 @@ class DevelopmentWorker:
 
     def stage_fix(self, ctx):
         if ctx.job["action"] == "rework":
+            task = ctx.task
+            if task.get("workflow_id") and not task.get("test_selection"):
+                current = ctx.workspace.git.snapshot(ctx, task).tree
+                if task.get("implementation_result"):
+                    if current != task["revision"]:
+                        raise StageError("workspace_changed", "Workspace differs from the completed rework")
+                    return task["implementation_result"]
+                if current != task["rework_base_tree"]:
+                    raise StageError("workspace_changed", "Workspace differs from the candidate being reworked")
             diagnostics = {"kind": "rework_requested", "feedback": ctx.task["rework_feedback"]}
             if review := ctx.task.get("rework_review"):
                 diagnostics["review"] = review

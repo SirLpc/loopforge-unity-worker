@@ -1,7 +1,9 @@
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from development import DevelopmentWorker
 from git_naming import legacy_task_branch
 from process_runner import StageError
 from support import test_directory
@@ -24,6 +26,8 @@ class LiteGitTests(unittest.TestCase):
         self.workspace, self.ctx, self.remote, self.project = test_workspace.WorkspaceTests.workspace(self, self.root)
         self.task_id = "00000000-0000-0000-0000-000000000001"
         self.branch = legacy_task_branch(self.task_id)
+        self.ctx.task = {}
+        self.ctx.save = self.ctx.task.update
 
     def write(self, name, content):
         path = self.project / name
@@ -48,6 +52,36 @@ class LiteGitTests(unittest.TestCase):
 
     def repair(self, commit):
         return self.workspace.repair_baseline_asset_meta(self.ctx, commit)
+
+    def start_compile_only_rework(self):
+        task = self.prepare(repair_baseline=True)
+        self.write("hello.txt", b"approved visual change\n")
+        task.update(workflow_id="game-feature-lite", workflow_mode="staged-feature",
+                    implementation_attempt=1, rework_feedback="Adjust the greeting",
+                    rework_base_tree=self.workspace.snapshot(self.ctx, task).tree, project_rules="",
+                    requirement="Change the greeting", plan="Update the notes", acceptance_criteria=["Review visually"],
+                    planning={"manual_validation": "Inspect the greeting", "manual_reason": "Visual only", "spec": ""})
+        self.ctx.task, self.ctx.save = task, task.update
+        self.ctx.job = {"action": "rework"}
+        self.ctx.settings = self.workspace.cfg
+        self.ctx.workspace = SimpleNamespace(git=self.workspace, agent=Mock())
+        self.ctx.workspace.agent.execute.return_value = {"success": True, "summary": "No edits"}
+        return DevelopmentWorker.__new__(DevelopmentWorker)
+
+    def test_compile_only_rework_rejects_an_unassociated_edit_before_the_agent(self):
+        worker = self.start_compile_only_rework()
+        self.write("elsewhere.txt", b"unassociated change")
+        with self.assertRaises(StageError) as error:
+            worker.stage_fix(self.ctx)
+        self.assertEqual(error.exception.kind, "workspace_changed")
+        self.ctx.workspace.agent.execute.assert_not_called()
+
+    def test_compile_only_rework_requires_changes_since_the_reviewed_candidate(self):
+        worker = self.start_compile_only_rework()
+        with self.assertRaises(StageError) as error:
+            worker.stage_fix(self.ctx)
+        self.assertEqual(error.exception.kind, "no_changes")
+        self.assertIsNone(self.ctx.task.get("revision"))
 
     def test_prepare_for_repair_checks_out_the_fetched_base(self):
         self.write("Assets/New.png", b"new contents")

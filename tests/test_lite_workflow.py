@@ -6,11 +6,15 @@ import sys
 import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from development import DevelopmentWorker
+from git_workspace import GitWorkspace
+from process_runner import StageError
 from support import test_directory
 from test_mvp import TOKEN
 from test_workflow import FixtureRunner
@@ -114,6 +118,40 @@ class LiteWorkflowTests(unittest.TestCase):
     def task(self):
         return self.client.get(f"/api/v1/tasks/{self.task_id}").json()
 
+    def test_prepare_retry_keeps_selected_base_after_hydration_failure(self):
+        created = self.create()
+        self.task_id = created.json()["task_id"]
+        base = git(self.remote, "rev-parse", "main")
+        with patch.object(GitWorkspace, "hydrate_checkout", side_effect=StageError("git_failed", "interrupted")):
+            self.assertEqual(self.stage("prepare", expected="failed")["failure_kind"], "git_failed")
+
+        author = self.root / "author"
+        git(self.root, "clone", str(self.remote), str(author))
+        git(author, "commit", "--allow-empty", "-m", "Advance remote main")
+        git(author, "push", "origin", "main")
+        self.assertNotEqual(base, git(self.remote, "rev-parse", "main"))
+        self.stage("prepare")
+        self.assertEqual(self.task()["prepared_commit"], base)
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), base)
+
+    def test_design_retry_after_interrupted_worktree_document_write(self):
+        self.task_id = self.create().json()["task_id"]
+        self.stage("prepare")
+        write_bytes = Path.write_bytes
+
+        def interrupt(path, data):
+            if data.startswith(b"# Artwork notes"):
+                write_bytes(path, data[:10])
+                raise OSError("document write interrupted")
+            return write_bytes(path, data)
+
+        with patch.object(Path, "write_bytes", interrupt):
+            self.stage("plan", feedback="", expected="failed")
+        self.stage("plan", feedback="")
+        plan = self.task()["planning"]
+        for key in ("spec", "plan"):
+            self.assertEqual((self.project / plan["documents"][key]["path"]).read_bytes(), plan[key].encode())
+
     def test_prepare_plan_candidate_and_approved_merge(self):
         asset = self.project / "Assets/Icon.png"
         asset.parent.mkdir()
@@ -158,8 +196,13 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "show", f"{source}:hello.txt"), "new artwork greeting")
         review = self.stage("review", expected="failed")
         self.assertEqual(review["failure_kind"], "review_changes")
-        self.stage("rework", after_job=review["job_id"], workflow_run_id="run-lite", implementation_attempt=1,
-                   feedback="Review summary sent by the relay")
+        rework = {"workflow_run_id": "run-lite", "implementation_attempt": 1,
+                  "feedback": "Review summary sent by the relay"}
+        with patch.object(DevelopmentWorker, "report", side_effect=OSError("report interrupted")):
+            interrupted = self.stage("rework", after_job=review["job_id"], expected="failed", **rework)
+        self.assertEqual(interrupted["failure_kind"], "report_io_failed")
+        self.stage("rework", after_job=interrupted["job_id"], **rework)
+        self.assertEqual(len(self.agent.diagnostics), 1)
         self.assertIn("Item 14", self.agent.diagnostics[0]["review"]["issues"][-1]["description"])
         self.stage("run")
         self.stage("review")
