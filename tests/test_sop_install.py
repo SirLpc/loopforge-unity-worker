@@ -304,6 +304,25 @@ class InstallSopsTests(unittest.TestCase):
                 self.assertEqual([(book["id"], book["bindings"][0]["workflowId"]) for book in selected],
                                  [("feature-lite", "garden-feature-lite")])
 
+    def test_lite_default_preserves_the_legacy_implicit_binding_id(self):
+        target = install_sops.Target("garden", "sandbox", "https://worker.example.test")
+        workflow = install_sops.staged_feature_workflow(target, "worker", "context", "garden", direct_merge=True, lite=True)
+        workflow.update(status="published", revision=2, publishedRevision=2)
+        project = {"id": "garden", "workflowId": "garden-feature"}
+
+        def api(method, path, value=None):
+            if method == "PUT":
+                self.assertEqual(path, "/api/projects")
+                project.update(value)
+            if path == "/api/workflows/garden-feature-lite":
+                return workflow
+            return project
+
+        with tempfile.TemporaryDirectory() as directory:
+            install_sops.set_lite_default("garden", api, Path(directory))
+        original = next(book for book in project["sopPlaybooks"] if book["id"] == "default")
+        self.assertEqual(original["bindings"], [{"id": "sop-default", "workflowId": "garden-feature", "order": 1}])
+
     def test_direct_merge_preflight_requires_worker_capability_and_selected_pool(self):
         worker = self.responses["/api/v1/workers"]["workers"][0]
         pool = self.responses["/api/v1/pools"]["pools"][0]

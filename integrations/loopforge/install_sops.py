@@ -563,7 +563,7 @@ def set_lite_default(project_id, api, output_dir):
     if not books:
         bindings = project.get("sopBindings") or []
         if not bindings and project.get("workflowId"):
-            bindings = [{"id": "sop-" + project["workflowId"], "workflowId": project["workflowId"], "order": 1}]
+            bindings = [{"id": "sop-default", "workflowId": project["workflowId"], "order": 1}]
         if bindings:
             books.append({"id": "default", "name": "默认流程", "bindings": bindings})
     selected = next((book for book in books if book["id"] == "feature-lite"), None)
