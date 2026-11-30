@@ -163,6 +163,7 @@ class LiteGitTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", "main"), commit)
 
     def test_bad_guid_format_keeps_other_import_settings(self):
+        git(self.project, "config", "core.autocrlf", "false")
         self.seed_asset()
         self.commit_main("Import asset")
         corrupt = (f"fileFormatVersion: 2\r\nguid:  {ORIGINAL_GUID}\r\n"
