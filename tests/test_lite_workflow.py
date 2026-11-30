@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import secrets
 import sys
@@ -24,6 +25,9 @@ WORKFLOW = "game-feature-lite"
 
 
 class VisualAgent:
+    def __init__(self):
+        self.diagnostics = []
+
     def design_lite(self, ctx, briefing):
         return {
             "requirement_summary": "Update the greeting artwork notes",
@@ -38,10 +42,21 @@ class VisualAgent:
         }
 
     def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
+        attempt = ctx.task["implementation_attempt"]
         if review:
+            if attempt == 0:
+                issues = [{"file": "hello.txt", "line": 1, "severity": "medium",
+                           "description": f"Item {item} requires visual wording revision. " + "Details " * 50,
+                           "suggestion": f"Update the wording associated with item {item}."}
+                          for item in range(15)]
+                return {"verdict": "request_changes", "summary": "Adjust the artwork notes", "issues": issues,
+                        "reviewed_files": [], "session_id": "review-lite-first"}
             return {"verdict": "pass", "summary": "Artwork notes verified", "issues": [],
                     "reviewed_files": [], "session_id": "review-lite"}
-        (ctx.settings.project / "hello.txt").write_text("new artwork greeting\n", encoding="utf-8")
+        if attempt:
+            self.diagnostics.append(json.loads(prompt.rsplit("\n\n", 1)[1])["previous_failure"])
+        greeting = "new artwork greeting" if not attempt else f"revised artwork greeting {attempt}"
+        (ctx.settings.project / "hello.txt").write_text(greeting + "\n", encoding="utf-8")
         return {"success": True, "summary": "Updated notes", "changed_files": ["hello.txt"],
                 "implementation_notes": [], "known_issues": [], "session_id": "implementation-lite"}
 
@@ -62,8 +77,9 @@ class LiteWorkflowTests(unittest.TestCase):
                            ocr_exe=sys.executable)
         slot = SlotSettings("slot", "game", True, settings)
         pool = PoolSettings("game", identity, (slot,), direct_merge=True)
+        self.agent = VisualAgent()
         app = create_app(ServiceSettings("game", "slot", {"game": pool}), runner=FixtureRunner(self.root),
-                         agent=VisualAgent())
+                         agent=self.agent)
         self.client = self.enterContext(TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"}))
         self.enterContext(patch("development.collect_ocr_evidence", return_value={
             "mode": "delegation", "rules": [], "reviewable_files": [], "excluded_files": []}))
@@ -76,18 +92,21 @@ class LiteWorkflowTests(unittest.TestCase):
                 "requirement": "Update the greeting artwork notes", **extra}
         return self.client.post("/api/v1/planning-tasks", json=body)
 
-    def action(self, action, **payload):
-        return self.client.post(f"/api/v1/tasks/{self.task_id}/{action}",
+    def action(self, action, *, after_job=None, **payload):
+        path = f"/api/v1/tasks/{self.task_id}/{action}"
+        if after_job:
+            path += f"?after_job={after_job}"
+        return self.client.post(path,
                                 json={"request_id": str(uuid4()), **payload})
 
-    def stage(self, action, **payload):
+    def stage(self, action, *, expected="succeeded", **payload):
         response = self.action(action, **payload)
         self.assertEqual(response.status_code, 202, response.text)
         job_id = response.json()["job_id"]
         for _ in range(500):
             job = self.client.get(f"/api/v1/jobs/{job_id}").json()
             if job["status"] not in {"queued", "running"}:
-                self.assertEqual(job["status"], "succeeded", job)
+                self.assertEqual(job["status"], expected, job)
                 return job
             time.sleep(0.04)
         self.fail(f"Job {job_id} did not finish")
@@ -137,7 +156,20 @@ class LiteWorkflowTests(unittest.TestCase):
         source = verified["verification"]["checkout"]["commit_sha"]
         self.assertEqual(git(self.remote, "rev-parse", source + "^"), plan_commit)
         self.assertEqual(git(self.remote, "show", f"{source}:hello.txt"), "new artwork greeting")
+        review = self.stage("review", expected="failed")
+        self.assertEqual(review["failure_kind"], "review_changes")
+        self.stage("rework", after_job=review["job_id"], workflow_run_id="run-lite", implementation_attempt=1,
+                   feedback="Review summary sent by the relay")
+        self.assertIn("Item 14", self.agent.diagnostics[0]["review"]["issues"][-1]["description"])
+        self.stage("run")
         self.stage("review")
+        self.stage("rework", workflow_run_id="run-lite", implementation_attempt=2,
+                   feedback="Human approval: use the final artwork greeting.")
+        self.assertEqual(self.agent.diagnostics[1]["feedback"], "Human approval: use the final artwork greeting.")
+        self.assertNotIn("review", self.agent.diagnostics[1])
+        self.stage("run")
+        self.stage("review")
+        self.assertEqual(self.task()["task_branch"], prepared["task_branch"])
 
         claims = {**claims_for(self.task()), "delivery_mode": "direct-merge"}
         self.assertEqual(self.action("workflow-deliver", approval=sign_approval(
@@ -146,7 +178,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.stage("workflow-deliver", approval=proof)
         self.stage("release")
         self.assertFalse(self.task()["lease"])
-        self.assertEqual(git(self.remote, "show", "main:hello.txt"), "new artwork greeting")
+        self.assertEqual(git(self.remote, "show", "main:hello.txt"), "revised artwork greeting 2")
 
     def test_workflow_id_cannot_target_a_different_project(self):
         self.assertEqual(self.create(workflow_id="other-feature-lite").status_code, 422)

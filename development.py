@@ -730,6 +730,11 @@ class DevelopmentWorker:
                                 plan_version=task.get("plan_version", 0) + 1)
                 if action == "rework":
                     if not task.get("rework_pending"):
+                        if task.get("workflow_id"):
+                            if task["failure_kind"] == "review_changes":
+                                task["rework_review"] = task["review_result"]
+                            else:
+                                task.pop("rework_review", None)
                         task.update(rework_pending=True, rework_base_tree=task["revision"],
                                     implementation_attempt=payload["implementation_attempt"],
                                     rework_feedback=payload["feedback"], retry_count=task["retry_count"] + 1)
@@ -1136,7 +1141,10 @@ class DevelopmentWorker:
 
     def stage_fix(self, ctx):
         if ctx.job["action"] == "rework":
-            return self.agent_implementation(ctx, {"kind": "rework_requested", "feedback": ctx.task["rework_feedback"]})
+            diagnostics = {"kind": "rework_requested", "feedback": ctx.task["rework_feedback"]}
+            if review := ctx.task.get("rework_review"):
+                diagnostics["review"] = review
+            return self.agent_implementation(ctx, diagnostics)
         result = ctx.task["stage_result"]
         diagnostics = {"kind": ctx.task["failure_kind"], "message": ctx.task["error_message"], "result": result}
         if log := result.get("log"):
