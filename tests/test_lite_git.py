@@ -1,0 +1,320 @@
+import unittest
+
+from git_naming import legacy_task_branch
+from process_runner import StageError
+from support import test_directory
+import test_workspace
+from test_workspace import git
+
+
+ORIGINAL_GUID = "a" * 32
+OTHER_GUID = "b" * 32
+THIRD_GUID = "c" * 32
+
+
+def metadata(guid):
+    return f"fileFormatVersion: 2\nguid: {guid}\nDefaultImporter: {{}}\n".encode()
+
+
+class LiteGitTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(test_directory())
+        self.workspace, self.ctx, self.remote, self.project = test_workspace.WorkspaceTests.workspace(self, self.root)
+        self.task_id = "00000000-0000-0000-0000-000000000001"
+        self.branch = legacy_task_branch(self.task_id)
+
+    def write(self, name, content):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    def commit_main(self, message="Change assets"):
+        git(self.project, "add", "--all")
+        git(self.project, "commit", "-m", message)
+        git(self.project, "push", "origin", "main")
+        return git(self.project, "rev-parse", "HEAD")
+
+    def seed_asset(self, path="Assets/Icon.png", guid=ORIGINAL_GUID, blob=b"original contents"):
+        self.write(path, blob)
+        self.write(path + ".meta", metadata(guid))
+
+    def remove(self, path):
+        (self.project / path).unlink()
+
+    def prepare(self, **options):
+        return {"task_id": self.task_id, **self.workspace.prepare(self.ctx, self.branch, **options)}
+
+    def repair(self, commit):
+        return self.workspace.repair_baseline_asset_meta(self.ctx, commit)
+
+    def test_prepare_for_repair_checks_out_the_fetched_base(self):
+        self.write("Assets/New.png", b"new contents")
+        commit = self.commit_main()
+
+        task = self.prepare(repair_baseline=True)
+
+        self.assertEqual(task["base_commit"], commit)
+        self.assertEqual(git(self.project, "branch", "--show-current"), self.branch)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_recovers_exact_asset_and_folder_meta_from_history(self):
+        self.seed_asset("Assets/Art/Icon.png")
+        self.write("Assets/Art.meta", metadata(OTHER_GUID))
+        self.commit_main("Import art")
+        self.remove("Assets/Art/Icon.png.meta")
+        self.remove("Assets/Art.meta")
+        self.write("Assets/.hidden/scratch.txt", b"outside scope")
+        commit = self.commit_main("Remove metadata")
+
+        task = self.prepare(repair_baseline=True)
+        paths = self.repair(commit)
+
+        self.assertEqual(paths, ["Assets/Art.meta", "Assets/Art/Icon.png.meta"])
+        self.assertEqual((self.project / paths[0]).read_bytes(), metadata(OTHER_GUID))
+        self.assertEqual((self.project / paths[1]).read_bytes(), metadata(ORIGINAL_GUID))
+        snapshot = self.workspace.snapshot(self.ctx, task, check_meta=True)
+        repair = self.workspace.commit(self.ctx, task, snapshot, "Restore art metadata")
+        self.workspace.assert_baseline_asset_meta(self.ctx, repair)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), commit)
+
+    def test_bad_guid_format_keeps_other_import_settings(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        corrupt = (f"fileFormatVersion: 2\r\nguid:  {ORIGINAL_GUID}\r\n"
+                   "TextureImporter:\r\n  isReadable: 1\r\n").encode()
+        self.write("Assets/Icon.png.meta", corrupt)
+        commit = self.commit_main("Change import settings and corrupt GUID spacing")
+        self.prepare(repair_baseline=True)
+
+        self.assertEqual(self.repair(commit), ["Assets/Icon.png.meta"])
+        self.assertEqual((self.project / "Assets/Icon.png.meta").read_bytes(),
+                         corrupt.replace(b"guid:  ", b"guid: "))
+
+    def test_recovers_a_missing_guid_line_when_other_fields_match_history(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        original = metadata(ORIGINAL_GUID)
+        self.write("Assets/Icon.png.meta", original.replace(f"guid: {ORIGINAL_GUID}\n".encode(), b""))
+        commit = self.commit_main("Remove GUID line")
+        self.prepare(repair_baseline=True)
+
+        self.assertEqual(self.repair(commit), ["Assets/Icon.png.meta"])
+        self.assertEqual((self.project / "Assets/Icon.png.meta").read_bytes(), original)
+
+    def test_resumes_a_partially_written_repair(self):
+        self.seed_asset("Assets/First.png", THIRD_GUID)
+        self.seed_asset("Assets/Icon.png")
+        self.commit_main("Import assets")
+        self.remove("Assets/First.png.meta")
+        self.remove("Assets/Icon.png.meta")
+        commit = self.commit_main("Remove metadata")
+        self.prepare(repair_baseline=True)
+        self.write("Assets/First.png.meta", metadata(THIRD_GUID))
+
+        self.assertEqual(self.repair(commit), ["Assets/First.png.meta", "Assets/Icon.png.meta"])
+        self.assertEqual((self.project / "Assets/Icon.png.meta").read_bytes(), metadata(ORIGINAL_GUID))
+
+    def test_blocks_repair_if_meta_destination_has_a_tracked_directory(self):
+        self.seed_asset("Assets/First.png", THIRD_GUID)
+        self.seed_asset("Assets/Icon.png")
+        self.commit_main("Import assets")
+        self.remove("Assets/First.png.meta")
+        self.remove("Assets/Icon.png.meta")
+        self.write("Assets/Icon.png.meta/record.txt", b"obstructed")
+        self.write("Assets/Icon.png.meta/record.txt.meta", metadata(OTHER_GUID))
+        commit = self.commit_main("Obstruct a metadata destination")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Icon.png.meta", str(error.exception))
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_format_repair_rejects_a_different_well_formed_guid_in_the_broken_line(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        malformed = f"fileFormatVersion: 2\nguid:  {OTHER_GUID}\n".encode()
+        self.write("Assets/Icon.png.meta", malformed)
+        commit = self.commit_main("Different GUID has bad spacing")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertEqual((self.project / "Assets/Icon.png.meta").read_bytes(), malformed)
+
+    def test_blocks_restoration_for_a_new_asset_with_old_path_and_content(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        self.remove("Assets/Icon.png")
+        self.remove("Assets/Icon.png.meta")
+        self.commit_main("Remove the original asset")
+        self.write("Assets/Icon.png", b"original contents")
+        commit = self.commit_main("Import new asset with the same bytes")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Icon.png.meta", str(error.exception))
+        self.assertFalse((self.project / "Assets/Icon.png.meta").exists())
+
+    def test_blocks_restoration_after_the_asset_was_replaced_when_meta_was_lost(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        self.remove("Assets/Icon.png.meta")
+        self.write("Assets/Icon.png", b"new contents")
+        commit = self.commit_main("Replace the asset with different content")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertFalse((self.project / "Assets/Icon.png.meta").exists())
+
+    def test_blocks_multiple_history_guids_for_the_same_asset(self):
+        self.seed_asset()
+        self.commit_main("Import asset")
+        self.write("Assets/Icon.png.meta", metadata(OTHER_GUID))
+        self.commit_main("Assign a second GUID")
+        self.remove("Assets/Icon.png.meta")
+        commit = self.commit_main("Remove the identifying metadata")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Icon.png.meta", str(error.exception))
+        self.assertFalse((self.project / "Assets/Icon.png.meta").exists())
+
+    def test_blocks_reused_guid_without_writing_other_valid_repairs(self):
+        self.seed_asset("Assets/First.png", THIRD_GUID)
+        self.seed_asset("Assets/Icon.png")
+        self.commit_main("Import two assets")
+        self.remove("Assets/First.png.meta")
+        self.remove("Assets/Icon.png.meta")
+        self.seed_asset("Assets/Other.png", ORIGINAL_GUID.upper())
+        commit = self.commit_main("Move a GUID to another asset")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Other.png.meta", str(error.exception))
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_blocks_guid_collision_between_two_proposed_restorations(self):
+        self.seed_asset("Assets/First.png")
+        self.seed_asset("Assets/Icon.png")
+        self.commit_main("Import two assets with a duplicate GUID")
+        self.remove("Assets/First.png.meta")
+        self.remove("Assets/Icon.png.meta")
+        commit = self.commit_main("Remove both metadata files")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.repair(commit)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Icon.png.meta", str(error.exception))
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def local_checkpoint(self, task):
+        self.write("design.md", b"design evidence\n")
+        snapshot = self.workspace.snapshot(self.ctx, task)
+        return self.workspace.commit(self.ctx, task, snapshot, "Record design")
+
+    def test_snapshot_displays_cumulative_changes_from_base_with_working_checkout(self):
+        task = self.prepare()
+        task["working_commit"] = self.local_checkpoint(task)
+        self.write("hello.txt", b"new\n")
+
+        snapshot = self.workspace.snapshot(self.ctx, task)
+
+        self.assertEqual(snapshot.changes, [{"path": "design.md", "status": "A"},
+                                            {"path": "hello.txt", "status": "M"}])
+        diff = self.workspace.diff(self.ctx, task, snapshot)
+        self.assertIn(b"+design evidence", diff)
+        self.assertIn(b"+new", diff)
+        commit = self.workspace.commit(self.ctx, task, snapshot, "Implement feature")
+        self.assertEqual(git(self.project, "rev-parse", commit + "^"), task["working_commit"])
+
+    def test_snapshot_keeps_deletions_from_prior_local_commits(self):
+        task = self.prepare()
+        self.remove("hello.txt")
+        snapshot = self.workspace.snapshot(self.ctx, task)
+        task["working_commit"] = self.workspace.commit(self.ctx, task, snapshot, "Remove old content")
+        self.write("design.md", b"design evidence\n")
+
+        snapshot = self.workspace.snapshot(self.ctx, task)
+        commit = self.workspace.commit(self.ctx, task, snapshot, "Record design")
+
+        self.assertEqual(snapshot.changes, [{"path": "design.md", "status": "A"},
+                                            {"path": "hello.txt", "status": "D"}])
+        self.assertEqual(git(self.project, "diff", "--name-status", commit + "^", commit), "A\tdesign.md")
+
+    def test_adopts_checkpoint_from_working_checkout(self):
+        task = self.prepare()
+        task["working_commit"] = self.local_checkpoint(task)
+        self.write("hello.txt", b"new\n")
+        git(self.project, "add", "hello.txt")
+        tree = git(self.project, "write-tree")
+        git(self.project, "reset", "--mixed", "HEAD")
+        commit = git(self.project, "commit-tree", tree, "-p", task["working_commit"], "-m", "Implement feature")
+
+        self.workspace.adopt_checkpoint(self.ctx, {**task, "approved_revision": tree}, commit)
+
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), commit)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_first_publish_uses_an_explicit_empty_remote_lease_at_a_local_parent(self):
+        task = self.prepare()
+        parent = self.local_checkpoint(task)
+        tree = git(self.project, "rev-parse", "HEAD^{tree}")
+        commit = git(self.project, "commit-tree", tree, "-p", parent, "-m", "Publish candidate")
+        receipt = {"commit_sha": commit, "parent": parent, "confirmed": False, "previous_remote": ""}
+
+        self.workspace.confirm_checkpoint(self.ctx, task, receipt)
+
+        self.assertEqual(git(self.remote, "rev-parse", self.branch), commit)
+
+    def test_next_publish_can_expect_a_remote_tip_older_than_its_local_parent(self):
+        task = self.prepare()
+        previous = self.local_checkpoint(task)
+        git(self.project, "push", "origin", self.branch)
+        self.write("hello.txt", b"intermediate\n")
+        git(self.project, "commit", "-am", "Local checkpoint")
+        parent = git(self.project, "rev-parse", "HEAD")
+        tree = git(self.project, "rev-parse", "HEAD^{tree}")
+        commit = git(self.project, "commit-tree", tree, "-p", parent, "-m", "Publish candidate")
+        receipt = {"commit_sha": commit, "parent": parent, "confirmed": False, "previous_remote": previous}
+
+        self.workspace.confirm_checkpoint(self.ctx, task, receipt)
+
+        self.assertEqual(git(self.remote, "rev-parse", self.branch), commit)
+
+    def test_publish_rejects_rewriting_the_recorded_remote_tip(self):
+        task = self.prepare()
+        published = self.local_checkpoint(task)
+        git(self.project, "push", "origin", self.branch)
+        git(self.project, "reset", "--hard", task["base_commit"])
+        self.write("different.md", b"other design\n")
+        git(self.project, "add", "different.md")
+        git(self.project, "commit", "-m", "Record a different design")
+        parent = git(self.project, "rev-parse", "HEAD")
+        tree = git(self.project, "rev-parse", "HEAD^{tree}")
+        commit = git(self.project, "commit-tree", tree, "-p", parent, "-m", "Publish candidate")
+        receipt = {"commit_sha": commit, "parent": parent, "confirmed": False, "previous_remote": published}
+
+        with self.assertRaises(StageError) as error:
+            self.workspace.confirm_checkpoint(self.ctx, task, receipt)
+
+        self.assertEqual(error.exception.kind, "push_conflict")
+        self.assertEqual(git(self.remote, "rev-parse", self.branch), published)

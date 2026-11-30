@@ -27,7 +27,18 @@ SECRET_PATTERN = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:gh[pousr]_[
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 GUID_LINE = "^guid: [a-fA-F0-9]{32}[ \t]*\r?$"
 GUID = re.compile(GUID_LINE.encode("ascii"), re.M)
+GUID_FIELD = re.compile(rb"^guid[ \t]*:([^\r\n]*)", re.I | re.M)
+GUID_VALUE = re.compile(rb"[a-f0-9]{32}", re.I)
 ASSET_CONTAINER_SUFFIXES = {".androidlib", ".androidpack", ".bundle", ".framework", ".plugin"}
+
+
+def task_checkout(task) -> str:
+    return task.get("working_commit") or task["base_commit"]
+
+
+def baseline_meta_error(commit, path, reason):
+    return StageError("baseline_asset_metadata", f"Cannot repair Unity metadata for {path} ({reason})",
+                      result={"base_commit": commit, "meta_path": path, "reason": reason})
 
 
 def has_hidden_index_entries(path):
@@ -317,18 +328,22 @@ class GitWorkspace:
             raise StageError("push_conflict", "Push target returned an unexpected task reference")
         return commit
 
-    def assert_baseline_asset_meta(self, ctx, commit):
-        asset_root = self.asset_prefix.as_posix()
-        _, raw = self.git(ctx, "--literal-pathspecs", "ls-tree", "-r", "-t", "-z", commit,
-                          "--", asset_root, limit=None)
-        files, directories = set(), set()
-        for row in raw.decode("utf-8").split("\0"):
-            if not row:
-                continue
+    def tree_entries(self, ctx, commit, *paths, options=()):
+        _, raw = self.git(ctx, "--literal-pathspecs", "ls-tree", *options, "-z", commit, "--", *paths, limit=None)
+        entries = {}
+        for row in raw.decode("utf-8").split("\0")[:-1]:
             entry, path = row.split("\t", 1)
+            mode, _, oid = entry.split()
+            entries[path] = (mode, oid)
+        return entries
+
+    def _baseline_asset_metadata(self, ctx, commit):
+        asset_root = self.asset_prefix.as_posix()
+        entries = self.tree_entries(ctx, commit, asset_root, options=("-r", "-t"))
+        files, directories = set(), set()
+        for path, (mode, _) in entries.items():
             if not path.startswith(asset_root + "/"):
                 continue
-            mode = entry.split(" ", 1)[0]
             if mode in {"100644", "100755"}:
                 files.add(path)
             elif mode in {"040000", "160000"}:
@@ -362,6 +377,10 @@ class GitWorkspace:
             without_guid = {row.decode("utf-8").split(":", 1)[1] for row in raw.split(b"\0") if row}
             invalid = sorted(paired & without_guid)
 
+        return entries, missing, invalid
+
+    def assert_baseline_asset_meta(self, ctx, commit):
+        _, missing, invalid = self._baseline_asset_metadata(ctx, commit)
         if missing or invalid:
             result = {"base_commit": commit}
             if missing:
@@ -374,6 +393,130 @@ class GitWorkspace:
             else:
                 message = "Missing .meta files in the Unity Git baseline. Commit the missing files, then start a new task."
             raise StageError("baseline_asset_metadata", message, result=result)
+
+    def _recover_asset_meta(self, ctx, commit, path):
+        asset = path.removesuffix(".meta")
+        cache = {}
+
+        def identity(entry):
+            if entry is None:
+                return None
+            mode, oid = entry
+            if mode != "040000":
+                return ("file" if mode in {"100644", "100755"} else mode), oid
+            if oid not in cache:
+                # Child .meta losses do not make a different asset directory.
+                children = self.tree_entries(ctx, oid, options=("-r",))
+                cache[oid] = {name: value for name, value in children.items() if not name.endswith(".meta")}
+            return mode, cache[oid]
+
+        entries = self.tree_entries(ctx, commit, asset, path)
+        current = identity(entries.get(asset))
+        if not current or current[0] not in {"file", "040000", "160000"}:
+            raise baseline_meta_error(commit, path, "unsupported asset type")
+        history = self.text(ctx, "--literal-pathspecs", "log", "--first-parent", "--full-history", "--format=%H",
+                            "--no-renames", commit, "--", asset, path, limit=None)
+        content = guid = None
+        seen = set()
+        for ancestor in history.splitlines():
+            entries = self.tree_entries(ctx, ancestor, asset, path)
+            if identity(entries.get(asset)) != current:
+                # Do not recover across deletion, replacement or unknown ancestry.
+                break
+            mode, oid = entries.get(path, ("", ""))
+            if mode not in {"100644", "100755"} or oid in seen:
+                continue
+            seen.add(oid)
+            candidate = self.git(ctx, "cat-file", "blob", oid)[1]
+            fields = list(GUID_FIELD.finditer(candidate))
+            if b"\0" in candidate or len(fields) != 1 or not GUID.fullmatch(fields[0].group()):
+                continue
+            value = fields[0][1].strip()
+            if guid is not None and guid.lower() != value.lower():
+                raise baseline_meta_error(commit, path, "multiple GUIDs in the history of this asset")
+            if guid is None:
+                guid, content = value, candidate
+        if guid is None:
+            raise baseline_meta_error(commit, path, "no valid metadata for the same asset in the first-parent history")
+        return guid, content
+
+    def _repair_meta_guid(self, ctx, commit, path, guid, historic):
+        original = self.git(ctx, "show", f"{commit}:{path}")[1]
+        fields = list(GUID_FIELD.finditer(original))
+        if not fields:
+            start, end = GUID.search(historic).span()
+            if historic[end:end + 1] == b"\n":
+                end += 1
+            if original == historic[:start] + historic[end:]:
+                return historic
+        if b"\0" in original or len(fields) != 1:
+            raise baseline_meta_error(commit, path, "cannot identify one GUID field to repair")
+        field = fields[0]
+        if any(value.lower() != guid.lower() for value in GUID_VALUE.findall(field[1])):
+            raise baseline_meta_error(commit, path, "the malformed field contains a different GUID")
+        return original[:field.start()] + b"guid: " + guid + original[field.end():]
+
+    def repair_baseline_asset_meta(self, ctx, commit) -> list[str]:
+        self.validate(ctx)
+        if self.text(ctx, "rev-parse", "HEAD") != commit:
+            raise StageError("workspace_changed", "HEAD no longer matches the Unity baseline")
+        self.assert_submodules_clean(ctx)
+        entries, missing, invalid = self._baseline_asset_metadata(ctx, commit)
+        missing, invalid = set(missing), set(invalid)
+        proposals = {}
+        owners = {}
+
+        for path in sorted(missing | invalid):
+            if path in missing and path in entries:
+                raise baseline_meta_error(commit, path, "the destination is occupied by a tracked non-file entry")
+            try:
+                self.check_path(path)
+            except StageError as error:
+                raise baseline_meta_error(commit, path, str(error)) from error
+            guid, historic = self._recover_asset_meta(ctx, commit, path)
+            content = self._repair_meta_guid(ctx, commit, path, guid, historic) if path in invalid else historic
+            owner_key = guid.lower()
+            if owner_key in owners:
+                raise baseline_meta_error(commit, path, f"the proposed GUID is also claimed by {owners[owner_key]}")
+            owners[owner_key] = path
+            proposals[path] = content
+
+        if proposals:
+            if missing:
+                paths = ("\0".join(missing) + "\0").encode("utf-8")
+                _, ignored = self.git(ctx, "check-ignore", "-z", "--stdin", "--no-index", allowed=(0, 1), data=paths)
+                if ignored:
+                    path = ignored.split(b"\0")[0].decode()
+                    raise baseline_meta_error(commit, path, "the destination is ignored in Git")
+            # Search all tracked .meta files for affected GUIDs, including paths
+            # outside the Unity import rules. Count only their own GUID fields.
+            _, raw = self.git(ctx, "grep", "-ilz", "-a", "--no-textconv", "-F", "-f", "-", commit,
+                              "--", f":(glob){self.asset_prefix}/**/*.meta",
+                              allowed=(0, 1), data=b"\n".join(owners) + b"\n", limit=None)
+            for row in raw.decode("utf-8").split("\0")[:-1]:
+                path = row.split(":", 1)[1]
+                if path in proposals:
+                    continue
+                content = self.git(ctx, "show", f"{commit}:{path}")[1]
+                for field in GUID_FIELD.finditer(content):
+                    guid = field[1].strip().lower()
+                    if guid in owners:
+                        raise baseline_meta_error(commit, owners[guid], f"the proposed GUID is already claimed by {path}")
+
+        written = set()
+        for state, path in self.status(ctx):
+            if (path not in proposals or state != ("??" if path in missing else " M")
+                    or (self.root / path).read_bytes() != proposals[path]):
+                raise StageError("dirty_workspace", "Workspace changed before Unity metadata repair",
+                                 result={"dirty_paths": [path]})
+            written.add(path)
+        for path in sorted(missing - written):
+            if (self.root / path).exists():
+                raise baseline_meta_error(commit, path, "the destination is already present in the checkout")
+        for path, content in proposals.items():
+            if path not in written:
+                (self.root / path).write_bytes(content)
+        return list(proposals)
 
     def uses_lfs(self, ctx, revision):
         code, _ = self.git(ctx, "grep", "-I", "-l", "-F", "filter=lfs", revision,
@@ -425,7 +568,7 @@ class GitWorkspace:
         else:
             self.git(ctx, "lfs", "pull", remote)
 
-    def prepare(self, ctx, branch):
+    def prepare(self, ctx, branch, *, repair_baseline=False):
         self.clean(ctx)
         self.assert_safe_tree(ctx, "HEAD")
         cfg = self.cfg
@@ -438,7 +581,8 @@ class GitWorkspace:
                  f"refs/heads/{cfg.base_branch}")
         commit = self.text(ctx, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
         self.validate_unity_revision(ctx, commit)
-        self.assert_baseline_asset_meta(ctx, commit)
+        if not repair_baseline:
+            self.assert_baseline_asset_meta(ctx, commit)
         lfs = self.validate_lfs_filters(ctx, commit)
         current = self.text(ctx, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
         if current == branch:
@@ -470,7 +614,8 @@ class GitWorkspace:
             self.checkout_is(ctx, {"task_branch": destination}, base)
 
     def snapshot(self, ctx, task, *, check_meta=False):
-        self.checkout_is(ctx, task, task["base_commit"])
+        checkout = task_checkout(task)
+        self.checkout_is(ctx, task, checkout)
         self.assert_submodules_clean(ctx)
         rows = self.status(ctx)
         for state, path in rows:
@@ -483,7 +628,7 @@ class GitWorkspace:
                 raise StageError("unsafe_change", "Changes inside submodules need manual delivery")
         index = ctx.directory / f"index-{uuid4().hex}"
         try:
-            self.git(ctx, "read-tree", task["base_commit"], index=index)
+            self.git(ctx, "read-tree", checkout, index=index)
             self.stage_paths(ctx, [path for _, path in rows], index=index)
             tree = self.text(ctx, "write-tree", index=index)
         finally:
@@ -611,19 +756,20 @@ class GitWorkspace:
                      data=data, index=index)
 
     def commit(self, ctx, task, snapshot, message):
-        self.stage_paths(ctx, [entry["path"] for entry in snapshot.changes])
+        checkout = task_checkout(task)
+        self.checkout_is(ctx, task, checkout)
+        self.stage_paths(ctx, self.paths_between(ctx, checkout, snapshot.tree))
         if self.text(ctx, "write-tree") != snapshot.tree:
             raise StageError("workspace_changed", "The staged tree no longer matches the approved revision")
         self.git(ctx, *UTF8_COMMIT, "commit", "-F", "-", data=(message + "\n").encode("utf-8"))
         commit = self.text(ctx, "rev-parse", "HEAD")
         if (not SHA.fullmatch(commit) or self.text(ctx, "rev-parse", "HEAD^{tree}") != snapshot.tree
-                or self.text(ctx, "rev-parse", "HEAD^") != task["base_commit"]):
+                or self.text(ctx, "rev-parse", "HEAD^") != checkout):
             raise StageError("workspace_changed", "Local commit failed verification")
         return commit
 
     def checkpoint_commit(self, ctx, snapshot, parent, message):
-        # The resident worktree remains based on the frozen base while the
-        # remote task branch accumulates the compiled rounds.
+        # Build a checkpoint without changing the resident worktree.
         signing = self.text(ctx, "config", "--bool", "--get", "commit.gpgSign", allowed=(0, 1))
         options = ("-S",) if signing == "true" else ()
         commit = self.text(ctx, *UTF8_COMMIT, "commit-tree", snapshot.tree, "-p", parent, *options, "-F", "-",
@@ -640,11 +786,16 @@ class GitWorkspace:
         tip = self.remote_task_tip(ctx, task)
         if tip == commit:
             return
-        expected = None if checkpoint["parent"] == task["base_commit"] else checkpoint["parent"]
+        legacy_expected = None if checkpoint["parent"] == task["base_commit"] else checkpoint["parent"]
+        expected = checkpoint.get("previous_remote", legacy_expected) or None
         if checkpoint["confirmed"] or tip != expected:
             raise StageError("push_conflict", "Remote task branch no longer matches the recorded checkpoint")
         if self.text(ctx, "rev-parse", commit + "^") != checkpoint["parent"]:
             raise StageError("push_conflict", "Checkpoint is not a child of the recorded parent")
+        if expected and expected != checkpoint["parent"]:
+            diverged, _ = self.git(ctx, "merge-base", "--is-ancestor", expected, checkpoint["parent"], allowed=(0, 1))
+            if diverged:
+                raise StageError("push_conflict", "Checkpoint does not descend from the recorded remote tip")
         self.push_task_ref(ctx, task, commit, expected=expected or "")
         if self.remote_task_tip(ctx, task) != commit:
             raise StageError("push_conflict", "Remote task branch did not confirm the compiled commit")
@@ -654,15 +805,15 @@ class GitWorkspace:
         if self.text(ctx, "rev-parse", commit + "^{tree}") != revision:
             raise StageError("workspace_changed", "Checkpoint tree no longer matches approval")
         if self.text(ctx, "rev-parse", "HEAD") != commit:
-            base = task["base_commit"]
-            self.checkout_is(ctx, task, base)
+            checkout = task_checkout(task)
+            self.checkout_is(ctx, task, checkout)
             index_status, _ = self.git(ctx, "diff-index", "--cached", "--quiet", revision, "--", allowed=(0, 1))
             if index_status == 0:
                 # A mixed reset can stop after writing the index and before moving HEAD.
                 if any(state[1] != " " for state, _ in self.status(ctx)):
                     raise StageError("workspace_changed", "Working files no longer match the approved index")
                 self.assert_submodules_clean(ctx)
-                self.git(ctx, "update-ref", "HEAD", commit, base)
+                self.git(ctx, "update-ref", "HEAD", commit, checkout)
             else:
                 snapshot = self.snapshot(ctx, task, check_meta=True)
                 if snapshot.tree != revision:
