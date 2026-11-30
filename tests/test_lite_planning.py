@@ -1,0 +1,223 @@
+import json
+import shutil
+import unittest
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import planning
+from codex_executor import CodexExecutor, toml_string
+from git_workspace import GitWorkspace
+from process_runner import ProcessRunner, StageError
+from support import test_directory
+from test_workspace import git, repository
+
+
+ALLOWED = {"editmode": ("EditorTests",), "playmode": ("GameTests",)}
+PLAYMODE = {"assembly": "GameTests", "fixtures": ["Game.PlaybackTests"]}
+BASELINE = {"compile": {"status": "passed"}}
+
+
+def response(excerpt="old"):
+    return {
+        "requirement_summary": "Change the greeting",
+        "spec": "# Greeting design\n\nPreserve the existing greeting location.",
+        "plan": "# Greeting plan\n\n- [ ] Verify the new greeting on playback.",
+        "acceptance_criteria": ["Playback shows the new greeting."],
+        "source_evidence": [{"path": "hello.txt", "line": 1, "excerpt": excerpt}],
+        "test_selection": {"editmode": [], "playmode": [PLAYMODE]},
+        "manual_validation": "",
+        "questions": [],
+    }
+
+
+class LitePlanningTests(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(test_directory())
+        _, self.project, logs = repository(root)
+        self.agent = SimpleNamespace(design_lite=Mock(return_value=response()))
+        self.base = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "switch", "-c", "ai/task-greeting")
+        cfg = SimpleNamespace(project=self.project, git_exe=shutil.which("git"), git_timeout=10,
+                              secrets=(), test_assemblies=ALLOWED)
+        runner = ProcessRunner()
+
+        def run(argv, label, cwd, **options):
+            return runner.run(argv, cwd, logs / f"{label}-{uuid4().hex}", **options)
+
+        self.ctx = SimpleNamespace(
+            workspace=SimpleNamespace(git=GitWorkspace(cfg), agent=self.agent),
+            task={"requirement": "Change the greeting", "task_branch": "ai/task-greeting",
+                  "base_commit": self.base, "baseline": BASELINE},
+            settings=cfg, run=run, directory=logs,
+        )
+
+    def test_citations_use_the_clean_prepared_commit_and_pass_the_baseline_to_design(self):
+        asset = self.project / "hello.txt"
+        asset.write_text("restored greeting\n", encoding="utf-8")
+        git(self.project, "commit", "-am", "Repair baseline")
+        head = git(self.project, "rev-parse", "HEAD")
+        self.ctx.task["working_commit"] = head
+        self.agent.design_lite.return_value = response("restored greeting")
+        result = planning.investigate_lite(self.ctx)
+        brief = self.agent.design_lite.call_args.args[1]
+        self.assertEqual((brief["base_commit"], brief["working_commit"]), (self.base, head))
+        self.assertEqual(brief["baseline"], BASELINE)
+        self.assertEqual(result["baseline"], BASELINE)
+        self.assertEqual(result["source_evidence"], [
+            {"path": "hello.txt", "line": 1, "excerpt": "restored greeting"}])
+        self.assertEqual(result["test_selection"], {"playmode": [PLAYMODE]})
+        self.assertEqual(result["spec"], "# Greeting design\n\nPreserve the existing greeting location.")
+        self.assertEqual(result["plan"], "# Greeting plan\n\n- [ ] Verify the new greeting on playback.")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+
+    def test_plan_rejects_a_citation_that_does_not_match_source(self):
+        self.agent.design_lite.return_value = response("made-up evidence")
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+
+    def test_plan_rejects_a_change_made_during_design(self):
+        def edit_checkout(ctx, briefing):
+            (self.project / "hello.txt").write_text("concurrent edit\n", encoding="utf-8")
+            return response()
+
+        self.agent.design_lite.side_effect = edit_checkout
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "dirty_workspace")
+
+    def test_missing_critical_inputs_can_be_resupplied_as_planning_feedback(self):
+        question = "Which scene should show the greeting?"
+        self.agent.design_lite.return_value = {
+            "requirement_summary": "", "spec": "", "plan": "", "acceptance_criteria": [],
+            "source_evidence": [], "test_selection": {"editmode": [], "playmode": []},
+            "manual_validation": "", "questions": [question],
+        }
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "planning_input_required")
+        self.assertEqual(caught.exception.result["questions"], [question])
+
+        self.ctx.task["planning_feedback"] = "Use the Welcome scene."
+        self.agent.design_lite.return_value = response()
+        self.assertEqual(planning.investigate_lite(self.ctx)["test_selection"], {"playmode": [PLAYMODE]})
+        self.assertEqual(self.agent.design_lite.call_args.args[1]["feedback"], "Use the Welcome scene.")
+
+    def test_docs_without_concrete_acceptance_criteria_are_invalid(self):
+        self.agent.design_lite.return_value = {**response(), "acceptance_criteria": []}
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+
+    def test_playmode_scope_can_be_frozen_by_itself(self):
+        planning.validate_lite_test_selection({"playmode": [PLAYMODE]}, ALLOWED, "")
+        planning.validate_lite_test_selection(
+            {"editmode": [{"assembly": "EditorTests", "fixtures": ["Game.EditorTests"]}]}, ALLOWED, "")
+
+    def test_scope_rejects_wrong_mode_assembly_and_nonliteral_fixtures(self):
+        cases = [
+            {"playmode": [{"assembly": "EditorTests", "fixtures": ["Game.PlaybackTests"]}]},
+            {"playmode": [{"assembly": "GameTests", "fixtures": ["Game.*"]}]},
+            {"playmode": [PLAYMODE, PLAYMODE]},
+            {"playmode": []},
+            {"other": [PLAYMODE]},
+        ]
+        for scopes in cases:
+            with self.subTest(scopes=scopes), self.assertRaises(ValueError):
+                planning.validate_lite_test_selection(scopes, ALLOWED, "")
+
+    def test_compile_only_scope_needs_explicit_manual_validation(self):
+        reason = "Unity imports the asset. In the Welcome scene, verify the icon visually."
+        self.agent.design_lite.return_value = {
+            **response(), "test_selection": {"editmode": [], "playmode": []}, "manual_validation": reason,
+        }
+        result = planning.investigate_lite(self.ctx)
+        self.assertEqual(result["test_selection"], {})
+        self.assertEqual(result["manual_validation"], reason)
+        with self.assertRaises(ValueError):
+            planning.validate_lite_test_selection({}, ALLOWED, "  ")
+
+
+class LiteCodexSkillsTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(test_directory())
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.skills = self.root / "pinned" / "skills"
+        self.ponytail = self.root / "SKILL.md"
+        self.ponytail.write_text("Ponytail instructions", encoding="utf-8")
+        self.agent = CodexExecutor(SimpleNamespace(
+            project=self.checkout, codex_exe=str(self.root / "codex.exe"), codex_home=self.root / "codex-home",
+            codex_sandbox="mxc", codex_timeout=30, superpowers_skills=self.skills, ponytail_skill=self.ponytail,
+        ))
+        self.enterContext(patch.object(self.agent, "capabilities", return_value="--skip-git-repo-check --output-schema"))
+        self.verify = self.enterContext(patch.object(self.agent, "verify_sandbox"))
+        self.ctx = SimpleNamespace(prefix=lambda name: self.root / name, run=Mock(),
+                                   task={"workflow_id": "unity-ai-development-feature-lite"})
+
+    def write_skill(self, name):
+        path = self.skills / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"Installed instructions for {name}", encoding="utf-8")
+        return path
+
+    def codex_result(self, argv, label, **options):
+        path = Path(argv[argv.index("--output-last-message") + 1])
+        path.write_text(json.dumps(self.output), encoding="utf-8")
+        return SimpleNamespace(exit_code=0)
+
+    def test_design_runs_read_only_with_a_strict_schema_and_records_trusted_skill_evidence(self):
+        files = [self.write_skill(name) for name in ("brainstorming/SKILL.md", "writing-plans/SKILL.md")]
+        self.output = response()
+        self.ctx.run.side_effect = self.codex_result
+        result = self.agent.design_lite(self.ctx, {"requirement": "Change the greeting"})
+        argv, label = self.ctx.run.call_args.args
+        options = self.ctx.run.call_args.kwargs
+        perms = " ".join(argv)
+        self.assertEqual(label, "codex-design-lite")
+        self.assertEqual(options["cwd"], self.checkout)
+        self.assertIn(f'{toml_string(self.checkout)}="read"', perms)
+        self.assertIn(f'{toml_string(self.checkout / ".git")}="deny"', perms)
+        self.assertIn("permissions.unity_worker.network.enabled=false", perms)
+        self.assertTrue(self.verify.call_args.args[-1])
+        self.assertIn("Change the greeting", options["data"].decode())
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_bytes())
+        for item in (schema, *schema["$defs"].values()):
+            self.assertFalse(item["additionalProperties"])
+            self.assertEqual(set(item["required"]), set(item["properties"]))
+        self.assertEqual(result["superpowers"], {"source": "pinned", "files": {
+            path.relative_to(self.skills).as_posix(): sha256(path.read_bytes()).hexdigest() for path in files}})
+        for path in files:
+            self.assertIn(path.read_text(encoding="utf-8"), options["data"].decode())
+
+    def test_design_requires_the_installed_skills_before_launch(self):
+        self.write_skill("brainstorming/SKILL.md")
+        with self.assertRaises(StageError) as caught:
+            self.agent.design_lite(self.ctx, {"requirement": "Change the greeting"})
+        self.assertEqual(caught.exception.kind, "skills_unavailable")
+        self.ctx.run.assert_not_called()
+
+    def test_lite_development_adds_execution_and_debugging_to_the_existing_skills(self):
+        files = [self.write_skill(name) for name in (
+            "executing-plans/SKILL.md", "systematic-debugging/SKILL.md",
+            "test-driven-development/SKILL.md", "test-driven-development/writing-good-tests.md",
+            "verification-before-completion/SKILL.md",
+        )]
+        self.output = {"success": True, "summary": "Implemented", "changed_files": [],
+                       "implementation_notes": [], "known_issues": []}
+        self.ctx.run.side_effect = self.codex_result
+        result = self.agent.execute(self.ctx, "Approved plan", superpowers=True)
+        for path in [*files, self.ponytail]:
+            self.assertIn(path.read_text(encoding="utf-8"), self.ctx.run.call_args.kwargs["data"].decode())
+        self.assertEqual(set(result["superpowers"]["files"]), {
+            path.relative_to(self.skills).as_posix() for path in files})
+        self.assertEqual(result["ponytail"]["sha256"], sha256(self.ponytail.read_bytes()).hexdigest())
+
+        files[0].unlink()
+        with self.assertRaises(StageError) as caught:
+            self.agent.execute(self.ctx, "Approved plan", superpowers=True)
+        self.assertEqual(caught.exception.kind, "skills_unavailable")
+        self.assertEqual(self.ctx.run.call_count, 1)
