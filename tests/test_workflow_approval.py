@@ -115,6 +115,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
     def verified_task(self, client):
         task = self.accepted_staged_plan(client)
         self.assertEqual(self.stage(client, task, "run")["status"], "succeeded")
+        self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
         return self.task(client, task)
 
     def deliver(self, client, task, proof, request_id=None):
@@ -138,26 +139,18 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(git(self.remote, "log", "-1", "--format=%b", first_sha),
                              f"Unity-Task: {task_id}\nImplementation-Round: 1")
             self.assertEqual(git(self.project, "rev-parse", "HEAD"), first["base_commit"])
-            for stage in ("review", "test"):
+            for stage in ("test", "review"):
                 result = self.stage(client, task_id, stage)
                 self.assertEqual(result["status"], "succeeded", result)
             first = self.task(client, task_id)
             self.assertEqual(first["verification"]["checkout"], first["compile_report"]["checkout"])
             first_claims = claims_for(first)
 
-            execute = self.agent.execute
-
-            def revise(ctx, prompt, *, review=False):
-                result = execute(ctx, prompt, review=review)
-                if not review:
-                    (self.project / "hello.txt").write_text("revised greeting\n")
-                return result
-
-            with patch.object(self.agent, "execute", side_effect=revise):
+            with patch.object(self.agent, "greeting", return_value="revised greeting"):
                 revised = self.stage(client, task_id, "rework", workflow_run_id=first["workflow_run_id"],
                                      implementation_attempt=1, feedback="Revise the greeting")
             self.assertEqual(revised["status"], "succeeded", revised)
-            for stage in ("compile", "review", "test"):
+            for stage in ("compile", "test", "review"):
                 result = self.stage(client, task_id, stage)
                 self.assertEqual(result["status"], "succeeded", result)
             task = self.task(client, task_id)
@@ -251,7 +244,12 @@ class WorkflowDeliveryTests(WorkflowFixture):
     def test_delivery_requires_current_loopforge_approval(self):
         with self.delivery_client() as client:
             self.assertIn("staged-feature", client.get("/api/v1/workers").json()["workers"][0].get("capabilities", []))
-            task = self.verified_task(client)
+            task_id = self.accepted_staged_plan(client)
+            self.assertEqual(self.stage(client, task_id, "run")["status"], "succeeded")
+            tested = self.task(client, task_id)
+            self.assertEqual(self.deliver(client, tested, envelope(claims_for(tested), self.key, int(time.time()))).status_code, 409)
+            self.assertEqual(self.stage(client, task_id, "review")["status"], "succeeded")
+            task = self.task(client, task_id)
             claims, now = claims_for(task), int(time.time())
             signed = lambda fields, at=now: envelope({**claims, **fields}, self.key, at)
             for field, value in (("project_id", "Other"), ("workflow_id", "Other-feature"), ("workflow_run_id", "run-other"),
@@ -268,7 +266,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
                                        headers={"Authorization": f"Bearer {APPROVER}"},
                                        json={"request_id": str(uuid4()), **body})
                 self.assertEqual(response.status_code, 409)
-            self.assertEqual(self.task(client, task["task_id"])["job_id"], claims["test_job_id"])
+            self.assertEqual(self.task(client, task["task_id"])["job_id"], task["job_id"])
             self.assertIsNone(self.task(client, task["task_id"])["approval"])
             request_id = str(uuid4())
             with patch.object(client.app.state.worker.store, "save_job", side_effect=RuntimeError("fixture database failure")):
@@ -524,6 +522,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
         pool = cfg.pools[cfg.default_pool]
         cfg.pools[pool.id] = replace(pool, direct_merge=True)
         cfg = replace(cfg, implicit=False)
+        self.seed_test_assemblies()
         self.agent = PlanningAgent(self.project)
         original_plan = self.agent.plan
 
@@ -543,12 +542,12 @@ class WorkflowDeliveryTests(WorkflowFixture):
             git(self.project, "add", "Example.cs")
             git(self.project, "commit", "-m", "original class")
             git(self.project, "push", "origin", "main")
+        self.agent.greeting = lambda ctx: ctx.task["task_id"]
         execute = self.agent.execute
 
         def edit(ctx, prompt, *, review=False):
             result = execute(ctx, prompt, review=review)
             if not review:
-                (self.project / "hello.txt").write_text(ctx.task["task_id"] + "\n")
                 if conflict:
                     source.write_text("class Feature {}\n")
             return result
@@ -558,6 +557,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
         with patch.object(self.agent, "execute", side_effect=edit):
             result = self.stage(client, task_id, "run")
             self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual(self.stage(client, task_id, "review")["status"], "succeeded")
         return self.task(client, task_id)
 
     def advance_target(self, *, conflict=False):
@@ -615,7 +615,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
         with self.direct_client() as client:
             task = self.direct_task(client)
             base = self.advance_target()
-            if fault in ("broken_compile", "broken_tests"):
+            if fault in ("broken_compile", "broken_tests", "omitted_test"):
                 (self.root / fault).touch()
             workspace = client.app.state.worker.workspaces[task["slot_id"]]
             run = workspace.unity.run
@@ -635,8 +635,8 @@ class WorkflowDeliveryTests(WorkflowFixture):
             journal = self.task(client, task["task_id"])["merge_journal"]
             failure = journal.get("verification_failure") or {}
             self.assertEqual(failure.get("kind"), expected, journal)
-            self.assertEqual(failure["result"]["step"], "editmode" if fault == "broken_tests" else "compile")
-            self.assertEqual(calls, ["compile", "editmode"] if fault == "broken_tests" else ["compile"])
+            self.assertEqual(failure["result"]["step"], "editmode" if fault in ("broken_tests", "omitted_test") else "compile")
+            self.assertEqual(calls, ["compile", "editmode"] if fault in ("broken_tests", "omitted_test") else ["compile"])
             self.assertEqual(git(self.remote, "rev-parse", "main"), base)
             for key in ("verification", "test_report", "compile_report", "review_result"):
                 self.assertEqual(self.task(client, task["task_id"])[key], task[key])
@@ -656,6 +656,9 @@ class WorkflowDeliveryTests(WorkflowFixture):
 
     def test_direct_delivery_preserves_test_failure(self):
         self.check_candidate_failure("broken_tests", "tests_failed")
+
+    def test_direct_delivery_requires_the_red_case_on_the_merge_candidate(self):
+        self.check_candidate_failure("omitted_test", "tdd_green_failed")
 
     def test_direct_delivery_retries_journal_and_releases_original_checkout(self):
         with self.direct_client() as client:

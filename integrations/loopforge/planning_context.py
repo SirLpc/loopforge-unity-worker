@@ -99,7 +99,7 @@ def run_context(run, run_id, operation, project_id):
 
 FEATURE_NODES = {
     "clarify": "unity-scope", "design": "unity-planning", "implement": "unity-implementation",
-    "review": "unity-review", "test": "unity-verification", "accept": "decision",
+    "review": "unity-review", "accept": "decision",
     "mr": "unity-delivery", "merge": "unity-delivery", "deliver": None,
 }
 ASSIGNMENT = ("task_id", "pool_id", "slot_id", "base_commit")
@@ -109,7 +109,6 @@ DIRECT_MERGE_CONSENT = ("打开待审交付物中的测试报告，使用报告�
                         "批准后将此提交直接合入工程池主线。简单 C# 冲突通过复验及独立评审后自动合入。"
                         "需要修改时填写完整意见并打回开发实现。")
 ARTIFACT_LIMIT = 8 * 1024 * 1024
-REWORK_FAILURES = {"review": "review_changes", "test": "tests_failed"}
 
 
 def feature_artifact(run, node_id, reader, *, name=None):
@@ -211,23 +210,29 @@ def full_rejection_feedback(run, feedback, reader, telemetry_reader):
 
 
 
+def feature_order(wf):
+    kinds = [(n.get("id"), n.get("type")) for n in wf.get("nodes", [])]
+    edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
+    delivery_node = "merge" if ("merge", "script") in kinds else "mr"
+    order = ("clarify", "design", "implement", "review", "accept", delivery_node, "deliver")
+    if (len(kinds) != len(order) or set(kinds) != {(n, "approval" if n == "accept" else "script") for n in order}
+            or len(edges) != len(order) - 1 or set(edges) != {(a, b, "success") for a, b in zip(order, order[1:])}):
+        return ()
+    return order
+
+
 def feature_context(run, run_id, project_id, artifact_reader, approval_key, now, *, telemetry_reader=None):
     from workflow_approval import GIT_ID, sign_approval
 
     workflow_id = project_id + "-feature"
     wf = run.get("workflowSnapshot", {})
-    kinds = [(n.get("id"), n.get("type")) for n in wf.get("nodes", [])]
-    edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
-    delivery_node = "merge" if ("merge", "script") in kinds else "mr"
-    order = ("clarify", "design", "implement", "review", "test", "accept", delivery_node, "deliver")
+    order = feature_order(wf)
+    nodes = run.get("nodes", {})
     if (run.get("id") != run_id or run.get("workflowId") != workflow_id or wf.get("id") != workflow_id
             or wf.get("projectId") != project_id or run.get("executionContext", {}).get("projectId") != project_id
             or run.get("status") != "running" or run.get("pauseRequested") or run.get("cancelRequested")
-            or len(kinds) != len(order) or set(kinds) != {(n, "approval" if n == "accept" else "script") for n in order}
-            or len(edges) != len(order) - 1 or set(edges) != {(a, b, "success") for a, b in zip(order, order[1:])}
-            or set(run["nodes"]) != set(order)):
+            or not order or set(nodes) != set(order)):
         raise ContextError("Run is outside the installed staged feature flow")
-    nodes = run["nodes"]
     active = [n for n, state in nodes.items() if state.get("status") == "running"]
     if len(active) != 1 or active[0] not in FEATURE_NODES or active[0] == "accept":
         raise ContextError("No unique active feature script")
@@ -242,6 +247,7 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
     scope = {"workflow_project_id": project_id, "workflow_id": workflow_id, "workflow_run_id": run_id}
     context = {**scope, "node_id": node, "node_attempt": attempt, "rework": rework, "feedback": feedback,
                "operation": "feature-" + ("delivery" if node == "deliver" else node)}
+    delivery_node = order[-2]
     direct = delivery_node == "merge"
     if direct:
         gate = next(n for n in wf["nodes"] if n["id"] == "accept")
@@ -261,7 +267,7 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         return context
 
     binding = dict(scope)
-    previous = checkout = task_branch = None
+    previous = checkout = task_branch = checked = test_report = None
     for upstream in order[:order.index(node)]:
         prior = nodes[upstream]
         if prior.get("status") != "succeeded" or type(prior.get("attempt")) is not int or prior["attempt"] < 1:
@@ -310,18 +316,20 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                         or checkout["branch"] != task_branch or not isinstance(checkout["commit_sha"], str)
                         or not re.fullmatch(GIT_ID, checkout["commit_sha"])):
                     raise ContextError("Invalid checkout for the current implementation")
+            checked = {"revision": binding["revision"], "test_job_id": record["job_id"], "implementation_attempt": rework}
+            if checkout is not None:
+                checked["checkout"] = checkout
+            test_report = record.get("test_report")
+            if record.get("verification") != checked or not isinstance(test_report, dict) or not test_report:
+                raise ContextError("Missing current successful development tests")
+            test_job_id = checked["test_job_id"]
         if upstream == "review":
             review = record.get("review_result") or {}
             if (not isinstance(review, dict) or review.get("verdict") != "pass"
                     or review.get("revision") != binding["revision"] or review.get("checkout") != checkout):
                 raise ContextError("Missing current passing review")
-        if upstream == "test":
-            checked = {"revision": binding["revision"], "test_job_id": record["job_id"], "implementation_attempt": rework}
-            if checkout is not None:
-                checked["checkout"] = checkout
-            if record.get("verification") != checked:
-                raise ContextError("Missing current successful test job")
-            test_job_id = checked["test_job_id"]
+            if record.get("verification") != checked or record.get("test_report") != test_report:
+                raise ContextError("Review does not match the tested candidate")
         if upstream == delivery_node and record.get("approval_artifact_id") != claims["approval_artifact_id"]:
             raise ContextError("Delivery receipt references a different approval")
         previous = meta
@@ -361,16 +369,18 @@ def run_was_deleted(platform_call, run_id):
 
 
 def reject_failed_feature_check(platform_call, worker_call, project_id, listed_task):
-    stage = listed_task["job_action"]
-    failure = REWORK_FAILURES[stage]
+    stage, failure = "review", "review_changes"
     run_id = listed_task["run_id"]
     path = "/api/runs/" + run_id
     run = platform_call(path)
     workflow = run.get("workflowSnapshot", {})
     workflow_id = project_id + "-feature"
+    order = feature_order(workflow)
+    nodes = run.get("nodes", {})
     if (run.get("id") != run_id or run.get("workflowId") != workflow_id or workflow.get("id") != workflow_id
             or workflow.get("projectId") != project_id or run.get("executionContext", {}).get("projectId") != project_id
-            or run.get("status") != "failed" or run.get("cancelRequested") or run.get("pauseRequested")):
+            or run.get("status") != "failed" or run.get("cancelRequested") or run.get("pauseRequested")
+            or not order or set(nodes) != set(order)):
         return
 
     definitions = {node["id"]: node for node in workflow.get("nodes", [])}
@@ -379,9 +389,9 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
     budget = check.get("maxReworks", 0)
     # The same configured edge supplies the repair target for automatic and manual feedback.
     target_id = accept.get("rejectTo")
-    check_run = run["nodes"].get(stage, {})
-    target = run["nodes"].get(target_id, {})
-    if (check.get("type") != "script" or check.get("rejectTo") or accept.get("type") != "approval"
+    check_run = nodes[stage]
+    target = nodes["implement"]
+    if (check.get("rejectTo") or target_id != "implement"
             or type(budget) is not int or budget < 1 or check_run.get("status") != "failed"
             or target.get("status") != "succeeded" or target.get("reworkCount", 0) >= budget):
         return
@@ -392,22 +402,13 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
     if (job.get("task_id") != task_id or job.get("job_id") != job_id or job.get("action") != stage
             or job.get("status") != "failed" or job.get("failure_kind") != failure or not isinstance(verdict, dict)):
         return
-    task = worker_call("/api/v1/tasks/" + task_id + "?include_implementation_correction=true")
+    task = worker_call("/api/v1/tasks/" + task_id + "?include_rework=true")
     if task.get("rework_job_id") != job_id:
         return
-    if stage == "review":
-        if verdict.get("verdict") != "request_changes":
-            return
-        revision = verdict.get("revision")
-        reason = "独立评审要求修改：" + str(verdict.get("summary") or "").strip()[:400]
-    else:
-        report = (task.get("test_report") or {}).get(verdict.get("mode")) or {}
-        names = [case["name"] for case in verdict.get("failed_tests") or ()
-                 if isinstance(case, dict) and isinstance(case.get("name"), str) and case["name"].strip()]
-        if report.get("status") != "tests_failed" or not names:
-            return
-        revision = report.get("revision")
-        reason = "测试验证未通过：" + "、".join(names)[:400]
+    if verdict.get("verdict") != "request_changes":
+        return
+    revision = verdict.get("revision")
+    reason = "独立评审要求修改：" + str(verdict.get("summary") or "").strip()[:400]
     if not revision:
         return
     _, raw = feature_artifact(run, target_id, lambda identifier: platform_call(path + "/artifacts/" + identifier),
@@ -452,7 +453,7 @@ def reconcile_worker_tasks(platform_call, worker_call, project_id):
                 request_id = str(uuid5(NAMESPACE_URL, f"unity-worker:deleted-run:{task_id}:{job_id}:{action}"))
                 worker_call(f"/api/v1/tasks/{task_id}/{action}?after_job={job_id}", {"request_id": request_id})
                 logger.info("Requested Worker %s for task %s after deletion of %s", action, task_id, run_id)
-            elif (task["job_action"] in REWORK_FAILURES and task["job_status"] == task["status"] == "failed"
+            elif (task["job_action"] == "review" and task["job_status"] == task["status"] == "failed"
                   and task["lease"] and not task["cancel_requested"]):
                 reject_failed_feature_check(platform_call, worker_call, project_id, task)
         except HTTPError as error:

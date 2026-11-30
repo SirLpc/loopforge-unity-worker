@@ -47,11 +47,23 @@ class PlanningAgent:
             'test_selection': {'editmode': [{'assembly': 'Tests', 'fixtures': ['Game.UnitTests']}], 'playmode': []},
         }
 
+    def greeting(self, ctx):
+        round_number = ctx.task.get("implementation_attempt", 0)
+        return "new greeting" if round_number == 0 else f"new greeting {round_number}"
+
+    def prepare_tdd_tests(self, ctx, prompt):
+        path = self.project / "Assets/TddTests/GreetingTest.cs"
+        path.write_text(self.greeting(ctx))
+        path.with_suffix(".cs.meta").write_text("guid: 873214a40fda4ef09c0503ae6c678473\n")
+        return {"success": True, "cases": [{"mode": "editmode", "assembly": "Tests",
+                 "fixture": "Game.UnitTests", "name": "Game.UnitTests.Runs",
+                 "expected_message": "Expected updated greeting"}]}
+
     def execute(self, ctx, prompt, *, review=False):
         if review:
             return {'verdict': 'pass', 'summary': 'Verified greeting', 'issues': [], 'session_id': 'review-test'}
         self.implementation_briefs.append(json.loads(prompt.split('\n\n', 1)[1]))
-        (self.project / 'hello.txt').write_text('new greeting\n')
+        (self.project / 'hello.txt').write_text(self.greeting(ctx) + '\n')
         return {'success': True, 'summary': 'Changed greeting', 'changed_files': ['hello.txt'],
                 'implementation_notes': [], 'known_issues': [], 'session_id': 'implementation-test'}
 

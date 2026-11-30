@@ -50,12 +50,12 @@ python3 -m integrations.loopforge.planning_context \
 
 如果槽位仍有 Unity 锁、未归档的 Git 修改，或 Worker 状态为 `recovery_required`，请先检查进程和工作区，按下文的维护流程归档并释放。历史上未绑定项目 ID 的任务仍可按任务 ID 手动释放。
 
-### 八节点功能交付
+### 七节点功能交付
 
 1. 升级 Windows Worker。为运行 Worker 的 Windows 账号在 `start_worker.ps1 -CredentialDirectory` 指定的目录配置 `UNITY_WORKER_WORKFLOW_APPROVAL_KEY.dpapi`。它对应一份独立的交付签名密钥。Runner 主机上为中继准备同一密钥的受保护文件，通过 `--approval-key-file` 传入。从项目凭据和沙箱配置中隔离该密钥。
 2. 升级并启动专用 Runner 的中继。沿用上节的 `--platform-token-file` 和 `--context-token-file`，追加 `--approval-key-file /protected/path/workflow-approval.key`。项目现有 Worker 凭据提供 `UNITY_WORKER_URL` 和 `UNITY_WORKER_TOKEN`，另一个自定义项目凭据提供与中继一致的 `UNITY_PLANNING_CONTEXT_TOKEN`。安装器按已有引用和变量名检查这两个凭据。发布进程沿用项目 Owner 的 `UNITY_FORMAL_STUDIO_TOKEN` 和用于 Worker 探测的普通 `UNITY_WORKER_TOKEN`。
-3. 预览目标项目的现有 `<project>-feature`。此命令只读取 LoopForge 和 Worker，将当前定义和候选图写入本地输出目录。确认 Worker 声明 `staged-feature` 能力，池 ID 和启用槽位与配置一致。健康的已租赁槽位通过预检，需求定型节点在同一个池中最多排队 5400 秒。只检查 Worker 时可用 `--staged-feature --preflight`。
-4. 先在隔离项目完成一次交付和一次验收打回。正式安装时加上 `--publish --expected-revision`，传入正式预览输出的 `base_revision`。正式安装更新同一个功能 SOP 的图并发布，保留其名称、沙箱、凭据引用和项目入口。发布 CLI 会输出被确认的 revision。
+3. 预览目标项目的现有 `<project>-feature`。此命令只读取 LoopForge 和 Worker，将当前定义和候选图写入本地输出目录。确认 Worker 声明 `staged-feature-tdd` 能力，池 ID 和启用槽位与配置一致。健康的已租赁槽位通过预检，需求定型节点在同一个池中最多排队 5400 秒。只检查 Worker 时可用 `--staged-feature --preflight`。
+4. 先在隔离项目完成一次交付和一次验收打回。正式安装时加上 `--publish --expected-revision`，传入正式预览输出的 `base_revision`。正式安装更新同一个功能 SOP 的图并发布，保留其名称、沙箱、凭据引用和项目入口。发布 CLI 会输出被确认的 revision。从新运行进入七节点流程。
 
 ~~~~powershell
 $stagedArgs = @('--staged-feature', '--config', '.\config.toml', '--project-id', 'GAME-PROJECT',
@@ -67,9 +67,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Staged feature preview failed' }
 .\.venv\Scripts\python.exe -m integrations.loopforge.install_sops @stagedArgs --publish --expected-revision $preview.base_revision
 ~~~~
 
-画布顺序为需求定型 → 方案设计 → 开发实现 → 独立评审 → 测试验证 → 人工验收 → 发起 MR → 交付汇总。返工回到「开发实现」，随后重新编译、评审和测试。Worker 按来源分别计算独立评审的 5 轮和测试验证的 3 轮自动返工。LoopForge 的评审、测试和人工验收节点均使用累计 10 轮的上限。人工验收可以使用总额度中剩余的轮数。将评审或测试的画布上限设为 0 可关闭该节点的自动返工。需求定型、方案设计、发起 MR 和交付汇总无自动返工。
+画布顺序为需求定型 → 方案设计 → 开发实现 → 独立评审 → 人工验收 → 发起 MR → 交付汇总。开发作业用 Superpowers 先写定向测试并实际跑出红灯，再实施、编译并运行已冻结的回归范围。配置本机的 `ponytail_skill` 后，开发和返工会话也加载 Ponytail。独立评审接收同一 Git 树的测试报告。
 
-使用自动返工时，更新 Worker 和中继，按槽位回收的说明为中继配置 `--worker-url` 和 `--worker-token-file`，并确保中继的 LoopForge Token 有项目运行写权限。独立评审和测试验证节点的「失败后」保留「停下来」。中继核对当前版本后，对评审明确要求修改或报告中有失败用例的情况调用 LoopForge 打回接口。测试返工将用例名、断言信息和堆栈传给开发，修正后重新编译、评审和测试。超时、许可证或测试执行故障沿用节点的重试策略。编译等节点内的代码修复使用 Worker 池独立的 `max_fixes`，默认 3 次。升级前已记录的评审和测试返工按原 Job 历史计入各自额度，恢复中断的返工沿用原轮次。
+中继对当前评审的明确修改要求调用打回接口。独立评审节点执行一次，有新的候选时重新评审。Worker 将编译错误和实际失败用例留在开发作业内，使用各槽位的 `max_fixes` 控制修正次数。环境故障可在对应阶段重试。Worker 对评审返工使用 5 轮上限，同时维护 10 轮累计额度。人工验收使用累计额度中剩余的轮数。
 
 新版 SOP 的每轮开发或返工编译通过后，Worker 将该版本追加并推送到同一条任务分支。人工验收时，在「待审交付物」中打开测试报告，按报告开头的分支和完整 SHA 检出。发起 MR 使用中继签发的授权核对同一提交，交付汇总记录归还结果。已创建的任务沿用创建时的发布方式。
 
@@ -77,11 +77,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Staged feature preview failed' }
 
 新任务复用「需求定型」生成的英文摘要和中文标题。例如，修复暂停菜单焦点的分支是 `ai/task-fix-pause-menu-focus-<任务 UUID>`，实现提交标题为 `实现：修复暂停菜单焦点`，主线合并提交标题为 `合入：修复暂停菜单焦点`。分支摘要使用 ASCII。英文摘要无效时从标题转成拼音。提交正文保留完整任务 ID，检查点还会记录实现轮次。
 
-升级时先更新 Runner 的上下文中继，再安装 `requirements.txt` 并更新 Worker。中继兼容升级前后两种分支格式。现有工作流定义可直接使用新版 Worker，新任务在需求定型阶段固定分支名，已创建的任务沿用原分支。若需要回退 Worker，先完成已经采用新格式的任务。
-
 #### 人工验收后直接合入主线
 
-先升级 Worker 和中继，然后在所选命名池的 `[pools.game]` 配置中设置 `direct_merge = true`（将 `game` 换成真实池名）。安装器会核对该池的本地配置和 Worker 返回的开关，以及 Worker 声明的 `staged-feature-checkpoints` 和 `staged-feature-direct-merge` 能力。在上面的 PowerShell 预览命令之前执行 `$stagedArgs += '--direct-merge'`，核对预览文件中「人工验收 → 合入主线 → 交付汇总」的连线，再用同一组参数和本次预览的 `--expected-revision` 发布。旧运行仍按其冻结的 MR 图完成交付。
+在所选命名池的 `[pools.game]` 配置中设置 `direct_merge = true`（将 `game` 换成真实池名）。安装器会核对该池的本地配置和 Worker 返回的开关，以及 Worker 声明的 `staged-feature-checkpoints` 和 `staged-feature-direct-merge` 能力。在上面的 PowerShell 预览命令之前执行 `$stagedArgs += '--direct-merge'`，核对预览文件中「人工验收 → 合入主线 → 交付汇总」的连线，再用同一组参数和本次预览的 `--expected-revision` 发布。
 
 预览和发布使用同一个 `--output-dir`。打开输出中的 `preview` 文件，核对 `worker_id`、`worker_url`、`pool`、`base_branch` 和仓库的 SHA-256 指纹 `remote_identity`，再检查 `workflow` 中的完整画布、脚本和验收文案。安装器在写入 Studio 前逐项比较重新生成的候选和该文件，并再次读取 Worker 及所选池状态。Worker 返回的生效目标分支和远端指纹必须与所选池配置一致。若图、交付模式或配置摘要变化，重新预览并核对后发布。中继按冻结图的完整验收文案识别授权，验收人能看到被批准的提交将直接合入主线，以及简单冲突的复验条件。
 
@@ -94,15 +92,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Staged feature preview failed' }
 | 需求定型 | requirement.md | unity-scope.json |
 | 方案设计 | design.md | unity-planning.json |
 | 开发实现 | implementation.md | unity-implementation.json |
-| 独立评审 | review.md | unity-review.json |
-| 测试验证 | test-report.md | unity-verification.json |
+| 独立评审 | review.md、test-report.md | unity-review.json |
 | 发起 MR | mr-body.md | unity-delivery.json |
 | 合入主线（直合模式） | merge-report.md | unity-delivery.json |
 | 交付汇总 | delivery.md | |
 
 #### 回退功能 SOP
 
-暂停新功能运行，在 Studio 的该 SOP 版本历史中，按发布输出的 `base_revision` 找到发布前的快照。用发布输出的 `backup` 路径比对本地定义后，恢复该历史版本并重新发布同一个 SOP。检查旧画布、两项凭据引用、沙箱和项目默认入口，再恢复新运行。运行中的任务使用启动时冻结的图，回退期间保留兼容的 Worker 和中继，并按原图完成或处理这些任务的租约。
+暂停新功能运行，在 Studio 的该 SOP 版本历史中，按发布输出的 `base_revision` 找到发布前的快照。用发布输出的 `backup` 路径比对本地定义后，恢复该历史版本并重新发布同一个 SOP。检查旧画布、两项凭据引用、沙箱和项目默认入口，再恢复新运行。发布或回退时一起切换 Worker、中继和 SOP。验收从该版本新建的运行开始。
 
 收到 HTTP 409 后重新预览并核对并发改动。平台的发布端点缺少 revision 条件，安装器会在发布前重新读取已保存的定义，并核对发布返回的内容。若发布结果与已保存定义不匹配，检查该 SOP 当前画布和版本历史，再决定是否恢复。
 

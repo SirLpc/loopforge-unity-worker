@@ -176,7 +176,7 @@ def check_test_scope(root, scope):
         raise StageError("not_run", "One or more approved test fixtures did not execute")
 
 
-def read_test_results(path, scope=None):
+def read_test_results(path, scope=None, *, expected_failures=None, required_passes=None):
     invalid = "Unity Test Framework XML is missing, invalid or inconsistent"
     try:
         if path.stat().st_size > 32 * 1024 * 1024:
@@ -207,6 +207,17 @@ def read_test_results(path, scope=None):
         raise StageError("test_execution_failed", "Unity reported a test execution error", result=counts)
     if scope:
         check_test_scope(root, scope)
+    if expected_failures is not None:
+        failed_cases = [case for case in cases if case.get("result") == "Failed"]
+        matches = {case.get("fullname") for case in failed_cases
+                   if case.get("label") in (None, "", "Failure")
+                   and case.get("site") in (None, "", "Test")
+                   and case.get("fullname") in expected_failures
+                   and expected_failures[case.get("fullname")] in case.findtext("failure/message", "")}
+        if (outcome not in {"Failed", "Failed(Child)"} or counts["failed"] != len(expected_failures)
+                or matches != set(expected_failures) or counts["inconclusive"]):
+            raise StageError("tdd_red_failed", "The expected Unity assertion failures were not observed", result=counts)
+        return {**counts, "expected_failures": sorted(matches)}
     if counts["failed"]:
         failed_cases = [case for case in cases if case.get("result") == "Failed"]
         failures = [
@@ -220,6 +231,14 @@ def read_test_results(path, scope=None):
         raise StageError("not_run", "No Unity tests passed or failed", result=counts)
     if outcome != "Passed" or counts["inconclusive"]:
         raise StageError("test_execution_failed", "Unity did not report a conclusive passing test run", result=counts)
+    if required_passes is not None:
+        passed = {case.get("fullname") for case in cases if case.get("result") == "Passed"}
+        missing = sorted(set(required_passes) - passed)
+        if counts["skipped"] or missing:
+            skipped = sorted({case.get("fullname") or case.get("name") or "Unnamed test"
+                              for case in cases if case.get("result") == "Skipped"})
+            raise StageError("tdd_green_failed", "The verified red cases and selected tests must pass",
+                             result={**counts, "missing_tests": missing, "skipped_tests": skipped})
     return counts
 
 
@@ -243,7 +262,7 @@ class UnityExecutor:
         if os.name == "nt" and installed != project_version:
             raise StageError("unsupported", "Unity.exe product version does not match ProjectVersion.txt")
 
-    def run(self, ctx, mode, legacy_log=None, *, scope=None):
+    def run(self, ctx, mode, legacy_log=None, *, scope=None, expected_failures=None, required_passes=None):
         cfg = self.settings
         if mode != "startup_smoke":
             self.validate()
@@ -283,12 +302,13 @@ class UnityExecutor:
         if xml:
             report["test_results"] = xml.name
             try:
-                report.update(read_test_results(xml, scope))
+                report.update(read_test_results(xml, scope, expected_failures=expected_failures, required_passes=required_passes))
             except StageError as error:
                 error.exit_code = process.exit_code
                 error.result = {**report, **error.result}
                 raise
-        if process.exit_code or (not xml and not (imported and exited)):
+        accepted_exit = process.exit_code in ((0, 2) if expected_failures is not None else (0,))
+        if not accepted_exit or (not xml and not (imported and exited)):
             kind = "test_execution_failed" if xml else "startup_failed"
             raise StageError(kind, f"Unity did not complete {mode} successfully", process.exit_code, report)
         return report

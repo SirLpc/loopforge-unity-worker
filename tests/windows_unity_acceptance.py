@@ -130,6 +130,20 @@ class MergeFixtureAgent:
                 "test_selection": {mode.lower(): [{"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}]
                                    for mode in MODES}}
 
+    def prepare_tdd_tests(self, ctx, prompt):
+        value = int(ctx.task["requirement"].split()[-1])
+        for mode in MODES:
+            test = ctx.settings.project / f"Assets/{mode}/{mode}Test.cs"
+            test.write_text(
+                f"using NUnit.Framework;\npublic class {mode}Test {{ [Test] public void Runs() "
+                f'{{ Assert.AreEqual({value}, AcceptanceSample.Feature, "Expected the new feature value"); }} }}\n',
+                encoding="utf-8")
+        return {"success": True, "cases": [
+            {"mode": mode.lower(), "assembly": f"Acceptance.{mode}", "fixture": f"{mode}Test",
+             "name": f"{mode}Test.Runs", "expected_message": "Expected the new feature value"}
+            for mode in MODES
+        ]}
+
     def execute(self, ctx, prompt, *, review=False):
         project = ctx.settings.project
         value = int(ctx.task["requirement"].split()[-1])
@@ -149,11 +163,6 @@ class MergeFixtureAgent:
         else:
             check(script.read_text() == sample(value - 1, value - 1), "Unexpected starting feature or target")
             script.write_text(sample(value, value - 1), encoding="utf-8")
-            for mode in MODES:
-                path = f"Assets/{mode}/{mode}Test.cs"
-                test = project / path
-                test.write_text(test.read_text().replace(f"AreEqual({value - 1},", f"AreEqual({value},"), encoding="utf-8")
-                changed.append(path)
             session = "implementation"
         return {"success": True, "summary": "Applied fixture edit", "changed_files": changed,
                 "implementation_notes": [], "known_issues": [], "session_id": session}
@@ -236,8 +245,8 @@ def merge_case(client, settings, remote, author, value):
     def stage(action, *, expected="succeeded", **body):
         job_id = post(f"{path}/{action}", **body)["job_id"]
         print(f"{task_id} {action} {job_id}", flush=True)
-        # run and workflow-deliver each perform at most three Editor invocations in this fixture.
-        deadline = time.monotonic() + settings.unity_timeout * 3 + 600
+        # Development can perform two red runs, compilation and two green runs.
+        deadline = time.monotonic() + settings.unity_timeout * 5 + 600
         while time.monotonic() < deadline:
             response = client.get(f"/api/v1/jobs/{job_id}")
             response.raise_for_status()
@@ -253,7 +262,19 @@ def merge_case(client, settings, remote, author, value):
     planned = task()
     stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
           plan_digest=planned["planning"]["plan_digest"])
-    stage("run")
+    developed = stage("run")
+    checked = task()
+    check(checked["verification"]["test_job_id"] == developed["job_id"] and not checked["review_result"],
+          "Development must publish test evidence before independent review")
+    for report in checked["tdd_red"]["runs"]:
+        mode = next(mode for mode in MODES if mode.lower() == report["mode"])
+        red = read_test_results(directory / report["test_results"], report["scope"],
+                                expected_failures={f"{mode}Test.Runs": "Expected the new feature value"})
+        check(red["failed"] == 1, "The fixture expected one verified red assertion")
+        green = checked["test_report"][mode.lower()]["runs"][0]
+        result = read_test_results(directory / green["test_results"], green["scope"], required_passes=[f"{mode}Test.Runs"])
+        check(result["passed"] == 1, "The same fixture must pass on the candidate")
+    stage("review")
     approved = task()
     claims = claims_for(approved)
     source = claims["commit_sha"]

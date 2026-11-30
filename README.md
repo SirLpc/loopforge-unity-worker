@@ -29,6 +29,8 @@ Codex 配置使用 Windows 原生 codex.exe。npm 安装的 PowerShell 和 CMD �
 
 在服务级配置 `superpowers_skills` 或 `UNITY_SUPERPOWERS_SKILLS`，可让开发节点加载固定版本的 Superpowers `skills` 目录。Worker 将测试驱动开发、测试参考和完成前验证的内容传入开发会话，并在实现报告中记录来源和文件 SHA-256。目录由操作员管理，放在 Git 检出和 Worker 状态之外。
 
+分阶段功能交付的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。分阶段功能交付需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向已安装的 Ponytail `SKILL.md`，开发和返工会话会同时加载它与 Superpowers，并在实施报告记录技能摘要。
+
 配置 `ocr_exe` 或 `UNITY_OCR_EXE` 后，独立评审节点使用原生 Windows Open Code Review CLI 的委托模式。使用 v1.11.1 或更高版本，如 npm 安装中平台专用包的 `opencodereview.exe`。Worker 对编译通过的 Git 树解析文件清单，项目评审规则取自任务基线。评审仍使用独立 Codex 会话及其登录。评审报告记录 OCR 版本、提交、文件覆盖和排除原因。
 
 Unity 位于仓库子目录时，`project` 指向 Unity 工程，`git_root` 指向独立 Git 检出根。为项目在首次启动前恢复其固定版本依赖。`ignored_cache_paths` 可登记 Git 已忽略的具体依赖缓存路径。`allowed_tracked_outputs` 可登记基础树中的具体历史产物，任务修改这些文件时会被阻断。

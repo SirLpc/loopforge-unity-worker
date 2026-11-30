@@ -101,6 +101,81 @@ class UnityEvidenceTests(unittest.TestCase):
             file.write_text(xml_result(), encoding="utf-8")
             self.assertEqual(read_test_results(file)["passed"], 1)
 
+    def test_tdd_red_verifies_named_assertion_without_accepting_setup_failures(self):
+        from process_runner import StageError
+        from unity_executor import read_test_results
+
+        with test_directory() as root:
+            report = root / "result.xml"
+            case = "Game.Fixture.RequiresNewBehavior"
+            xml = ('<test-run result="Failed(Child)" total="1" passed="0" failed="1">'
+                   f'<test-case fullname="{case}" result="Failed">'
+                   '<failure><message>Expected the new behavior</message></failure></test-case></test-run>')
+            report.write_text(xml)
+            self.assertEqual(read_test_results(report, expected_failures={case: "new behavior"})["failed"], 1)
+            for changed in (xml.replace(case, "Game.Fixture.Unrelated"),
+                            xml.replace('result="Failed">', 'result="Failed" site="SetUp">'),
+                            xml.replace("Expected the new behavior", "Unhandled exception"), xml_result()):
+                report.write_text(changed)
+                with self.assertRaises(StageError):
+                    read_test_results(report, expected_failures={case: "new behavior"})
+
+    def test_tdd_green_requires_that_the_red_case_passed(self):
+        from process_runner import StageError
+        from unity_executor import read_test_results
+
+        with test_directory() as root:
+            report = root / "result.xml"
+            case = "Game.Fixture.RequiresNewBehavior"
+            report.write_text(xml_result())
+            with self.assertRaises(StageError):
+                read_test_results(report, required_passes=[case])
+            report.write_text(xml_result().replace('result="Passed" />', f'fullname="{case}" result="Passed" />'))
+            self.assertEqual(read_test_results(report, required_passes=[case])["passed"], 1)
+
+    def test_red_scope_respects_parameterized_fixtures_and_nested_assembly_boundaries(self):
+        from unity_tdd import approved_cases, in_test_directories
+
+        fixture = "Game.ReaderFixture"
+        case = {"mode": "editmode", "assembly": "Tests", "fixture": fixture,
+                "name": fixture + "(2).Reads", "expected_message": "Reader should advance"}
+        selection = {"editmode": [{"assembly": "Tests", "fixtures": [fixture]}]}
+        self.assertIn(case["name"], approved_cases([case], selection)[("editmode", "Tests")][1])
+        ownership = {"test_directories": ["Assets/Tests"], "assembly_boundaries": ["Assets/Tests/Runtime"]}
+        self.assertTrue(in_test_directories("Assets/Tests/Test.cs", ownership))
+        self.assertFalse(in_test_directories("Assets/Tests/Runtime/Production.cs", ownership))
+
+    def test_red_compile_failure_reopens_test_authoring(self):
+        from process_runner import StageError
+        from unity_tdd import prepare_red
+
+        case = {"mode": "editmode", "assembly": "Tests", "fixture": "Game.Tests", "name": "Game.Tests.Runs",
+                "expected_message": "New behavior"}
+        task = {"implementation_attempt": 0, "test_selection": {"editmode": [{"assembly": "Tests", "fixtures": ["Game.Tests"]}]},
+                "tdd_preparation": {"implementation_attempt": 0, "test_tree": "draft", "base_tree": "baseline",
+                                    "cases": [case], "test_directories": ["Assets/Tests"]}}
+        git = SimpleNamespace(snapshot=lambda *_: SimpleNamespace(tree="draft"))
+        ctx = SimpleNamespace(task=task, workspace=SimpleNamespace(git=git), save=lambda **fields: task.update(fields))
+
+        def run(*args, **kwargs):
+            raise StageError("compile_failed", "Fix the test source")
+
+        with self.assertRaisesRegex(StageError, "Fix the test source"):
+            prepare_red(ctx, {}, run)
+        self.assertNotIn("cases", task["tdd_preparation"])
+        self.assertEqual(task["tdd_preparation"]["base_tree"], "baseline")
+
+    def test_coverage_only_rework_rejects_new_production_changes(self):
+        from process_runner import StageError
+        from unity_tdd import assert_test_files_unchanged
+
+        proof = {"implementation_attempt": 1, "runs": [{"failed": 1}], "test_tree": "red-tree",
+                 "test_directories": ["Assets/Tests"], "coverage_only": True}
+        git = SimpleNamespace(paths_between=lambda *_: ["Assets/Feature.cs"])
+        ctx = SimpleNamespace(task={"implementation_attempt": 1, "tdd_red": proof}, workspace=SimpleNamespace(git=git))
+        with self.assertRaisesRegex(StageError, "Coverage-only"):
+            assert_test_files_unchanged(ctx, "changed-tree")
+
     def test_nunit_failed_case_label_error_is_a_fixable_test_failure(self):
         from process_runner import StageError
         from unity_executor import read_test_results

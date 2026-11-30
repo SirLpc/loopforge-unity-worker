@@ -21,7 +21,7 @@ else:
 OUTPUTS = {
     "clarify": ("unity-scope", "requirement"), "design": ("unity-planning", "design"),
     "implement": ("unity-implementation", "implementation"), "review": ("unity-review", "review"),
-    "test": ("unity-verification", "test-report"), "mr": ("unity-delivery", "mr-body"),
+    "mr": ("unity-delivery", "mr-body"),
     "merge": ("unity-delivery", "merge-report"), "deliver": (None, "delivery"),
 }
 SCOPE = ("workflow_project_id", "workflow_id", "workflow_run_id")
@@ -69,7 +69,7 @@ def mounted_evidence(ref):
     raise api.ClientError("No mounted artifact matches the current platform digest")
 
 
-def write_report(node, sections):
+def write_report(node, sections, *, filename=None):
     title = {"clarify": "需求定型", "design": "方案设计", "implement": "开发实现", "review": "独立评审",
              "test": "测试验证", "mr": "发起 MR", "merge": "合入主线", "deliver": "交付汇总"}[node]
     lines = ["# " + title, ""]
@@ -80,7 +80,7 @@ def write_report(node, sections):
         else:
             lines.extend(["```json", json.dumps(value, ensure_ascii=False, indent=2), "```"])
         lines.append("")
-    path = Path(OUTPUTS[node][1] + ".md")
+    path = Path(filename or OUTPUTS[node][1] + ".md")
     tmp = path.with_name("." + path.name + "." + uuid4().hex)
     try:
         tmp.write_text("\n".join(lines), encoding="utf-8")
@@ -121,8 +121,7 @@ class FeatureStage:
             task_id = created["task_id"]
         self.task_id = str(UUID(task_id))
         self.path = "/api/v1/tasks/" + self.task_id
-        query = "?include_implementation_correction=true" if self.node == "implement" else ""
-        self.task = client.request(self.path + query)
+        self.task = client.request(self.path)
         self.check_task()
         self.scope = ":".join((self.task_id, self.node, self.ref["id"] if self.ref else "create",
                                str(context["rework"])))
@@ -139,13 +138,9 @@ class FeatureStage:
         if self.source:
             require(all(t.get(k) == self.source[k] for k in ASSIGNMENT), "Worker slot or Git baseline changed")
 
-    def state_file(self, operation):
-        return Path(".unity-feature-" + api.operation_id(self.scope, operation, 0) + ".json")
-
     def operation_receipt(self, operation):
-        # The first client version used generation zero for the original admission.
-        # New admissions use the platform attempt, which survives loss of the Runner workspace.
-        for generation in range(self.attempt, -1, -1):
+        # Admission receipts survive loss of the Runner workspace.
+        for generation in range(self.attempt, 0, -1):
             request_id = api.operation_id(self.scope, operation, generation)
             receipt = self.client.request(self.path + "/operations/" + request_id)
             if receipt["job"]:
@@ -155,7 +150,6 @@ class FeatureStage:
     def job(self, action, payload=None, *, version="", predecessor=None):
         """Use the Worker's admission record to join a phase or retry a failed attempt."""
         operation = action + ":" + version
-        path = self.state_file(operation)
         actions = {action}
         if action == "workflow-deliver":
             actions = {"merge"} if self.direct else {"commit", "pr"}
@@ -166,21 +160,12 @@ class FeatureStage:
         self.task = self.client.request(self.path)
         self.check_task()
         current = self.task.get("job_id")
-        if job and generation == 0:
-            saved = api.read_json(path) if path.is_file() else {}
-            if saved.get("request_id") == request_id:
-                generation = saved["attempt"]
-                require(type(generation) is int and 1 <= generation <= self.attempt, "Invalid legacy operation checkpoint")
-            elif not receipt.get("recovered_by"):
-                generation = self.attempt
-                api.save_json(path, {"attempt": generation, "generation": 0, "request_id": request_id})
         if job and job["status"] in {"queued", "running"}:
             require(job["job_id"] == current, "Another Worker job is active")
         if job and generation < self.attempt:
             recovered = receipt.get("recovered_by")
             # A failed check that requires edits cannot rerun on the same implementation.
-            needs_rework = (action, job.get("failure_kind")) in {
-                ("review", "review_changes"), ("test", "tests_failed")}
+            needs_rework = action == "review" and job.get("failure_kind") == "review_changes"
             if job["action"] == "merge":
                 needs_rework = not may_retry_merge(self.task, job)
             if not needs_rework and (job["status"] == "failed" and current == job["job_id"]
@@ -191,7 +176,6 @@ class FeatureStage:
         if job is None:
             require(predecessor is None or current == predecessor, "Current Worker job differs from the upstream evidence")
             request_id = api.operation_id(self.scope, operation, self.attempt)
-            api.save_json(path, {"attempt": self.attempt, "generation": self.attempt, "request_id": request_id})
             route = self.path + "/" + action + "?after_job=" + str(UUID(current))
             job = self.client.request(route, {**(payload or {}), "request_id": request_id})
             require(job["task_id"] == self.task_id and job["action"] in actions, "Worker admitted a different operation")
@@ -252,85 +236,38 @@ class FeatureStage:
         require(self.task["approved_plan_digest"] == plan["plan_digest"], "Worker did not freeze the matched plan")
         worker_round, target = self.task["implementation_attempt"], self.ctx["rework"]
         require(worker_round <= target <= worker_round + 1, "Stale or skipped Worker rework round")
-        edit = (self.task.get("implementation_correction") or {}) if worker_round == target else {}
-        if edit:
-            require(edit["implementation_attempt"] == target and edit["plan_digest"] == plan["plan_digest"],
-                    "Correction does not belong to this frozen plan and round")
-        failed = None
-        failure = self.task.get("failure_kind")
-        drift = failure in {"workspace_changed", "unity_changed"}
-        if (worker_round == target and self.task["status"] == "failed"
-                and (drift or failure in {"compile_failed", "tests_failed", "review_changes", "asset_metadata"})
-                and self.task["current_stage"] in {"compile", "review", "test", "commit"}):
-            failed = self.client.request("/api/v1/jobs/" + self.task["job_id"])
-            require(failed["task_id"] == self.task_id and failed["job_id"] == self.task["job_id"]
-                    and failed["action"] == self.task["current_stage"] and failed["status"] == "failed"
-                    and failed.get("failure_kind") == failure, "Worker correction has no matching failed phase")
+        predecessor = self.task["job_id"] if self.task["current_stage"] == "plan_accepted" else ""
         if target:
-            predecessor = (self.task.get("verification") or {}).get("test_job_id", "")
+            predecessor = self.task["job_id"]
             if worker_round == target:
                 feedback = self.task["rework_feedback"]
-            elif self.task["status"] == "failed" and self.task["current_stage"] == "review" and failure == "review_changes":
+            elif self.task["status"] == "failed" and self.task.get("failure_kind") == "review_changes":
                 review = self.task.get("review_result") or {}
-                revision = self.task["revision"]
-                require(review.get("verdict") == "request_changes" and revision and review.get("revision") == revision,
+                require(review.get("verdict") == "request_changes" and review.get("revision") == self.task["revision"],
                         "Worker lacks a change request for the current revision")
                 feedback = review_feedback(review)
-                predecessor = self.task["job_id"]
-            elif self.task["status"] == "failed" and self.task["current_stage"] == "test" and failure == "tests_failed":
-                result = self.task.get("stage_result") or {}
-                report = (self.task.get("test_report") or {}).get(result.get("mode")) or {}
-                cases = [case for case in result.get("failed_tests") or ()
-                         if isinstance(case, dict) and isinstance(case.get("name"), str) and case["name"].strip()]
-                require(self.task.get("rework_job_id") == self.task["job_id"]
-                        and cases and report.get("status") == "tests_failed" and self.task["revision"]
-                        and report.get("revision") == self.task["revision"],
-                        "Worker lacks named failed tests for the current revision")
-                feedback = "\n\n".join("\n".join(filter(None, (case["name"], case.get("message"), case.get("stack"))))
-                                       for case in cases)[:4000]
-                predecessor = self.task["job_id"]
             else:
                 require(not self.ctx.get("feedback_error"), self.ctx.get("feedback_error"))
                 feedback = self.ctx["feedback"]
             self.job("rework", {"workflow_run_id": self.ctx["workflow_run_id"], "implementation_attempt": target,
                                 "feedback": feedback}, predecessor=predecessor)
-        else:
-            # A new initial edit follows the accepted plan. Existing edits use their admitted request.
-            accepted = self.task["job_id"] if self.task["current_stage"] == "plan_accepted" else ""
-            self.job("implement", predecessor=accepted)
+            predecessor = self.last_job["job_id"]
+        self.job("run", predecessor=predecessor)
+        self.current("tested")
         require(self.task["implementation_attempt"] == target, "Worker edited a different round")
-        self.compile_edit(edit, failed)
-        self.current("compiled")
         revision = self.task["revision"]
-        require(revision and self.task["compile_report"]["revision"] == revision, "Compiled tree changed")
+        compiled = self.task["compile_report"]
+        verification = self.task.get("verification") or {}
+        expected = {"revision": revision, "implementation_attempt": target, "test_job_id": self.last_job["job_id"]}
+        if self.task.get("publish_checkpoints"):
+            expected["checkout"] = compiled["checkout"]
+        require(revision and compiled["revision"] == revision and verification == expected and self.task.get("test_report"),
+                "Worker lacks verification for the compiled candidate")
         fields = {"plan_digest": plan["plan_digest"], "revision": revision, "implementation_attempt": target,
-                  "changed_files": self.task.get("changed_files", []), "compile_report": self.task["compile_report"]}
+                  "changed_files": self.task.get("changed_files", []), "compile_report": compiled,
+                  "tdd_red": self.task["tdd_red"], "verification": verification, "test_report": self.task["test_report"]}
         return fields, {"修改": fields["changed_files"], "实现结果": self.task.get("implementation_result"),
-                        "编译结果": fields["compile_report"]}
-
-    def compile_edit(self, edit, failed):
-        # Resolve both operations from deterministic receipts before adopting a correction from Worker history.
-        if failed or edit.get("fix") or edit.get("recompile"):
-            require(edit.get("edit_job_id") == self.last_job["job_id"], "Correction belongs to a different edit")
-        if edit.get("fix"):
-            self.job("fix", version=str(UUID(edit["fix"])), predecessor=edit["fix"])
-        compile_version = edit.get("recompile") or self.last_job["job_id"]
-        if failed:
-            generation, _, receipt = self.operation_receipt("compile:" + compile_version)
-            prior = receipt["job"]
-            require(prior and prior["action"] == "compile" and prior["task_id"] == self.task_id
-                    and prior["job_id"] == edit.get("compile_job_id"), "Failed phase belongs to a different compile")
-            if failed["action"] == "compile":
-                require(prior["job_id"] == failed["job_id"], "Worker compile changed before correction")
-            else:
-                require(prior["status"] == "succeeded", "Downstream phase lacks a successful scoped compile")
-            if failed["action"] != "compile" or generation < self.attempt:
-                if failed["failure_kind"] in {"workspace_changed", "unity_changed"}:
-                    compile_version = failed["job_id"]
-                else:
-                    self.job("fix", version=failed["job_id"], predecessor=failed["job_id"])
-                    compile_version = self.last_job["job_id"]
-        self.job("compile", version=compile_version, predecessor=compile_version)
+                        "编译结果": compiled, "TDD 红灯": fields["tdd_red"], "测试结果与范围": fields["test_report"]}
 
     def validated_tree(self):
         require(all(self.source.get(k) == self.task.get(k) for k in ("revision", "implementation_attempt"))
@@ -340,38 +277,22 @@ class FeatureStage:
         return {k: self.source[k] for k in ("revision", "implementation_attempt", "plan_digest")}
 
     def review(self):
-        fields = self.validated_tree()
-        require(self.task["compile_report"] == self.source["compile_report"], "Worker compile evidence changed")
+        fields = self.checked_tests()
+        require(self.task["compile_report"] == self.source["compile_report"]
+                and self.task["tdd_red"] == self.source["tdd_red"], "Worker development evidence changed")
         self.job("review", predecessor=self.source["job_id"])
         self.current("reviewed")
-        self.validated_tree()
+        fields = self.checked_tests()
         result = self.task["review_result"]
+        checkout = fields["verification"].get("checkout")
         require(result["revision"] == fields["revision"] and result["verdict"] == "pass"
-                and result.get("checkout") == self.source["compile_report"].get("checkout"), "Review did not pass")
-        return {**fields, "review_result": result}, {"独立评审": result}
-
-    def test(self):
-        fields = self.validated_tree()
-        review = self.task["review_result"]
-        require(review == self.source["review_result"] and review["verdict"] == "pass"
-                and review["revision"] == fields["revision"], "Worker lacks the current passing review")
-        self.job("test", predecessor=self.source["job_id"])
-        self.current("tested")
-        self.validated_tree()
-        verification = self.task.get("verification")
-        expected = {"revision": fields["revision"], "implementation_attempt": fields["implementation_attempt"],
-                    "test_job_id": self.last_job["job_id"]}
+                and result.get("checkout") == checkout, "Review did not pass")
         sections = {}
-        if self.task.get("publish_checkpoints"):
-            checkout = review.get("checkout")
-            require(isinstance(checkout, dict) and checkout == self.task["compile_report"].get("checkout"),
-                    "Missing checkout for the reviewed revision")
-            expected["checkout"] = checkout
+        if checkout:
             sections["待验收版本"] = f"- 分支 `{checkout['branch']}`\n- 提交 SHA `{checkout['commit_sha']}`"
-        require(verification == expected, "Missing successful current test verification")
-        report = self.task["test_report"]
-        sections.update({"验证记录": verification, "测试结果与范围": report})
-        return {**fields, "verification": verification, "test_report": report}, sections
+        write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
+                              "独立评审": result}, filename="test-report.md")
+        return {**fields, "review_result": result}, {"独立评审": result}
 
     def checked_tests(self):
         fields = self.validated_tree()
@@ -386,7 +307,7 @@ class FeatureStage:
         claims = approval["claims"]
         expected = {**{k: self.source[k] for k in (*ASSIGNMENT, "workflow_id", "workflow_run_id", "plan_digest",
                                                    "revision", "implementation_attempt")},
-                    "project_id": self.ctx["workflow_project_id"], "test_job_id": self.source["job_id"],
+                    "project_id": self.ctx["workflow_project_id"], "test_job_id": fields["verification"]["test_job_id"],
                     "test_artifact_id": self.ref["id"], "test_digest": self.ref["sha256"]}
         checkout = fields["verification"].get("checkout")
         if checkout is not None:

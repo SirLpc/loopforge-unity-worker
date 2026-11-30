@@ -29,6 +29,19 @@ class ImplementationResult(StructuredOutput):
     known_issues: list[str]
 
 
+class RedTestCase(StructuredOutput):
+    mode: Literal["editmode", "playmode"]
+    assembly: str
+    fixture: str
+    name: str = Field(min_length=1, max_length=512)
+    expected_message: str | None = Field(min_length=1, max_length=1024)
+
+
+class RedTestPlan(StructuredOutput):
+    success: bool
+    cases: list[RedTestCase] = Field(min_length=1, max_length=20)
+
+
 class ReviewIssue(StructuredOutput):
     severity: Literal["critical", "high", "medium", "low", "info"]
     file: str
@@ -54,6 +67,7 @@ class OCRReviewResult(ReviewResult):
 
 
 class AgentExecutor(Protocol):
+    def prepare_tdd_tests(self, ctx, prompt: str) -> dict: ...
     def execute(self, ctx, prompt: str, *, review: bool = False, ocr: bool = False,
                 superpowers: bool = False) -> dict: ...
 
@@ -75,13 +89,10 @@ hot paths and allocations, async/main thread, subscriptions, resource disposal, 
 Return blocked if the supplied material does not permit a meaningful decision."""
 
 
-STAGED_FEATURE_REVIEW_RULES = """This is a static review after compilation and before testing.
-Assess the implementation and test design against the approved plan and acceptance criteria.
-Test execution results on this revision and live acceptance evidence are due in later stages.
-Their absence alone must not block this review or be reported as a defect. Record the pending
-checks in the summary without claiming they passed. Request changes for concrete defects in
-the implementation or test design, including missing coverage required by the approved plan.
-Use blocked if missing static evidence prevents a meaningful review of the change."""
+STAGED_FEATURE_REVIEW_RULES = """Review the tested candidate against the approved plan and acceptance criteria.
+Inspect the code, the test design and scope, and the Worker's passing Unity report for this revision.
+Check that the tests exercise the required behavior. Request concrete changes for defects in code or tests.
+Record any live checks for human acceptance. Use blocked if the evidence cannot support a decision."""
 
 SUPERPOWERS_FILES = (
     "test-driven-development/SKILL.md",
@@ -90,22 +101,24 @@ SUPERPOWERS_FILES = (
 )
 
 
+def read_development_skill(path, name):
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("Expected a regular skill file")
+        with path.open("rb") as source:
+            raw = source.read(65_537)
+        if not raw.strip() or len(raw) > 65_536:
+            raise ValueError("Invalid skill length")
+        return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError) as error:
+        raise StageError("skills_unavailable", f"Cannot load configured {name}") from error
+
+
 def development_skills(root):
     sections, files = [], {}
     for name in SUPERPOWERS_FILES:
-        path = root / name
-        try:
-            if path.resolve(strict=True) != path or not path.is_file():
-                raise ValueError("Expected a regular file in the configured directory")
-            with path.open("rb") as source:
-                raw = source.read(65_537)
-            if not raw.strip() or len(raw) > 65_536:
-                raise ValueError("Invalid skill length")
-            content = raw.decode("utf-8")
-        except (OSError, ValueError) as error:
-            raise StageError("skills_unavailable", f"Cannot load configured Superpowers file {name}") from error
+        content, files[name] = read_development_skill(root / name, f"Superpowers file {name}")
         sections.append(f"## Superpowers / {name}\n\n{content}")
-        files[name] = hashlib.sha256(raw).hexdigest()
     return "\n\n".join(sections), {"source": root.parent.name, "files": files}
 
 
@@ -287,17 +300,35 @@ class CodexExecutor:
             return self._execute(ctx, prompt, "review", OCRReviewResult if ocr else ReviewResult)
         if not superpowers:
             return self._execute(ctx, prompt, "implement", ImplementationResult)
-        instructions, evidence = development_skills(self.cfg.superpowers_skills)
-        prompt = (
-            "Apply the following operator-provided Superpowers skills while implementing the approved plan. "
-            "The Worker retains control of Git and Unity execution. Apply TDD and fresh verification where "
-            "the node permits execution, prepare the applicable Unity tests for the Worker, and report "
-            "pending checks accurately. Follow the Worker task and output contract for permitted operations.\n\n"
-            f"{instructions}\n\n# Worker task\n\n{prompt}"
-        )
-        return self._execute(ctx, prompt, "implement", ImplementationResult, superpowers=evidence)
+        prompt, evidence = self.development_prompt(prompt)
+        return self._execute(ctx, prompt, "implement", ImplementationResult, skills=evidence)
 
-    def _execute(self, ctx, prompt, action, model, *, superpowers=None):
+    def prepare_tdd_tests(self, ctx, prompt):
+        if not getattr(self.cfg, "superpowers_skills", None):
+            raise StageError("skills_unavailable", "Configure Superpowers skills for staged development")
+        if not getattr(self.cfg, "ponytail_skill", None):
+            raise StageError("skills_unavailable", "Configure the installed Ponytail skill for staged development")
+        prompt, evidence = self.development_prompt(prompt)
+        return self._execute(ctx, prompt, "prepare-tdd-tests", RedTestPlan, skills=evidence)
+
+    def development_prompt(self, prompt):
+        sections, evidence = [], {}
+        if root := getattr(self.cfg, "superpowers_skills", None):
+            instructions, evidence["superpowers"] = development_skills(root)
+            sections.append(instructions)
+        if path := getattr(self.cfg, "ponytail_skill", None):
+            content, digest = read_development_skill(path, "Ponytail skill")
+            sections.append(f"## Ponytail (full)\n\n{content}")
+            evidence["ponytail"] = {"name": "ponytail", "sha256": digest}
+        return "\n\n".join([
+            "Follow the configured development skills within the approved task and project rules. "
+            "Use Ponytail to reuse existing code and keep the change small. "
+            "The Worker manages Git and Unity. Complete every required TDD and verification step and report "
+            "the results you observed. Follow the Worker task and structured output contract.",
+            *sections, "# Worker task", prompt,
+        ]), evidence
+
+    def _execute(self, ctx, prompt, action, model, *, skills=None):
         env = self.environment()
         help_text = self.capabilities(ctx, env)
         review = action == "review"
@@ -327,8 +358,8 @@ class CodexExecutor:
         )
         identifier = session_id(process.stdout) if json_events else None
         metadata = {"session_id": identifier, "exit_code": process.exit_code}
-        if superpowers:
-            metadata["superpowers"] = superpowers
+        if skills:
+            metadata.update(skills)
         if process.exit_code:
             raise StageError("review_blocked" if review else "agent_failed", "Codex exited unsuccessfully",
                              process.exit_code, metadata)

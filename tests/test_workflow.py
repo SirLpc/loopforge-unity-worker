@@ -21,7 +21,7 @@ APPROVER = "human-approval-" + "z" * 32
 
 
 class StagedReworkBudgetTests(unittest.TestCase):
-    def test_existing_mixed_history_uses_separate_review_and_test_budgets(self):
+    def test_review_rework_has_its_own_limit_and_counts_toward_the_total(self):
         import re
         from types import SimpleNamespace
 
@@ -31,8 +31,6 @@ class StagedReworkBudgetTests(unittest.TestCase):
         cases = [
             ("review", 2, 1, 0, None),
             ("review", 5, 1, 0, "review rework limit reached (5/5)"),
-            ("test", 5, 2, 0, None),
-            ("test", 1, 3, 0, "test rework limit reached (3/3)"),
             ("review", 2, 1, 7, "Total workflow rework limit reached (10/10)"),
         ]
         for stage, reviews, tests, manual, expected in cases:
@@ -243,10 +241,27 @@ class WorkflowFixture(unittest.TestCase):
         self.assertEqual(client.post(path, json=payload).status_code, 403)
         self.assertEqual(client.post(path, json=payload, headers={"Authorization": f"Bearer {APPROVER}"}).status_code, 202)
 
+    def seed_test_assemblies(self):
+        if (self.project / "Assets/TddTests/Tests.asmdef").is_file():
+            return
+        for folder, assembly, guid in (
+            ("TddTests", "Tests", "a"), ("TddPlayTests", "PlayTests", "b"),
+        ):
+            directory = self.project / "Assets" / folder
+            directory.mkdir(parents=True)
+            (directory / f"{assembly}.asmdef").write_text(
+                f'{{"name":"{assembly}","optionalUnityReferences":["TestAssemblies"]}}')
+            (directory / f"{assembly}.asmdef.meta").write_text(f"guid: {guid * 31}0\n")
+            directory.with_suffix(".meta").write_text(f"guid: {guid * 31}1\n")
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Declare test fixture assemblies")
+        git(self.project, "push", "origin", "main")
+
     def staged_client(self, pr_adapter=None):
         from test_planning import PlanningAgent
         from worker_config import Settings
 
+        self.seed_test_assemblies()
         self.agent = PlanningAgent(self.project)
         cfg = replace(Settings.load(), test_assemblies={"editmode": ("Tests",), "playmode": ("PlayTests",)})
         return TestClient(create_app(cfg, runner=self.runner, agent=self.agent, pr_adapter=pr_adapter),
@@ -300,29 +315,76 @@ class WorkflowTests(WorkflowFixture):
             self.assertEqual(blocked["failure_kind"], "dirty_workspace", blocked)
             self.assertEqual(greeting.read_text(), "unconfirmed work")
 
-    def test_staged_review_marks_runtime_evidence_as_pending_until_testing(self):
+    def test_staged_run_proves_a_failing_test_before_editing_production_then_runs_green(self):
+        with self.staged_client() as client:
+            task = self.accepted_staged_plan(client)
+            implementation = self.agent.execute
+
+            def verify_red_before_edit(ctx, prompt, **options):
+                self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
+                self.assertEqual(ctx.task["tdd_red"]["runs"][0]["expected_failures"], ["Game.UnitTests.Runs"])
+                return implementation(ctx, prompt, **options)
+
+            with patch.object(self.agent, "execute", side_effect=verify_red_before_edit):
+                development = self.stage(client, task, "run")
+            self.assertEqual(development["status"], "succeeded", development)
+            current = self.task(client, task)
+            self.assertEqual(current["current_stage"], "tested")
+            self.assertEqual(current["verification"]["test_job_id"], development["job_id"])
+            self.assertEqual(current["test_report"]["editmode"]["status"], "passed")
+            self.assertIsNone(current["review_result"])
+
+    def test_red_rejects_production_edits_in_the_test_authoring_phase(self):
+        with self.staged_client() as client:
+            task = self.accepted_staged_plan(client)
+            prepare = self.agent.prepare_tdd_tests
+
+            def edit_production_early(ctx, prompt):
+                (self.project / "hello.txt").write_text("changed before red")
+                return prepare(ctx, prompt)
+
+            with patch.object(self.agent, "prepare_tdd_tests", side_effect=edit_production_early):
+                development = self.stage(client, task, "run")
+            self.assertEqual(development["failure_kind"], "tdd_scope_invalid", development)
+            self.assertIsNone(self.task(client, task)["verification"])
+
+    def test_rework_rejects_workspace_changes_since_the_reviewed_candidate(self):
+        with self.staged_client() as client:
+            task = self.accepted_staged_plan(client)
+            for action in ("run", "review"):
+                self.assertEqual(self.stage(client, task, action)["status"], "succeeded")
+            greeting = self.project / "hello.txt"
+            greeting.write_text("out-of-band change")
+            job = self.stage(client, task, "rework", workflow_run_id="run-feature-41",
+                             implementation_attempt=1, feedback="Add coverage")
+            self.assertEqual(job["failure_kind"], "workspace_changed", job)
+            self.assertEqual(greeting.read_text(), "out-of-band change")
+
+    def test_staged_review_uses_actual_test_results_and_rejects_early_review(self):
         import json
 
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
             for stage in ("implement", "compile"):
                 self.assertEqual(self.stage(client, task, stage)["status"], "succeeded")
+            response = client.post(f"/api/v1/tasks/{task}/review", json={"request_id": str(uuid4())})
+            self.assertEqual(response.status_code, 409, response.text)
+            tested = self.stage(client, task, "test")
+            self.assertEqual(tested["status"], "succeeded", tested)
             with patch.object(self.agent, "execute", wraps=self.agent.execute) as agent:
                 self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
-            prompt, evidence = agent.call_args.args[1].rsplit("\n\n", 1)
-            evidence = json.loads(evidence)
-            self.assertEqual(evidence["review_phase"], "before_tests")
-            self.assertEqual(evidence["test_selection"], self.task(client, task)["test_selection"])
-            self.assertIsNone(evidence["test_report"])
-            self.assertIn("absence alone must not block this review", prompt)
-            self.assertIn("concrete defects", prompt)
-            self.assertEqual(self.stage(client, task, "test")["status"], "succeeded")
+            evidence = json.loads(agent.call_args.args[1].rsplit("\n\n", 1)[1])
+            current = self.task(client, task)
+            self.assertEqual(current["status"], "awaiting_approval")
+            self.assertEqual(evidence["test_report"], current["test_report"])
+            self.assertEqual(current["verification"]["test_job_id"], tested["job_id"])
+            self.assertEqual(evidence["test_selection"], current["test_selection"])
 
     def test_staged_standalone_compile_review_retry_report_io_and_interruption(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
             self.assertEqual(self.stage(client, task, "implement")["status"], "succeeded")
-        for stage, checkpoint in (("compile", "compiled"), ("review", "reviewed")):
+        for stage, checkpoint in (("compile", "compiled"), ("test", "tested"), ("review", "reviewed")):
             with self.staged_client() as client:
                 failed = self.stage_with_report_write_failure(client, task, stage)
                 self.assertEqual(failed["failure_kind"], "report_io_failed", failed)
@@ -343,6 +405,7 @@ class WorkflowTests(WorkflowFixture):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
             self.assertEqual(self.stage(client, task, "run")["status"], "succeeded")
+            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             rework = {"workflow_run_id": "run-feature-41", "implementation_attempt": 1,
                       "feedback": " Keep the welcome message. "}
             request_id = str(uuid4())
@@ -376,7 +439,7 @@ class WorkflowTests(WorkflowFixture):
     def test_staged_recovery_retries_test_interrupted_before_finalization(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
-            for stage in ("implement", "compile", "review"):
+            for stage in ("implement", "compile"):
                 job = self.stage(client, task, stage)
                 self.assertEqual(job["status"], "succeeded", job)
             finalizing = threading.Event()
@@ -429,6 +492,7 @@ class WorkflowTests(WorkflowFixture):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
             self.assertEqual(self.stage(client, task, "run")["status"], "succeeded")
+            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             current = self.assert_cancelled_staged_report(client, task, "rework", workflow_run_id="run-feature-41",
                                                           implementation_attempt=1, feedback="Keep it brief")
             self.assertEqual(current["current_stage"], "fix")
@@ -447,7 +511,7 @@ class WorkflowTests(WorkflowFixture):
     def test_staged_report_io_failure_can_retry_test(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
-            for stage in ("implement", "compile", "review"):
+            for stage in ("implement", "compile"):
                 job = self.stage(client, task, stage)
                 self.assertEqual(job["status"], "succeeded", job)
             reviewed = self.task(client, task)
@@ -467,6 +531,7 @@ class WorkflowTests(WorkflowFixture):
                                                        "implementation_attempt": 0})
             self.assertEqual(current["retry_count"], 0)
 
+            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             payload = {"workflow_run_id": "run-feature-41", "implementation_attempt": 1, "feedback": "Keep the greeting"}
             unexpected = self.stage_with_report_write_failure(client, task, "rework", error_type=RuntimeError, **payload)
             self.assertEqual(unexpected["failure_kind"], "worker_error", unexpected)
@@ -476,7 +541,7 @@ class WorkflowTests(WorkflowFixture):
     def test_staged_report_io_failure_can_resume_rework(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
-            for stage in ("implement", "compile", "review", "test"):
+            for stage in ("implement", "compile", "test", "review"):
                 job = self.stage(client, task, stage)
                 self.assertEqual(job["status"], "succeeded", job)
             payload = {"workflow_run_id": "run-feature-41", "implementation_attempt": 1,
@@ -500,16 +565,16 @@ class WorkflowTests(WorkflowFixture):
             self.assertEqual(self.agent.implementation_briefs[-1]["previous_failure"]["feedback"], payload["feedback"])
             self.assertIsNone(current["verification"])
 
-    def test_rework_accepts_current_review_changes_before_tests(self):
+    def test_rework_accepts_current_review_changes_after_tests(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
-            for action in ("implement", "compile"):
+            for action in ("implement", "compile", "test"):
                 self.assertEqual(self.stage(client, task, action)["status"], "succeeded")
             result = {"verdict": "request_changes", "summary": "Dispose the test wrapper.", "issues": []}
             with patch.object(self.agent, "execute", return_value=result):
                 reviewed = self.stage(client, task, "review")
             self.assertEqual(reviewed["failure_kind"], "review_changes")
-            self.assertIsNone(self.task(client, task)["verification"])
+            self.assertIsNotNone(self.task(client, task)["verification"])
 
             payload = {"request_id": str(uuid4()), "workflow_run_id": "run-feature-41",
                        "implementation_attempt": 1, "feedback": result["summary"]}
@@ -532,57 +597,10 @@ class WorkflowTests(WorkflowFixture):
             self.assertEqual(self.wait(client, response.json()["job_id"])["status"], "succeeded")
             self.assertEqual(self.task(client, task)["implementation_attempt"], 1)
             self.assertEqual(self.agent.implementation_briefs[-1]["previous_failure"]["feedback"], result["summary"])
-            for action in ("compile", "review", "test"):
+            for action in ("compile", "test", "review"):
                 self.assertEqual(self.stage(client, task, action)["status"], "succeeded")
 
-    def test_rework_accepts_failed_test_for_the_reviewed_revision(self):
-        with self.staged_client() as client:
-            task = self.accepted_staged_plan(client)
-            for action in ("implement", "compile", "review"):
-                job = self.stage(client, task, action)
-                self.assertEqual(job["status"], "succeeded", job)
-            path = f"/api/v1/tasks/{task}/rework"
-            task_path = f"/api/v1/tasks/{task}?include_implementation_correction=true"
-            payload = {"request_id": str(uuid4()), "workflow_run_id": "run-feature-41",
-                       "implementation_attempt": 1, "feedback": "Game.UnitTests.Runs failed."}
-            license_marker = self.root / "license_fail"
-            license_marker.touch()
-            unavailable = self.stage(client, task, "test")
-            self.assertEqual(unavailable["failure_kind"], "license_failed")
-            self.assertEqual(client.post(path, params={"after_job": unavailable["job_id"]}, json=payload).status_code, 409)
-            self.assertNotIn("rework_job_id", client.get(task_path).json())
-            license_marker.unlink()
-            marker = self.root / "broken_tests"
-            marker.touch()
-            failed = self.stage(client, task, "test")
-            self.assertEqual(failed["failure_kind"], "tests_failed")
-            revision = self.task(client, task)["revision"]
-            self.assertEqual(self.task(client, task)["test_report"]["editmode"]["revision"], revision)
-            self.assertEqual(failed["stage_result"]["failed_tests"][0]["name"], "Game.UnitTests.Runs")
-            self.assertEqual(client.get(task_path).json()["rework_job_id"], failed["job_id"])
-            worker = client.app.state.worker
-            with worker.store.connect(write=True) as db:
-                current = worker.store.task(db, task)
-                worker.store.save_task(db, {**current, "retry_count": 1})
-            self.assertEqual(client.get(task_path).json()["rework_job_id"], failed["job_id"])
-            with worker.store.connect(write=True) as db:
-                worker.store.save_task(db, current)
-
-            self.assertEqual(client.post(path, json=payload).status_code, 409)
-            response = client.post(path, params={"after_job": failed["job_id"]}, json=payload)
-            self.assertEqual(response.status_code, 202, response.text)
-            self.assertEqual(self.wait(client, response.json()["job_id"])["status"], "succeeded")
-            current = self.task(client, task)
-            self.assertEqual(current["implementation_attempt"], 1)
-            self.assertTrue(all(current[key] is None for key in ("compile_report", "review_result", "test_report", "verification")))
-            self.assertEqual(self.agent.implementation_briefs[-1]["previous_failure"]["feedback"], payload["feedback"])
-            marker.unlink()
-            for action in ("compile", "review", "test"):
-                job = self.stage(client, task, action)
-                self.assertEqual(job["status"], "succeeded", job)
-            self.assertEqual(self.task(client, task)["verification"]["implementation_attempt"], 1)
-
-    def test_staged_review_precedes_tests_and_rework_invalidates_evidence(self):
+    def test_staged_tests_precede_review_and_rework_invalidates_evidence(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
 
@@ -596,21 +614,18 @@ class WorkflowTests(WorkflowFixture):
                 job = self.stage(client, task, stage)
                 self.assertEqual(job["status"], "succeeded", job)
             compiled = self.task(client, task)
-            self.assertEqual(action("test").status_code, 409)
+            self.assertEqual(action("review").status_code, 409)
+            self.assertEqual(action("rework", **rework).status_code, 409)
+            tested_job = self.stage(client, task, "test")
+            self.assertEqual(tested_job["status"], "succeeded", tested_job)
             self.assertEqual(action("rework", **rework).status_code, 409)
             reviewed_job = self.stage(client, task, "review")
             self.assertEqual(reviewed_job["status"], "succeeded", reviewed_job)
-            reviewed = self.task(client, task)
-            self.assertEqual(reviewed["review_result"]["revision"], compiled["compile_report"]["revision"])
-            self.assertIsNone(reviewed["test_report"])
-            self.assertIsNone(reviewed["verification"])
-
-            tested_job = self.stage(client, task, "test")
-            self.assertEqual(tested_job["status"], "succeeded", tested_job)
             tested = self.task(client, task)
+            self.assertEqual(tested["review_result"]["revision"], compiled["compile_report"]["revision"])
             self.assertEqual(tested["verification"], {"revision": tested["revision"], "test_job_id": tested_job["job_id"],
                                                       "implementation_attempt": 0})
-            self.assertEqual(tested["test_report"]["editmode"]["revision"], reviewed["review_result"]["revision"])
+            self.assertEqual(tested["test_report"]["editmode"]["revision"], tested["review_result"]["revision"])
             self.assertIsNone(tested["approved_revision"])
             for wrong in ({"workflow_run_id": "run-other-41"}, {"implementation_attempt": 2}):
                 self.assertEqual(action("rework", **{**rework, **wrong}).status_code, 409)
@@ -654,40 +669,19 @@ class WorkflowTests(WorkflowFixture):
             self.assertEqual(current["verification"], {"revision": current["revision"], "test_job_id": run_job["job_id"],
                                                        "implementation_attempt": 1})
             self.assertEqual(current["retry_count"], 1)
+            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             next_rework = action("rework", **{**rework, "implementation_attempt": 2})
             self.assertEqual(next_rework.status_code, 202, next_rework.text)
             self.assertEqual(self.wait(client, next_rework.json()["job_id"])["status"], "succeeded")
             self.assertEqual(self.task(client, task)["implementation_attempt"], 2)
 
-    def test_staged_correction_records_the_actual_fix_and_recompile_predecessors(self):
-        with self.staged_client() as client:
-            task = self.accepted_staged_plan(client)
-            edit = self.stage(client, task, "implement")
-            self.assertEqual(edit["status"], "succeeded")
-            worker = client.app.state.worker
-            with patch.object(worker, "stage_compile", side_effect=StageError("compile_failed", "Invalid script")):
-                broken = self.stage(client, task, "compile")
-            self.assertEqual(broken["failure_kind"], "compile_failed")
-            self.assertEqual(self.stage(client, task, "fix")["status"], "succeeded")
-            compiled = self.stage(client, task, "compile")
-            self.assertEqual(compiled["status"], "succeeded")
-            current = self.task(client, task)
-            correction = {"fix": broken["job_id"], "edit_job_id": edit["job_id"], "implementation_attempt": 0,
-                          "plan_digest": current["approved_plan_digest"], "compile_job_id": compiled["job_id"]}
-            path = f"/api/v1/tasks/{task}?include_implementation_correction=true"
-            self.assertEqual(client.get(path).json().get("implementation_correction"), correction)
-            (self.project / "hello.txt").write_text("greeting changed after compile")
-            drift = self.stage(client, task, "review")
-            self.assertEqual(drift["failure_kind"], "workspace_changed", drift)
-            recompiled = self.stage(client, task, "compile")
-            self.assertEqual(recompiled["status"], "succeeded")
-            self.assertEqual(client.get(path).json()["implementation_correction"],
-                             {**correction, "recompile": drift["job_id"], "compile_job_id": recompiled["job_id"]})
-
     def test_staged_compile_failure_preserves_bounded_implementation_corrections(self):
         (self.root / "broken_compile").touch()
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
+            (self.root / "broken_compile").unlink()
+            self.assertEqual(self.stage(client, task, "implement")["status"], "succeeded")
+            (self.root / "broken_compile").touch()
             failed = self.stage(client, task, "run")
             self.assertEqual(failed["failure_kind"], "compile_failed", failed)
             current = self.task(client, task)
@@ -723,7 +717,7 @@ class WorkflowTests(WorkflowFixture):
     def test_staged_unity_retries_need_review_again_when_the_tree_changes(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)
-            for stage in ("implement", "compile", "review"):
+            for stage in ("implement", "compile"):
                 job = self.stage(client, task, stage)
                 self.assertEqual(job["status"], "succeeded", job)
             reviewed = self.task(client, task)
@@ -750,13 +744,13 @@ class WorkflowTests(WorkflowFixture):
             self.assertIsNone(self.task(client, task)["verification"])
             (self.root / "license_fail").unlink()
 
+            self.assertEqual(client.post(f"/api/v1/tasks/{task}/review", json={"request_id": str(uuid4())}).status_code, 409)
+            (self.project / "hello.txt").write_text("new greeting\n")
             self.assertEqual(self.stage(client, task, "compile")["status"], "succeeded")
-            self.assertEqual(client.post(f"/api/v1/tasks/{task}/test", json={"request_id": str(uuid4())}).status_code, 409)
-            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             tested = self.stage(client, task, "test")
             self.assertEqual(tested["status"], "succeeded", tested)
+            self.assertEqual(self.stage(client, task, "review")["status"], "succeeded")
             current = self.task(client, task)
-            self.assertNotEqual(current["revision"], reviewed["revision"])
             self.assertEqual(current["verification"]["revision"], current["review_result"]["revision"])
             self.assertEqual(current["retry_count"], 0)
 

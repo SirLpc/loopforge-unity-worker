@@ -22,6 +22,7 @@ init_submodules = false
 # All pools and slots of this Worker reuse this one login.
 # codex_home = 'D:\UnityWorkers\codex-home'
 # superpowers_skills = 'D:\UnityWorkers\tools\superpowers\7.0.1\skills'
+# ponytail_skill = 'C:\Users\YourAccount\.codex\plugins\cache\ponytail\ponytail\5.3.3\skills\ponytail\SKILL.md'
 # ocr_exe = 'D:\UnityWorkers\tools\open-code-review\opencodereview.exe'
 codex_sandbox = 'mxc'
 codex_timeout = 1800

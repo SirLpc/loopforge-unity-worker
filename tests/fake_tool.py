@@ -30,12 +30,18 @@ if "-batchmode" in args:
             file.write("Exiting batchmode successfully now!\n")
     if "-runTests" in args:
         assert "-quit" not in args
+        target = Path(argument("-projectPath")) / "Assets/TddTests/GreetingTest.cs"
         failed = (root / "broken_tests").exists()
+        if target.is_file():
+            greeting = (Path(argument("-projectPath")) / "hello.txt").read_text().strip()
+            failed = failed or greeting != target.read_text().strip()
+        failure = "<failure><message>Expected updated greeting</message></failure>" if failed else ""
         outcome = "Failed" if failed else "Passed"
         case = f'<test-case result="{outcome}" />'
         if "-assemblyNames" in args:
+            case_name = "OtherTest" if (root / "omitted_test").exists() else "Runs"
             case = (f'<test-suite type="Assembly" name="{argument("-assemblyNames")}.dll">'
-                    f'<test-case result="{outcome}" fullname="Game.UnitTests.Runs" classname="Game.UnitTests" /></test-suite>')
+                    f'<test-case result="{outcome}" fullname="Game.UnitTests.{case_name}" classname="Game.UnitTests">{failure}</test-case></test-suite>')
         Path(argument("-testResults")).write_text(
             f'<test-run result="{outcome}" total="1" passed="{int(not failed)}" failed="{int(failed)}">'
             f'{case}</test-run>', encoding="utf-8",

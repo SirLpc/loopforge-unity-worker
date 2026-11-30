@@ -23,6 +23,7 @@ from pull_requests import HostedPullRequests
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
+from unity_tdd import assert_test_files_unchanged, prepare_red, required_cases
 from worker_config import (
     FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service, validate_test_selection,
 )
@@ -41,8 +42,7 @@ STAGES = {
 }
 NEXT_STAGE = {"created": "prepare", "prepared": "implement", "implemented": "compile",
               "compiled": "test", "tested": "review"}
-STAGED_FEATURE_NEXT_STAGE = {**NEXT_STAGE, "compiled": "review", "reviewed": "test", "tested": None}
-FIXABLE = {"compile_failed", "tests_failed", "review_changes", "asset_metadata"}
+FIXABLE = {"compile_failed", "tests_failed", "review_changes", "asset_metadata", "tdd_green_failed", "tdd_red_failed"}
 TERMINAL = {"completed", "cancelled", "failed"}
 RETRYABLE = {"git_failed", "timeout", "unity_changed", "workspace_in_use", "license_failed", "package_failed",
              "startup_failed", "test_execution_failed", "not_run", "unsupported", "review_blocked", "dirty_workspace",
@@ -51,7 +51,8 @@ MERGE_RETRYABLE = {"git_failed", "timeout", "workspace_in_use", "license_failed"
                    "test_execution_failed", "push_failed", "recovered", "report_io_failed"}
 
 REWORK_RETRYABLE = {"git_failed", "timeout", "workspace_in_use", "dirty_workspace", "workspace_changed",
-                    "unsupported", "recovered", "report_io_failed", "skills_unavailable"}
+                    "unsupported", "recovered", "report_io_failed", "skills_unavailable", "license_failed",
+                    "package_failed", "startup_failed", "test_execution_failed", "tdd_red_failed"}
 
 
 class TaskNotFound(Exception):
@@ -195,14 +196,13 @@ class DevelopmentWorker:
             return {key: self.clean_output(item) for key, item in value.items()}
         return value
 
-    def task(self, task_id, *, include_implementation_correction=False):
+    def task(self, task_id, *, include_rework=False):
         with self.store.connect() as db:
-            if include_implementation_correction:
+            if include_rework:
                 db.execute("BEGIN")
             task = self.require_task(db, task_id)
-            if include_implementation_correction and task.get("workflow_mode") == "staged-feature":
-                task["implementation_correction"] = self.implementation_correction(db, task)
-                if task["status"] == "failed" and task.get("failure_kind") in {"review_changes", "tests_failed"}:
+            if include_rework and task.get("workflow_mode") == "staged-feature":
+                if task["status"] == "failed" and task.get("failure_kind") == "review_changes":
                     request = {"workflow_run_id": task["workflow_run_id"],
                                "implementation_attempt": task["implementation_attempt"] + 1, "feedback": ""}
                     try:
@@ -212,26 +212,6 @@ class DevelopmentWorker:
                     else:
                         task["rework_job_id"] = task["job_id"]
             return task
-
-    def implementation_correction(self, db, task):
-        correction = {"plan_digest": task.get("approved_plan_digest"),
-                      "implementation_attempt": task["implementation_attempt"]}
-        following = None
-        for job_id, action, status, failure in self.store.staged_job_history(db, task["task_id"]):
-            if action == "compile":
-                correction.setdefault("compile_job_id", job_id)
-            if action in {"implement", "rework"}:
-                correction["edit_job_id"] = job_id
-                break
-            if action in {"run", "accept-plan"}:
-                break
-            if status == "failed" and "fix" not in correction:
-                if following == "fix" and failure in FIXABLE:
-                    correction["fix"] = job_id
-                elif following == "compile" and failure in {"workspace_changed", "unity_changed"}:
-                    correction.setdefault("recompile", job_id)
-            following = action
-        return correction
 
     def recovered_delivery_release(self, db, task):
         if (task.get("workflow_mode") != "staged-feature" or task["current_stage"] != "delivered"
@@ -345,10 +325,13 @@ class DevelopmentWorker:
         status = "idle" if "idle" in states else "leased" if "leased" in states else "recovery_required"
         leased = [slot for slot in slots if slot["task_id"]]
         current = leased[0] if len(leased) == 1 else {}
+        capabilities = []
+        if self.cfg.legacy.workflow_approval_key and not legacy:
+            capabilities = ["staged-feature", "staged-feature-checkpoints", "staged-feature-direct-merge"]
+            if self.cfg.legacy.superpowers_skills and self.cfg.legacy.ponytail_skill:
+                capabilities.append("staged-feature-tdd")
         return {"worker_id": self.cfg.worker_id, "status": status, "task_id": current.get("task_id"),
-                "current_stage": current.get("current_stage"),
-                **({"capabilities": ["staged-feature", "staged-feature-checkpoints", "staged-feature-direct-merge"]}
-                   if self.cfg.legacy.workflow_approval_key and not legacy else {})}
+                "current_stage": current.get("current_stage"), **({"capabilities": capabilities} if capabilities else {})}
 
     def require_task(self, db, task_id):
         if task := self.store.task(db, task_id):
@@ -446,12 +429,14 @@ class DevelopmentWorker:
                 return None
             if stage in {"implement", "fix"} and failure == "skills_unavailable":
                 return stage
-            if staged_feature and stage == "implement" and failure in {"git_failed", "timeout"}:
+            if staged_feature and stage == "implement" and failure in RETRYABLE | {"tdd_red_failed", "recovered"}:
                 return "implement"
             if staged_feature and stage in {"compile", "review", "test"} and failure == "report_io_failed":
                 return stage
-            if staged_feature and failure == "recovered" and stage in {"reviewed", "tested"} and not task.get("verification"):
+            if staged_feature and failure == "recovered" and stage == "tested" and not task.get("verification"):
                 return "test"
+            if staged_feature and stage == "review" and failure == "review_changes":
+                return None
             if failure in FIXABLE and local_fix_count(task) < self.cfg.pools[task["pool_id"]].policy.max_fixes:
                 return "fix"
             if failure == "unity_changed" and stage in {"compile", "test"}:
@@ -462,7 +447,7 @@ class DevelopmentWorker:
             if stage in {"compile", "test", "review", "commit"} and failure == "workspace_changed" and not task["commit_sha"]:
                 return "compile"
             return None
-        return (STAGED_FEATURE_NEXT_STAGE if staged_feature else NEXT_STAGE).get(stage)
+        return NEXT_STAGE.get(stage)
 
     def check_workflow_rework_budget(self, db, task, stage):
         rounds = task["implementation_attempt"]
@@ -540,37 +525,19 @@ class DevelopmentWorker:
             review_changes = (status == "failed" and stage == "review" and task.get("failure_kind") == "review_changes"
                               and review.get("verdict") == "request_changes" and task.get("revision")
                               and review.get("revision") == task["revision"])
-            tests_failed = (status == "failed" and stage == "test" and task.get("failure_kind") == "tests_failed"
-                            and review.get("verdict") == "pass" and task.get("revision")
-                            and review.get("revision") == task["revision"])
-            accepted = status == "awaiting_approval" and stage in {"tested", "approved"} and task.get("verification")
-            if review_changes or tests_failed or accepted:
-                if review_changes or tests_failed:
+            accepted = status == "awaiting_approval" and stage in {"reviewed", "approved"} and task.get("verification")
+            if review_changes or accepted:
+                if review_changes:
                     job = self.store.job(db, str(after_job)) if after_job is not None else None
-                    verdict = (job or {}).get("stage_result") or {}
-                    if (not job or job["task_id"] != task["task_id"] or job["action"] != stage
-                            or job["status"] != "failed" or job.get("failure_kind") != task["failure_kind"]):
-                        raise RequestConflict("Rework requires the current failed review or test job")
-                    if review_changes and (verdict.get("verdict") != "request_changes"
-                                           or verdict.get("revision") != task["revision"]):
-                        raise RequestConflict("Rework requires a change request for the current revision")
-                    if tests_failed:
-                        report = (task.get("test_report") or {}).get(verdict.get("mode")) or {}
-                        runs = report.get("runs") or []
-                        tested = runs[-1] if runs else {}
-                        cases = verdict.get("failed_tests") or ()
-                        if (report.get("status") != "tests_failed" or report.get("revision") != task["revision"]
-                                or tested.get("status") != "tests_failed" or not verdict.get("test_results")
-                                or tested.get("test_results") != verdict["test_results"]
-                                or tested.get("failed_tests") != cases
-                                or not any(isinstance(case, dict) and isinstance(case.get("name"), str)
-                                           and case["name"].strip() for case in cases)):
-                            raise RequestConflict("Rework requires named failed tests for the current revision")
+                    if (not job or job["task_id"] != task["task_id"] or job["action"] != "review"
+                            or job["status"] != "failed" or job.get("failure_kind") != "review_changes"
+                            or job.get("stage_result") != review):
+                        raise RequestConflict("Rework requires the current failed review for the candidate")
                 if payload["implementation_attempt"] != attempt + 1:
                     raise RequestConflict("Rework does not match the next implementation attempt")
-                self.check_workflow_rework_budget(db, task, stage if review_changes or tests_failed else None)
+                self.check_workflow_rework_budget(db, task, stage if review_changes else None)
                 return
-        elif action == "approve":
+        elif action == "approve" and not staged_feature:
             if status == "awaiting_approval" and stage == "reviewed" and task["lease"]:
                 if task["revision"] != payload["revision"]:
                     raise RequestConflict("Approval revision does not match the reviewed revision")
@@ -590,7 +557,8 @@ class DevelopmentWorker:
             if task["pool_id"] not in self.cfg.pools:
                 raise RequestConflict("The task's workspace pool is no longer configured")
             first = self.next_stage(task)
-            if task["task_type"] == "development" and first and (action == first or action == "run"):
+            if (task["task_type"] == "development" and first
+                    and (action == first or (action == "run" and not (staged_feature and first == "review")))):
                 if task["lease"] or (first == "prepare" and task["slot_id"] is None):
                     return
         raise RequestConflict(f"Operation is unavailable at {status}/{stage}")
@@ -626,9 +594,13 @@ class DevelopmentWorker:
                 or self.scheduler.slot_blocked(slot.id) or self.store.active_job(db, task["task_id"])):
             raise RequestConflict("The assigned workspace is unavailable or busy")
         stage, status = task["current_stage"], task["status"]
-        if (stage, status) == ("tested", "awaiting_approval") and not task["commit_sha"]:
-            if direct and task["job_id"] != tested["job_id"]:
-                raise RequestConflict("Direct merge requires the current successful test job")
+        if (stage, status) == ("reviewed", "awaiting_approval") and not task["commit_sha"]:
+            review = task.get("review_result") or {}
+            reviewed = self.store.job(db, task["job_id"])
+            if (review.get("verdict") != "pass" or review.get("revision") != task["revision"]
+                    or not reviewed or reviewed["action"] != "review" or reviewed["status"] != "succeeded"
+                    or reviewed["task_id"] != task["task_id"] or reviewed["stage_result"] != review):
+                raise RequestConflict("Delivery requires the current successful review")
             return "merge" if direct else "commit"
         approval = task.get("approval") or {}
         if (approval.get("claims") != claims or task["approved_revision"] != claims["revision"]
@@ -740,7 +712,8 @@ class DevelopmentWorker:
                                 plan_version=task.get("plan_version", 0) + 1)
                 if action == "rework":
                     if not task.get("rework_pending"):
-                        task.update(rework_pending=True, implementation_attempt=payload["implementation_attempt"],
+                        task.update(rework_pending=True, rework_base_tree=task["revision"],
+                                    implementation_attempt=payload["implementation_attempt"],
                                     rework_feedback=payload["feedback"], retry_count=task["retry_count"] + 1)
                     task.update(**validation_reset(task), status="fixing", current_stage="fix", revision=None, changed_files=[],
                                 implementation_result=None, agent_session_id=None, stage_result={}, failure_kind=None,
@@ -899,7 +872,7 @@ class DevelopmentWorker:
                 freeze_plan(task)
             if not error and stage_finalizes_with_job(task, action):
                 running, finished = STAGES[task["current_stage"]]
-                status = "awaiting_approval" if finished == "tested" else running
+                status = "awaiting_approval" if finished == "reviewed" else running
                 task.update(status=status, current_stage=finished, stage_result=result,
                             failure_kind=None, error_message=None, exit_code=0)
                 if finished == "tested":
@@ -951,8 +924,7 @@ class DevelopmentWorker:
         result = getattr(self, f"stage_{stage}")(ctx)
         if stage_finalizes_with_job(ctx.task, ctx.job["action"]):
             return result
-        approval_stage = "test" if ctx.task.get("workflow_mode") == "staged-feature" else "review"
-        status = "awaiting_approval" if stage == approval_stage else "completed" if stage == "commit" else running
+        status = "awaiting_approval" if stage == "review" else "completed" if stage == "commit" else running
         ctx.save(status=status, current_stage=finished, stage_result=result, failure_kind=None, error_message=None,
                  exit_code=0, finished_at=now() if stage == "commit" else None)
         return result
@@ -1018,15 +990,28 @@ class DevelopmentWorker:
             info["test_selection"] = ctx.task["test_selection"]
         if diagnostics:
             info["previous_failure"] = diagnostics
+        red = prepare_red(ctx, info, self.run_unity_for_revision) if ctx.task.get("workflow_mode") == "staged-feature" else None
+        if red:
+            info["verified_red"] = red
         try:
-            options = {"superpowers": True} if getattr(ctx.settings, "superpowers_skills", None) else {}
-            result = ctx.workspace.agent.execute(
-                ctx, IMPLEMENT_RULES + "\n\n" + json.dumps(info, ensure_ascii=False), **options)
+            options = {"superpowers": True} if (
+                getattr(ctx.settings, "superpowers_skills", None) or getattr(ctx.settings, "ponytail_skill", None)
+            ) else {}
+            if red and red.get("coverage_only"):
+                result = {"success": True, "summary": "Added regression coverage to the verified behavior", **red["skills"]}
+            else:
+                rules = IMPLEMENT_RULES
+                if red:
+                    rules += "\nImplement the verified failing behavior. Preserve the tests prepared for the red step."
+                result = ctx.workspace.agent.execute(
+                    ctx, rules + "\n\n" + json.dumps(info, ensure_ascii=False), **options)
         except StageError as error:
             ctx.save(agent_session_id=error.result.get("session_id"))
             raise
         ctx.save(agent_session_id=result.get("session_id"))
         snapshot = ctx.workspace.git.snapshot(ctx, ctx.task)
+        if red:
+            assert_test_files_unchanged(ctx, snapshot.tree)
         if not snapshot.changes:
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result={
@@ -1035,7 +1020,10 @@ class DevelopmentWorker:
         return ctx.task["implementation_result"]
 
     def stage_implement(self, ctx):
-        if ctx.task.get("planning_profile"):
+        red = ctx.task.get("tdd_red")
+        if red and ctx.workspace.git.snapshot(ctx, ctx.task).tree != red["test_tree"]:
+            raise StageError("dirty_workspace", "Inspect the edits left by the interrupted implementation")
+        if ctx.task.get("planning_profile") and not (ctx.task.get("tdd_preparation") or red):
             ctx.workspace.git.clean(ctx)
         return self.agent_implementation(ctx)
 
@@ -1121,10 +1109,6 @@ class DevelopmentWorker:
     def stage_test(self, ctx):
         revision = ctx.task["compile_report"]["revision"]
         staged_feature = ctx.task.get("workflow_mode") == "staged-feature"
-        if staged_feature:
-            review = ctx.task.get("review_result") or {}
-            if review.get("verdict") != "pass" or review.get("revision") != revision:
-                raise StageError("workspace_changed", "Recompile and review the same revision before testing.")
         self.assert_same_revision(ctx, revision)
         selection = ctx.task.get("test_selection")
         if staged_feature and not selection:
@@ -1133,6 +1117,10 @@ class DevelopmentWorker:
             validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:
             raise StageError("unsupported", str(error)) from error
+        if staged_feature:
+            if set(selection) - set(ctx.settings.test_modes):
+                raise StageError("unsupported", "An approved Unity test mode is disabled")
+            assert_test_files_unchanged(ctx, revision)
         selected_modes = tuple(mode for mode in ctx.settings.test_modes if not selection or mode in selection)
         reports = {mode: {"status": "not_run", "reason": "No approved scope for this mode" if selection
                           else "Disabled in Worker configuration"}
@@ -1143,7 +1131,8 @@ class DevelopmentWorker:
                 reports[mode] = report = {"status": "running", "revision": revision, "runs": []}
                 for scope in selection[mode]:
                     try:
-                        result = self.run_unity_for_revision(ctx, mode, revision, scope=scope)
+                        options = {"required_passes": required_cases(ctx.task, mode, scope)} if staged_feature else {}
+                        result = self.run_unity_for_revision(ctx, mode, revision, scope=scope, **options)
                     except StageError as error:
                         report["runs"].append({"status": error.kind, "scope": scope, **error.result})
                         report["status"] = error.kind
@@ -1174,6 +1163,12 @@ class DevelopmentWorker:
         compiled_revision = (task.get("compile_report") or {}).get("revision")
         if snapshot.tree != task["revision"] or (staged_feature and snapshot.tree != compiled_revision):
             raise StageError("workspace_changed", "Workspace changed after validation. Recompile before review.")
+        if staged_feature:
+            verification = task.get("verification") or {}
+            if (verification.get("revision") != snapshot.tree
+                    or verification.get("implementation_attempt") != task["implementation_attempt"]
+                    or not task.get("test_report")):
+                raise StageError("review_blocked", "Review requires the current passing Unity tests")
         diff = self.clean_output(ctx.workspace.git.diff(ctx, task, snapshot).decode("utf-8", errors="replace"))
         patch_file = ctx.artifact("change", ".diff", "diff")
         patch_file.write_text(diff, encoding="utf-8", newline="\n")
@@ -1184,7 +1179,7 @@ class DevelopmentWorker:
         rules = REVIEW_RULES
         if staged_feature:
             rules += "\n\n" + STAGED_FEATURE_REVIEW_RULES
-            inputs.update(review_phase="before_tests", test_selection=task.get("test_selection"))
+            inputs.update(test_selection=task.get("test_selection"), tdd_red=task.get("tdd_red"))
         try:
             options = {"review": True}
             if getattr(ctx.settings, "ocr_exe", None):
@@ -1301,7 +1296,9 @@ class DevelopmentWorker:
         checks["compile"] = checked("compile", lambda: ctx.workspace.unity.run(ctx, "compile"))
         for mode in ctx.settings.test_modes:
             for scope in selection.get(mode, ()):
-                result = checked(mode, lambda: ctx.workspace.unity.run(ctx, mode, scope=scope), scope=scope)
+                required = required_cases(ctx.task, mode, scope)
+                result = checked(mode, lambda: ctx.workspace.unity.run(
+                    ctx, mode, scope=scope, required_passes=required), scope=scope)
                 checks["runs"].append({"mode": mode, "scope": scope, **result})
         if candidate.conflict_paths:
             checks["review"] = checked("review", lambda: self.review_merge(ctx, candidate, checks))

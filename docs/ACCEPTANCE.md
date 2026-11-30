@@ -40,15 +40,15 @@
 - [ ] 对审批后的任务取消或制造可控超时。状态查询确认进程停下后检查租约及现场。完成或归档后 release，下一任务按基础分支重新准备且看不到前一任务的未提交文件。
 - [ ] 如启用了 PR/MR 适配器，在验收远端显式批准 create_pr，确认链接指向正确任务分支和目标分支。
 
-## 八节点功能 SOP 验收
+## 七节点功能 SOP 验收
 
-1. 准备包含定向 EditMode 和 PlayMode 测试的独立 Unity 工程，并配置专用 Runner、Windows Worker 命名池和 Git 验收远端。记录远端基础分支 SHA。按[八节点功能交付接入说明](../integrations/loopforge/README.md#八节点功能交付)配置 Worker、中继和现有项目凭据。用 `--staged-feature --preflight` 核对池和能力，用 `--staged-feature` 预览现有功能 SOP，保留 `base_revision` 和备份。
-2. 在验收项目用 `--publish --expected-revision <base_revision>` 发布。回读发布版本，核对八节点及连线、唯一人工验收、验收打回开发实现、沙箱、两项凭据引用和项目入口。确认发布前的 revision 仍可在版本历史中查阅。
-3. 提交一项可由两个测试模式覆盖的小改动。在 `unity-scope.json` 和 `unity-planning.json` 中核对同一任务、池、槽位及基础 SHA，从该提交核实 `design.md` 引用的文件及行号。检查每轮编译产物和独立评审均对应当前 Git 树。评审通过后，从 `unity-verification.json` 和 `test-report.md` 找到 `verification.test_job_id` 对应的 Worker 产物，打开实际的 EditMode 和 PlayMode XML，核对所选用例的数量和结果。
+1. 准备包含定向 EditMode 和 PlayMode 测试的独立 Unity 工程，并配置专用 Runner、Windows Worker 命名池和 Git 验收远端。记录远端基础分支 SHA。按[七节点功能交付接入说明](../integrations/loopforge/README.md#七节点功能交付)配置 Worker、中继和现有项目凭据。用 `--staged-feature --preflight` 核对池和能力，用 `--staged-feature` 预览现有功能 SOP，保留 `base_revision` 和备份。
+2. 在验收项目用 `--publish --expected-revision <base_revision>` 发布。回读发布版本，核对七节点及连线、唯一人工验收、验收打回开发实现、沙箱、两项凭据引用和项目入口。确认发布前的 revision 仍可在版本历史中查阅。
+3. 提交一项可由两个测试模式覆盖的小改动。在 `unity-scope.json` 和 `unity-planning.json` 中核对同一任务、池、槽位及基础 SHA，从该提交核实 `design.md` 引用的文件及行号。通过 `unity-implementation.json` 打开实际的红灯和绿灯 XML，核对用例和候选 Git 树。评审通过后，从 `unity-review.json` 和 `test-report.md` 比对同一份 `verification.test_job_id`。
 4. 到人工验收后，打开「待审交付物」里的测试报告，核对报告开头的任务分支、完整 SHA、远端分支头和测试 Git 树。填写多行意见并打回，确认 Worker 保留原任务、槽位和基础 SHA，并在同一任务分支追加下一轮编译提交。核对新一轮测试和 SHA，再批准验收。确认交付记录引用已验收的提交，基础分支保持原 SHA。
 5. 使用未配托管适配器的验收 Worker 时，核对 `unity-delivery.json` 和 `delivery.md` 中的 `mr_status=pending`，以及 Worker 返回的槽位归还结果。核对同一运行的节点状态、审批记录、测试 XML、交付记录和远端引用。将运行证据和回退快照保存在受保护的本地目录。
 
-正式切换前，核对新版 Worker 和中继能继续处理旧任务，等待旧服务的活动 Job 到达终态。使用现有启动脚本切换到已验证的版本，沿用状态和租约。按相同步骤重新预览并发布目标功能 SOP，再比对发布版与候选图，并检查既有运行仍保留启动时的快照。回退所需 revision 取自该次发布前的预览。
+正式切换时先用现有启动脚本更新 Worker 和中继，再发布已核对的目标功能 SOP，回读画布并新建一条验收运行。回退使用发布前预览记录的 revision 及对应服务版本。
 
 ## 本机证据
 

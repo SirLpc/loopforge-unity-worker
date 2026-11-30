@@ -64,6 +64,24 @@ class PoolConfigTests(unittest.TestCase):
             self.assertEqual(legacy.legacy_slot, "worker-01")
             self.assertEqual(legacy.slots["worker-01"].settings.project, first)
 
+    def test_installed_ponytail_is_shared_by_the_worker_slots(self):
+        with test_directory() as root:
+            config, first, _ = self.pool_fixture(root)
+            ponytail = root / "SKILL.md"
+            ponytail.write_text("Ponytail instructions", encoding="utf-8")
+            config["ponytail_skill"] = str(ponytail)
+            service = self.config_loader()(config=config)
+            self.assertEqual([slot.settings.ponytail_skill for slot in service.pools["game"].slots], [ponytail, ponytail])
+            config["pools"]["game"]["ponytail_skill"] = str(ponytail)
+            with self.assertRaisesRegex(ValueError, "service level"):
+                self.config_loader()(config=config)
+            del config["pools"]["game"]["ponytail_skill"]
+            checkout_skill = first / "SKILL.md"
+            checkout_skill.write_text("Unexpected checkout instructions", encoding="utf-8")
+            config["ponytail_skill"] = str(checkout_skill)
+            with self.assertRaisesRegex(ValueError, "outside"):
+                self.config_loader()(config=config)
+
     def test_direct_merge_requires_explicit_boolean_pool_opt_in(self):
         with test_directory() as root:
             config, _, _ = self.pool_fixture(root)

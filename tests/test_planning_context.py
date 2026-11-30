@@ -98,7 +98,7 @@ class FeatureContextTests(unittest.TestCase):
         self.key = "relay-test-key-" * 3
         self.run_id = "run-890"
         self.task_id, self.test_job_id = str(uuid4()), str(uuid4())
-        order = ("clarify", "design", "implement", "review", "test", "accept", "mr", "deliver")
+        order = ("clarify", "design", "implement", "review", "accept", "mr", "deliver")
         self.run = {
             "id": self.run_id, "workflowId": PROJECT + "-feature", "status": "running", "input": "Add a garden",
             "executionContext": {"projectId": PROJECT}, "workflowSnapshot": {
@@ -111,22 +111,23 @@ class FeatureContextTests(unittest.TestCase):
         self.run["nodes"]["deliver"]["status"] = "pending"
         self.bodies = {}
         parent = None
-        for node, name in zip(order, ("unity-scope", "unity-planning", "unity-implementation", "unity-review",
-                                      "unity-verification", "decision")):
+        for node, name in zip(order, ("unity-scope", "unity-planning", "unity-implementation", "unity-review", "decision")):
             identifier = "artifact-94-" + node
             record = dict(node_id=node, node_attempt=3, workflow_project_id=PROJECT, workflow_id=PROJECT + "-feature",
                           workflow_run_id=self.run_id, task_id=self.task_id, pool_id="garden", slot_id="slot-2",
                           base_commit="b" * 40, parent_artifact_id=parent, job_id=str(uuid4()))
             if node != "clarify":
                 record["plan_digest"] = "e" * 64
-            if node in {"implement", "review", "test"}:
+            if node in {"implement", "review"}:
                 record.update(revision="f" * 40, implementation_attempt=1)
             if node == "review":
                 record["review_result"] = {"verdict": "pass", "revision": record["revision"]}
-            if node == "test":
-                record["job_id"] = self.test_job_id
+            if node in {"implement", "review"}:
                 record["verification"] = {"revision": record["revision"], "test_job_id": self.test_job_id,
                                           "implementation_attempt": 1}
+                record["test_report"] = {"editmode": {"status": "passed"}}
+            if node == "implement":
+                record["job_id"] = self.test_job_id
             body = (b"# Approval\n\nApproved by a human gate.\n\nReviewed tests\n" if node == "accept"
                     else json.dumps(record).encode())
             self.run["artifacts"].append(dict(id=identifier, runId=self.run_id, nodeId=node, attempt=3,
@@ -152,8 +153,9 @@ class FeatureContextTests(unittest.TestCase):
         self.set_feature_evidence("implement", compile_report={"checkout": checkout})
         self.set_feature_evidence("review", review_result={"verdict": "pass", "revision": "f" * 40,
                                                             "checkout": checkout})
-        self.set_feature_evidence("test", verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
-                                                        "implementation_attempt": 1, "checkout": checkout})
+        for node in ("implement", "review"):
+            self.set_feature_evidence(node, verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
+                                                          "implementation_attempt": 1, "checkout": checkout})
 
     def test_semantic_branch_is_bound_to_clarification_and_test_evidence(self):
         from workflow_approval import verify_approval
@@ -184,9 +186,9 @@ class FeatureContextTests(unittest.TestCase):
         claims = verify_approval(self.context()["approval"], self.key, 1001)
         self.assertEqual((claims["accept_attempt"], claims["implementation_attempt"]), (3, 1))
         self.assertEqual((claims["test_job_id"], claims["test_artifact_id"], claims["approval_artifact_id"]),
-                         (self.test_job_id, "artifact-94-test", "artifact-94-accept"))
+                         (self.test_job_id, "artifact-94-review", "artifact-94-accept"))
         for field, replacement in (("attempt", 2), ("runId", "run-891"), ("sha256", "a" * 64)):
-            with self.subTest(field=field), patch.dict(self.run["artifacts"][4], {field: replacement}):
+            with self.subTest(field=field), patch.dict(self.run["artifacts"][3], {field: replacement}):
                 with self.assertRaises(ContextError):
                     self.context()
         with patch.dict(self.run["nodes"]["mr"], status="pending"), self.assertRaises(ContextError):
@@ -197,7 +199,7 @@ class FeatureContextTests(unittest.TestCase):
         from workflow_approval import verify_approval
 
         checkout = {"branch": "ai/task-" + self.task_id.replace("-", ""), "commit_sha": "d" * 40}
-        for node, key in (("implement", "compile_report"), ("review", "review_result"), ("test", "verification")):
+        for node, key in (("implement", "compile_report"), ("review", "review_result"), ("implement", "verification"), ("review", "verification")):
             meta = next(a for a in self.run["artifacts"] if a["nodeId"] == node)
             record = json.loads(self.bodies[meta["id"]])
             record.setdefault(key, {})["checkout"] = checkout
@@ -212,7 +214,7 @@ class FeatureContextTests(unittest.TestCase):
         body = json.dumps(record).encode()
         self.bodies[meta["id"]] = body
         meta["sha256"] = hashlib.sha256(body).hexdigest()
-        with self.assertRaisesRegex(ContextError, "successful test job"):
+        with self.assertRaisesRegex(ContextError, "does not match the tested candidate"):
             self.context()
 
     def test_direct_merge_signing_is_bound_to_the_frozen_graph(self):
@@ -231,7 +233,7 @@ class FeatureContextTests(unittest.TestCase):
         with self.assertRaises(ContextError):
             self.context()  # Old evidence has no tested commit.
         checkout = {"branch": "ai/task-" + self.task_id.replace("-", ""), "commit_sha": "a" * 40}
-        for node, key in (("implement", "compile_report"), ("review", "review_result"), ("test", "verification")):
+        for node, key in (("implement", "compile_report"), ("review", "review_result"), ("implement", "verification"), ("review", "verification")):
             meta = next(a for a in self.run["artifacts"] if a["nodeId"] == node)
             record = json.loads(self.bodies[meta["id"]])
             record.setdefault(key, {})["checkout"] = checkout
@@ -273,8 +275,8 @@ class FeatureContextTests(unittest.TestCase):
 
     def test_feature_rejects_manual_pass_and_cross_assignment_or_old_round(self):
         import hashlib
-        for node, values in (("accept", None), ("review", {"task_id": "ee"}), ("test", {"node_attempt": 2}),
-                             ("test", {"implementation_attempt": 0}), ("design", {"parent_artifact_id": "old"})):
+        for node, values in (("accept", None), ("review", {"task_id": "ee"}), ("implement", {"node_attempt": 2}),
+                             ("review", {"implementation_attempt": 0}), ("design", {"parent_artifact_id": "old"})):
             meta = next(a for a in self.run["artifacts"] if a["nodeId"] == node)
             original = self.bodies[meta["id"]]
             body = (json.dumps({**json.loads(original), **values}).encode() if values else
@@ -359,33 +361,26 @@ class FeatureContextTests(unittest.TestCase):
                 self.context()
 
     def test_auto_rework_uses_the_frozen_acceptance_target_for_current_review_only(self):
-        self.check_auto_rework("review", "review_changes", {"verdict": "request_changes", "summary": "Dispose SerializedObject."},
-                               "独立评审要求修改：Dispose SerializedObject.")
+        self.check_auto_rework("Dispose SerializedObject.")
 
-    def test_default_review_can_send_back_work_after_review_and_test_reworks(self):
-        self.check_auto_rework("review", "review_changes", {"verdict": "request_changes", "summary": "Cover visible drag."},
-                               "独立评审要求修改：Cover visible drag.", completed_reworks=3)
+    def test_review_can_send_back_work_after_multiple_reworks(self):
+        self.check_auto_rework("Cover visible drag.", completed_reworks=3)
 
-    def test_auto_rework_requests_fix_for_named_tests_on_the_current_revision(self):
-        self.check_auto_rework("test", "tests_failed", {"mode": "playmode", "failed_tests": [
-            {"name": "Game.DragTests.Drag", "message": "Expected rotation."}]},
-            "测试验证未通过：Game.DragTests.Drag")
-
-    def check_auto_rework(self, stage, failure, result, reason, *, completed_reworks=1):
+    def check_auto_rework(self, summary, *, completed_reworks=1):
         import hashlib
         from uuid import uuid4
 
+        stage, failure, target = "review", "review_changes", "implement"
+        result = {"verdict": "request_changes", "summary": summary}
         workflow = self.run["workflowSnapshot"]
         definitions = {node["id"]: node for node in workflow["nodes"]}
-        target = "configured-repair"
-        definitions["implement"]["id"] = target
-        definitions["accept"]["rejectTo"] = target
+        definitions["accept"]["rejectTo"] = "implement"
         installed = staged_feature_workflow(Target(PROJECT, "sandbox", "https://worker.example.test"),
                                             "worker-key", "context-key", "garden")
         installed_check = next(node for node in installed["nodes"] if node["id"] == stage)
         definitions[stage].update(maxReworks=installed_check["maxReworks"], onFailure=installed_check["onFailure"])
         nodes = self.run["nodes"]
-        nodes[target] = {**nodes.pop("implement"), "nodeId": target, "reworkCount": completed_reworks}
+        nodes[target]["reworkCount"] = completed_reworks
         nodes[stage]["status"] = "failed"
         self.run["status"] = "failed"
         artifact = self.run["artifacts"][2]
@@ -398,12 +393,7 @@ class FeatureContextTests(unittest.TestCase):
         job_id = str(uuid4())
         worker_task = {**evidence, "job_id": job_id, "rework_job_id": job_id, "workflow_mode": "staged-feature", "lease": True,
                        "status": "failed", "current_stage": stage, "failure_kind": failure}
-        if stage == "review":
-            result["revision"] = evidence["revision"]
-            revision_evidence = result
-        else:
-            revision_evidence = {"status": failure, "revision": evidence["revision"]}
-            worker_task["test_report"] = {result["mode"]: revision_evidence}
+        result["revision"] = evidence["revision"]
         job = {"task_id": self.task_id, "job_id": job_id, "action": stage, "status": "failed",
                "failure_kind": failure, "stage_result": result}
         task = {"run_id": self.run_id, "task_id": self.task_id, "job_id": job_id, "status": "failed",
@@ -420,27 +410,27 @@ class FeatureContextTests(unittest.TestCase):
 
         def worker_call(request):
             return {"/api/v1/workflow-tasks?project_id=" + PROJECT: {"tasks": [task]},
-                    "/api/v1/tasks/" + self.task_id + "?include_implementation_correction=true": worker_task,
+                    "/api/v1/tasks/" + self.task_id + "?include_rework=true": worker_task,
                     "/api/v1/jobs/" + job_id: job}[request]
 
         self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
-        self.assertEqual(writes, [{"nodeId": stage, "targetId": target, "reason": reason,
+        self.assertEqual(writes, [{"nodeId": stage, "targetId": target, "reason": "独立评审要求修改：" + summary,
                                   "expected": {"status": "failed", "attempt": 3, "reworkCount": 0}}])
+        earlier_graph = {"nodes": [*workflow["nodes"], {"id": "test", "type": "script"}],
+                         "edges": [{**e, "target": "test"} if e["source"] == "review" else e for e in workflow["edges"]]
+                                  + [{"source": "test", "target": "accept", "when": "success"}]}
         for config, changes in (
             (job, {"failure_kind": "timeout"}),
             (job, {"failure_kind": "test_execution_failed"}),
-            (revision_evidence, {"revision": "d" * 40}),
+            (result, {"revision": "d" * 40}),
             (worker_task, {"job_id": str(uuid4())}),
             (worker_task, {"rework_job_id": None}),
             (definitions[stage], {"maxReworks": 0}),
             (definitions[stage], {"maxReworks": completed_reworks}),
             (definitions["accept"], {"rejectTo": "design"}),
             (self.run, {"status": "running"}),
+            (workflow, earlier_graph),
         ):
             with self.subTest(changes=changes), patch.dict(config, changes):
-                self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
-                self.assertEqual(len(writes), 1)
-        if stage == "test":
-            with patch.dict(result, failed_tests=[{"name": "", "message": "Missing case identity"}]):
                 self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
                 self.assertEqual(len(writes), 1)

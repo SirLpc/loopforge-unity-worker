@@ -169,8 +169,7 @@ class InstallSopsTests(unittest.TestCase):
             ("clarify", "需求定型", ["requirement.md", "unity-scope.json"]),
             ("design", "方案设计", ["design.md", "unity-planning.json"]),
             ("implement", "开发实现", ["implementation.md", "unity-implementation.json"]),
-            ("review", "独立评审", ["review.md", "unity-review.json"]),
-            ("test", "测试验证", ["test-report.md", "unity-verification.json"]),
+            ("review", "独立评审", ["review.md", "unity-review.json", "test-report.md"]),
             ("accept", "人工验收", []),
             ("mr", "发起 MR", ["mr-body.md", "unity-delivery.json"]),
             ("deliver", "交付汇总", ["delivery.md"]),
@@ -187,9 +186,9 @@ class InstallSopsTests(unittest.TestCase):
         for node, (node_id, title, outputs) in zip(nodes, expected):
             with self.subTest(node=node_id):
                 self.assertEqual(node["name"], title)
-                self.assertEqual(node["maxAttempts"], 1 if node_id == "accept" else 2)
-                self.assertEqual(node["maxReworks"], (10 if node_id in {"review", "test", "accept"} else 0))
-                if node_id in {"review", "test"}:
+                self.assertEqual(node["maxAttempts"], 1 if node_id in {"accept", "review"} else 2)
+                self.assertEqual(node["maxReworks"], (10 if node_id in {"review", "accept"} else 0))
+                if node_id == "review":
                     self.assertEqual(node["onFailure"], "fail")
                     self.assertNotIn("rejectTo", node)
                 self.assertEqual(node.get("artifactOutputs", []), [
@@ -216,20 +215,20 @@ class InstallSopsTests(unittest.TestCase):
                          ("garden-feature", "custom-sandbox", ["worker-key", "context-key"]))
         nodes = workflow["nodes"]
         self.assertEqual([n["id"] for n in nodes],
-                         ["clarify", "design", "implement", "review", "test", "accept", "merge", "deliver"])
+                         ["clarify", "design", "implement", "review", "accept", "merge", "deliver"])
         self.assertEqual([(n["id"], n["rejectTo"]) for n in nodes if n["type"] == "approval"], [("accept", "implement")])
-        self.assertIn("直接合入", nodes[5]["taskPrompt"])
-        self.assertEqual([n["maxReworks"] for n in nodes[3:6]], [10, 10, 10])
+        self.assertIn("直接合入", nodes[4]["taskPrompt"])
+        self.assertEqual([n["maxReworks"] for n in nodes[3:5]], [10, 10])
         self.assertEqual([(e["source"], e["target"]) for e in workflow["edges"][-2:]],
                          [("accept", "merge"), ("merge", "deliver")])
-        self.assertEqual([a["path"] for a in nodes[6]["artifactOutputs"]], ["merge-report.md", "unity-delivery.json"])
-        args = ast.literal_eval(shlex.split(nodes[6]["script"])[-1].splitlines()[0].removeprefix("SOP_ARGS = "))
+        self.assertEqual([a["path"] for a in nodes[5]["artifactOutputs"]], ["merge-report.md", "unity-delivery.json"])
+        args = ast.literal_eval(shlex.split(nodes[5]["script"])[-1].splitlines()[0].removeprefix("SOP_ARGS = "))
         self.assertEqual(args[0], "feature-merge")
 
     def test_direct_merge_preflight_requires_worker_capability_and_selected_pool(self):
         worker = self.responses["/api/v1/workers"]["workers"][0]
         pool = self.responses["/api/v1/pools"]["pools"][0]
-        worker["capabilities"] = ["staged-feature-checkpoints"]
+        worker["capabilities"] = ["staged-feature-checkpoints", "staged-feature-tdd"]
         settings = self.settings["pools"]["game"]
         settings["remote_identity"] = "a" * 64
         pool.update(base_branch="main", remote_identity="a" * 64)
@@ -280,7 +279,7 @@ class InstallSopsTests(unittest.TestCase):
         remote.update(direct_merge=True, base_branch="main", remote_identity="a" * 64)
         self.responses["/api/v1/pools"]["pools"].append({**remote, "id": "other"})
         host = self.responses["/api/v1/workers"]["workers"][0]
-        host["capabilities"] = ["staged-feature-checkpoints", "staged-feature-direct-merge"]
+        host["capabilities"] = ["staged-feature-checkpoints", "staged-feature-direct-merge", "staged-feature-tdd"]
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             with self.assertRaisesRegex((RuntimeError, ValueError), "Worker"):
@@ -375,7 +374,7 @@ class InstallSopsTests(unittest.TestCase):
         if outcome == "wrong-credentials":
             credentials[0]["variables"] = ["UNITY_WORKER_TOKEN"]
         self.responses["/api/v1/workers"]["workers"][0]["capabilities"] = (
-            ["staged-feature"] if outcome == "no-capability" else ["staged-feature", "staged-feature-checkpoints"])
+            ["staged-feature"] if outcome == "no-capability" else ["staged-feature", "staged-feature-checkpoints", "staged-feature-tdd"])
         self.responses["/api/v1/pools"]["pools"][0]["slots"][0]["status"] = "leased"
         if outcome == "published-direct":
             self.responses["/api/v1/workers"]["workers"][0]["capabilities"].append("staged-feature-direct-merge")
@@ -398,7 +397,7 @@ class InstallSopsTests(unittest.TestCase):
                     self.assertEqual([n["id"] for n in value["nodes"]][-3:], ["accept", "merge", "deliver"])
                     review = next(n for n in value["nodes"] if n["id"] == "review")
                     for key, old in original["nodes"][0].items():
-                        self.assertEqual(review[key], old)
+                        self.assertEqual(review[key], 1 if key == "maxAttempts" else old)
                 self.assertEqual({k: v for k, v in value.items() if k not in {"nodes", "edges"}}, {
                     k: v for k, v in original.items() if k not in {"nodes", "edges"}
                 })

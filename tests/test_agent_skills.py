@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 import tempfile
 import unittest
@@ -32,10 +33,12 @@ class DevelopmentSkillsTests(unittest.TestCase):
                 path = skills / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
+            ponytail = root / "SKILL.md"
+            ponytail.write_text("Ponytail fixture instructions", encoding="utf-8")
             worker = CodexExecutor(SimpleNamespace(
                 codex_exe=str(root / "codex.exe"), codex_home=root / "codex-home",
                 codex_sandbox="mxc", project=root / "checkout", codex_timeout=30,
-                superpowers_skills=skills,
+                superpowers_skills=skills, ponytail_skill=ponytail,
             ))
             stdout = root / "stdout"
             stdout.write_text('{"type":"thread.started","thread_id":"development-1"}\n', encoding="utf-8")
@@ -52,17 +55,22 @@ class DevelopmentSkillsTests(unittest.TestCase):
             ctx.run.side_effect = run
             with patch.object(worker, "capabilities", return_value="--json"), patch.object(worker, "verify_sandbox"):
                 result = worker.execute(ctx, "approved plan", superpowers=True)
-                for content in (*files.values(), "approved plan"):
+                for content in (*files.values(), "Ponytail fixture instructions", "approved plan"):
                     self.assertIn(content, ctx.run.call_args.kwargs["data"].decode())
                 self.assertEqual(result["superpowers"]["source"], "pinned")
                 self.assertEqual(len(result["superpowers"]["files"]), 3)
+                self.assertEqual(result["ponytail"], {"name": "ponytail", "sha256": sha256(ponytail.read_bytes()).hexdigest()})
                 (skills / "verification-before-completion" / "SKILL.md").unlink()
                 ctx.run.reset_mock()
                 with self.assertRaisesRegex(StageError, "Superpowers"):
                     worker.execute(ctx, "approved plan", superpowers=True)
                 ctx.run.assert_not_called()
+                with patch.object(worker.cfg, "ponytail_skill", None):
+                    with self.assertRaisesRegex(StageError, "Ponytail"):
+                        worker.prepare_tdd_tests(ctx, "write a failing fixture")
                 plain = worker.execute(ctx, "delivery conflict")
                 self.assertNotIn("superpowers", plain)
+                self.assertNotIn("ponytail", plain)
                 self.assertEqual(ctx.run.call_args.kwargs["data"], b"delivery conflict")
 
 

@@ -288,8 +288,8 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
         return {"tasks": worker().store.workflow_tasks(project_id)}
 
     @app.get("/api/v1/tasks/{task_id}")
-    def get_task(task_id: UUID, include_implementation_correction: bool = False):
-        task = worker().task(str(task_id), include_implementation_correction=include_implementation_correction)
+    def get_task(task_id: UUID, include_rework: bool = False):
+        task = worker().task(str(task_id), include_rework=include_rework)
         return {key: value for key, value in task.items() if key != "remote_identity"}
 
     @app.get("/api/v1/tasks/{task_id}/operations/{request_id}")

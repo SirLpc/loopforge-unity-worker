@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 
 # Staged feature reworks are separate from the pool's local correction budget.
-FEATURE_AUTO_REWORK_LIMITS = {"review": 5, "test": 3}
+FEATURE_AUTO_REWORK_LIMITS = {"review": 5}
 FEATURE_TOTAL_REWORK_LIMIT = 10
 
 PROJECT_VERSION = "ProjectSettings/ProjectVersion.txt"
@@ -98,6 +98,7 @@ class Settings:
     codex_timeout: int = 1800
     codex_sandbox: str = "mxc"
     superpowers_skills: Path | None = None
+    ponytail_skill: Path | None = None
     ocr_exe: str | None = None
     max_fixes: int = 3
     test_modes: tuple = ("editmode", "playmode")
@@ -198,6 +199,15 @@ class Settings:
             if not superpowers_skills.is_dir() or any(overlaps(superpowers_skills, target)
                                                       for target in (checkout, logs)):
                 raise ValueError("Keep Superpowers skills outside the checkout and Worker state")
+        ponytail_skill = get("ponytail_skill", "UNITY_PONYTAIL_SKILL")
+        if ponytail_skill:
+            ponytail_path = Path(ponytail_skill)
+            if not ponytail_path.is_absolute() or ponytail_path.name != "SKILL.md":
+                raise ValueError("Configure an absolute Ponytail SKILL.md path")
+            ponytail_skill = ponytail_path.resolve()
+            if any(overlaps(ponytail_skill, target) for target in (checkout, logs)):
+                raise ValueError("Keep Ponytail outside the checkout and Worker state")
+
         def relative_paths(key):
             paths = config.get(key, [])
             if (not isinstance(paths, list) or any(
@@ -230,7 +240,7 @@ class Settings:
             init_submodules=str(submodules).lower() == "true",
             codex_exe=executable(get("codex_exe", "UNITY_CODEX_EXE"), required=False),
             codex_home=codex_home, codex_timeout=positive("codex_timeout", "UNITY_CODEX_TIMEOUT", 1800),
-            superpowers_skills=superpowers_skills or None,
+            superpowers_skills=superpowers_skills or None, ponytail_skill=ponytail_skill or None,
             ocr_exe=executable(get("ocr_exe", "UNITY_OCR_EXE"), required=False),
             codex_sandbox=sandbox, max_fixes=max_fixes, test_modes=tuple(modes),
             max_diff_bytes=positive("max_diff_bytes", "UNITY_MAX_DIFF_BYTES", 2_000_000),
@@ -354,7 +364,7 @@ def load_service_settings(*, config=None) -> ServiceSettings:
         if not isinstance(entries, list) or not entries:
             raise ValueError("Configure at least one slot for each pool")
         policy = {key: value for key, value in definition.items() if key not in ("slots", "pr")}
-        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home", "superpowers_skills", "ocr_exe"}) & policy.keys():
+        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home", "superpowers_skills", "ponytail_skill", "ocr_exe"}) & policy.keys():
             raise ValueError("Configure Codex and state at service level, and checkout paths per slot")
         pool_slots = []
         for entry in entries:

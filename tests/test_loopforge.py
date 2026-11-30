@@ -377,7 +377,9 @@ class FeatureScriptTests(unittest.TestCase):
         evidence = {**{key: context[key] for key in feature_client.SCOPE},
                     "task_id": task_id, "pool_id": "pool", "slot_id": "slot", "base_commit": "a" * 40,
                     "implementation_attempt": 0, "plan_digest": "c" * 64, "revision": revision,
-                    "compile_report": {"revision": revision}, "job_id": compile_id}
+                    "compile_report": {"revision": revision}, "job_id": compile_id,
+                    "verification": {"revision": revision, "test_job_id": compile_id, "implementation_attempt": 0},
+                    "test_report": {"editmode": {"status": "passed"}}, "tdd_red": {"runs": ["red.xml"]}}
         task = {**evidence, "workflow_mode": "staged-feature", "planning_profile": "feature",
                 "status": "failed", "current_stage": "review", "job_id": review_id,
                 "failure_kind": "review_changes", "approved_plan_digest": evidence["plan_digest"], "artifacts": []}
@@ -573,7 +575,7 @@ class FeatureScriptTests(unittest.TestCase):
         self.assertIn(b"feature-review", result.stdout)
 
 
-    def test_feature_stages_freeze_then_compile_review_test_and_resume_reserved_rework(self):
+    def test_feature_stages_verify_before_review_and_preserve_rework_receipts(self):
         for direct in (False, True):
             with self.subTest(direct=direct):
                 self.check_feature_stages(direct)
@@ -624,9 +626,6 @@ class FeatureScriptTests(unittest.TestCase):
                 raise worker_client.ClientError("Lost transport before Worker admission")
             operations.append(action)
             job = {"task_id": task_id, "action": action, "job_id": str(uuid4()), "status": "succeeded"}
-            if action in {"implement", "rework"}:
-                task["implementation_correction"] = {"plan_digest": planning["plan_digest"],
-                    "implementation_attempt": payload.get("implementation_attempt", 0), "edit_job_id": job["job_id"]}
             if action == "planning-tasks":
                 self.assertEqual({k: payload[k] for k in ("workflow_mode", "workflow_project_id", "workflow_run_id",
                                                          "planning_profile", "pool_id", "requirement")},
@@ -645,47 +644,27 @@ class FeatureScriptTests(unittest.TestCase):
                 task.update(planning=planning, current_stage="plan_ready", status="awaiting_plan_approval")
             elif action == "accept-plan":
                 job["status"] = "running"
-            elif action == "implement":
-                self.assertEqual(task["current_stage"], "plan_accepted")
-                task.update(current_stage="implemented", revision="b" * 40)
+            elif action == "run":
+                self.assertIn(task["current_stage"], ("plan_accepted", "implemented", "test"))
+                revision = ("b" if task["implementation_attempt"] == 0 else "c") * 40
+                task.update(current_stage="tested", revision=revision, status="testing",
+                            compile_report={"revision": revision, "checkout": checkout},
+                            tdd_red={"runs": ["red.xml"]}, test_report={"editmode": {"status": "passed"}},
+                            verification={"revision": revision, "implementation_attempt": task["implementation_attempt"],
+                                          "test_job_id": job["job_id"], "checkout": checkout})
+            elif action == "review":
+                self.assertEqual(task["current_stage"], "tested")
+                task.update(current_stage="reviewed", status="awaiting_approval",
+                            review_result={"verdict": "pass", "revision": task["revision"], "checkout": checkout})
             elif action == "rework":
-                rework_round = payload["implementation_attempt"]
-                if rework_round == 3:
-                    self.assertEqual(payload["feedback"], "Game.DragTests.Drag\nExpected rotation.\nDragTests.cs:42")
-                elif rework_round == 2:
-                    self.assertEqual(payload["feedback"],
-                                     "Dispose the test wrapper.\nPrefabTests.cs:38 — Wrapper leaks. Use using var.")
-                else:
-                    self.assertEqual(rework_round, 1)
-                    self.assertEqual(payload["feedback"], "Use two trees")
-                task.update(implementation_attempt=rework_round, rework_feedback=payload["feedback"], verification=None)
+                self.assertIn(task["current_stage"], ("fix", "reviewed", "review"))
+                self.assertEqual(payload["feedback"], "Use two trees")
+                task.update(implementation_attempt=1, rework_feedback=payload["feedback"], verification=None)
                 if operations.count("rework") == 1:
                     job.update(status="failed", failure_kind="timeout")
-                    task.update(status="failed", current_stage="fix", rework_pending=True, failure_kind="timeout")
+                    task.update(status="failed", current_stage="fix", failure_kind="timeout")
                 else:
-                    task.update(status="fixing", current_stage="implemented", rework_pending=False, revision="c" * 40)
-            elif action == "fix":
-                task.update(current_stage="implemented", status="fixing", failure_kind=None, revision="d" * 40,
-                            implementation_correction={**task["implementation_correction"], "fix": check})
-            elif action == "compile":
-                if task.get("failure_kind") in {"workspace_changed", "unity_changed"}:
-                    task["implementation_correction"] = {**task.get("implementation_correction", {}),
-                        "plan_digest": task["approved_plan_digest"], "implementation_attempt": task["implementation_attempt"],
-                        "recompile": check}
-                task["implementation_correction"]["compile_job_id"] = job["job_id"]
-                task.update(current_stage="compiled", status="compiling", failure_kind=None,
-                            compile_report={"revision": task["revision"], "checkout": checkout})
-            elif action == "review":
-                task.update(current_stage="reviewed", review_result={"verdict": "pass", "revision": task["revision"],
-                                                                      "checkout": checkout})
-            elif action == "test":
-                if operations.count("test") == 1:
-                    job.update(status="recovery_required", failure_kind="recovery_required")
-                task.update(status="awaiting_approval", current_stage="tested", test_report={"editmode": {"status": "passed"}},
-                            verification={"revision": task["revision"], "implementation_attempt": 0,
-                                          "test_job_id": job["job_id"], "checkout": checkout})
-                if job["status"] == "recovery_required":
-                    task.update(status="recovery_required", current_stage="test", failure_kind="recovery_required", verification=None)
+                    task.update(status="fixing", current_stage="implemented", failure_kind=None)
             else:
                 self.fail("Unexpected operation " + action)
             jobs[job["job_id"]] = job
@@ -699,131 +678,36 @@ class FeatureScriptTests(unittest.TestCase):
             mounted.mkdir(parents=True)
             upstream = {}
             for node, output in (("clarify", "scope"), ("design", "planning"), ("implement", "implementation"),
-                                 ("review", "review"), ("test", "verification")):
+                                 ("review", "review")):
                 ctx["node_id"] = node
                 if node == "design":
                     self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
-                if node in ("design", "review", "test"):
-                    current = task["job_id"]
-                    task["job_id"] = str(uuid4())
-                    with self.subTest(concurrent=node):
-                        self.assertEqual(worker_client.main(["feature-" + node, "--pool", "pool"]), 1)
-                        self.assertNotIn("plan" if node == "design" else node, operations)
-                    task["job_id"] = current
-                if node == "test":
-                    self.assertEqual(worker_client.main(["feature-test", "--pool", "pool"]), 1)
-                    stopped = task["job_id"]
-                    for checkpoint in Path(".").glob(".unity-feature-*.json"):
-                        checkpoint.unlink()
-                    ctx["node_attempt"] = 2
-                    self.assertEqual(worker_client.main(["feature-test", "--pool", "pool"]), 1)
-                    recovery = str(uuid4())
-                    recovered[stopped] = recovery
-                    jobs[recovery] = {"job_id": recovery, "task_id": task_id, "action": "recover", "status": "succeeded",
-                                      "stage_result": {"recovered": True}}
-                    task.update(job_id=recovery, status="failed", failure_kind="recovered")
-                self.assertEqual(worker_client.main(["feature-" + node, "--pool", "pool"]), 0)
-                if node in ("design", "review", "test"):
-                    for checkpoint in Path(".").glob(".unity-feature-*.json"):
-                        checkpoint.unlink()
-                    self.assertEqual(worker_client.main(["feature-" + node, "--pool", "pool"]), 0)
+                args = ["feature-" + node, "--pool", "pool"]
+                self.assertEqual(worker_client.main(args), 0)
+                before = list(operations)
+                self.assertEqual(worker_client.main(args), 0)
+                self.assertEqual(operations, before)
                 source = Path("unity-" + output + ".json")
                 (mounted / source.name).write_bytes(source.read_bytes())
                 upstream[node] = {"id": "artifact-" + node, "name": source.stem,
                                   "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
                 ctx["upstream"] = upstream[node]
             self.assertEqual(json.loads(source.read_bytes())["verification"], task["verification"])
-            report = Path("test-report.md").read_text(encoding="utf-8").splitlines()[:8]
-            self.assertIn("- 分支 `" + checkout["branch"] + "`", report)
-            self.assertIn("- 提交 SHA `" + checkout["commit_sha"] + "`", report)
-            self.assertEqual(operations, ["planning-tasks", "clarify", "plan", "accept-plan", "implement", "compile",
-                                          "review", "test", "test"])
+            self.assertIn(checkout["commit_sha"], Path("test-report.md").read_text(encoding="utf-8"))
+            self.assertEqual(operations, ["planning-tasks", "clarify", "plan", "accept-plan", "run", "review"])
+
             ctx.update(node_id="implement", node_attempt=3, rework=1, feedback="Use two trees", upstream=upstream["design"])
-            ctx.update(feedback="", feedback_error="Full rejection unavailable")
             self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
-            self.assertNotIn("rework", operations)
-            ctx.pop("feedback_error")
-            ctx["feedback"] = "Use two trees"
-            self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
-            interrupted_job = task["job_id"]
-            jobs[interrupted_job].update(status="recovery_required", failure_kind="recovery_required")
+            interrupted = task["job_id"]
+            jobs[interrupted].update(status="recovery_required", failure_kind="recovery_required")
             task.update(status="recovery_required", failure_kind="recovery_required")
-            ctx.update(node_attempt=4, feedback="Retry after recovering machine")
+            ctx["node_attempt"] = 4
             self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
             recovery = str(uuid4())
-            recovered[interrupted_job] = recovery
-            jobs[recovery] = {"job_id": recovery, "task_id": task_id, "action": "recover", "status": "succeeded",
-                              "stage_result": {"recovered": True}}
+            recovered[interrupted] = recovery
             task.update(job_id=recovery, status="failed", failure_kind="recovered")
             self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 0)
-            self.assertEqual(operations[-3:], ["rework", "rework", "compile"])
+            self.assertEqual(operations[-3:], ["rework", "rework", "run"])
             data = json.loads(Path("unity-implementation.json").read_bytes())
             self.assertEqual((data["node_attempt"], data["implementation_attempt"], data["revision"]), (4, 1, "c" * 40))
-            # A concurrent Worker operation changed the current job before the node could publish.
-            task["job_id"] = str(uuid4())
-            self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
-
-            for attempt, stage, failure, expected in (
-                (5, "review", "review_changes", ["fix", "compile"]),
-                (7, "test", "workspace_changed", ["compile"]),
-                (9, "compile", "unity_changed", ["compile"]),
-            ):
-                stopped = task["job_id"] if stage == "compile" else str(uuid4())
-                jobs[stopped] = {"job_id": stopped, "task_id": task_id, "action": stage, "status": "failed",
-                                 "failure_kind": failure, "stage_result": {}}
-                task.update(current_stage=stage, status="failed", failure_kind=failure, job_id=stopped,
-                            compile_report=None, review_result=None, verification=None)
-                ctx.update(node_attempt=attempt)
-                before = len(operations)
-                self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 0)
-                self.assertEqual(operations[before:], expected)
-                corrected = task["job_id"]
-                for checkpoint in Path(".").glob(".unity-feature-*.json"):
-                    checkpoint.unlink()
-                Path("unity-implementation.json").unlink()
-                ctx["node_attempt"] += 1
-                self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 0)
-                self.assertEqual(json.loads(Path("unity-implementation.json").read_bytes())["job_id"], corrected)
-                self.assertEqual(operations[before:], expected)
-                original_ref = ctx["upstream"]
-                ctx["upstream"] = {**original_ref, "id": "different-plan-artifact"}
-                self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
-                self.assertEqual(operations[before:], expected)
-                ctx["upstream"] = original_ref
-
-            # A redelivery of the very attempt whose compile failed must report that failure again.
-            jobs[corrected].update(status="failed", failure_kind="unity_changed", stage_result={})
-            task.update(current_stage="compile", status="failed", failure_kind="unity_changed")
-            ctx["node_attempt"] = attempt
-            before = len(operations)
-            self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)
-            self.assertEqual(len(operations), before)
-
-            # A configured review rejection opens the next round before there is test evidence.
-            stopped = str(uuid4())
-            review = {"verdict": "request_changes", "revision": task["revision"],
-                      "summary": "Dispose the test wrapper.",
-                      "issues": [{"file": "PrefabTests.cs", "line": 38, "description": "Wrapper leaks.",
-                                  "suggestion": "Use using var."}]}
-            jobs[stopped] = {"job_id": stopped, "task_id": task_id, "action": "review", "status": "failed",
-                             "failure_kind": "review_changes", "stage_result": review}
-            task.update(job_id=stopped, status="failed", current_stage="review", failure_kind="review_changes",
-                        review_result=review, verification=None)
-            ctx.update(node_attempt=attempt + 1, rework=2, feedback="", feedback_error="No human acceptance rejection")
-            self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 0)
-            self.assertEqual(operations[before:], ["rework", "compile"])
-            self.assertEqual(json.loads(Path("unity-implementation.json").read_bytes())["implementation_attempt"], 2)
-
-            stopped = str(uuid4())
-            report = {"mode": "playmode", "failed_tests": [{"name": "Game.DragTests.Drag",
-                      "message": "Expected rotation.", "stack": "DragTests.cs:42"}]}
-            jobs[stopped] = {"job_id": stopped, "task_id": task_id, "action": "test", "status": "failed",
-                             "failure_kind": "tests_failed", "stage_result": report}
-            task.update(job_id=stopped, status="failed", current_stage="test", failure_kind="tests_failed",
-                        rework_job_id=stopped, stage_result=report, test_report={"playmode": {"status": "tests_failed",
-                        "revision": task["revision"]}}, verification=None)
-            ctx.update(node_attempt=attempt + 2, rework=3)
-            before = len(operations)
-            self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 0)
-            self.assertEqual(operations[before:], ["rework", "compile"])
-            self.assertEqual(json.loads(Path("unity-implementation.json").read_bytes())["implementation_attempt"], 3)
+            self.assertEqual(data["verification"]["test_job_id"], task["job_id"])

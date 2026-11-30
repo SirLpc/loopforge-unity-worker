@@ -564,6 +564,42 @@ class GitWorkspace:
                     if not folder_meta.is_file() or not GUID.search(folder_meta.read_bytes()):
                         raise StageError("asset_metadata", f"Missing or invalid folder meta for {path}")
 
+    def paths_between(self, ctx, before, after):
+        raw = self.git(ctx, "diff-tree", "--name-only", "--no-renames", "--no-commit-id",
+                       "-r", "-z", before, after)[1]
+        return raw.decode("utf-8").split("\0")[:-1]
+
+    def test_directories(self, ctx, tree, assemblies):
+        import json
+
+        prefix = self.unity_prefix
+        owners, boundaries = {}, set()
+        raw = self.git(ctx, "grep", "-I", "-l", "-z", "-e", ".", tree, "--", "*.asmdef", "*.asmref",
+                       allowed=(0, 1))[1]
+        for entry in raw.decode("utf-8").split("\0")[:-1]:
+            name = entry.split(":", 1)[1]
+            path = PurePosixPath(name)
+            if not path.is_relative_to(prefix) or len(path.relative_to(prefix).parts) < 3:
+                continue
+            boundaries.add(str(path.parent))
+            if path.suffix != ".asmdef":
+                continue
+            content = self.git(ctx, "show", f"{tree}:{name}", limit=65_536)[1]
+            try:
+                definition = json.loads(content)
+            except ValueError:
+                continue
+            assembly = definition.get("name") if isinstance(definition, dict) else None
+            if not isinstance(assembly, str) or assembly not in assemblies:
+                continue
+            if assembly in owners:
+                raise StageError("tdd_scope_invalid", "The approved test assembly has multiple definitions")
+            owners[assembly] = str(path.parent)
+        if owners.keys() != assemblies:
+            raise StageError("tdd_scope_invalid", "Cannot locate the approved Unity test assembly directories")
+        directories = set(owners.values())
+        return sorted(directories), sorted(boundaries - directories)
+
     def diff(self, ctx, task, snapshot):
         return self.git(ctx, "diff", "--no-ext-diff", "--no-textconv", "--full-index", "--no-renames",
                         task["base_commit"], snapshot.tree, "--", limit=self.cfg.max_diff_bytes)[1]

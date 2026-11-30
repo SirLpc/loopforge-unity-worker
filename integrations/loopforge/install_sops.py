@@ -363,7 +363,6 @@ def staged_feature_workflow(target, worker_credential, context_credential, pool_
         ("design", "方案设计", "feature-design", "design", "unity-planning", "clarification"),
         ("implement", "开发实现", "feature-implement", "implementation", "unity-implementation", "development"),
         ("review", "独立评审", "feature-review", "review", "unity-review", "development"),
-        ("test", "测试验证", "feature-test", "test-report", "unity-verification", "testing"),
         (("merge", "合入主线", "feature-merge", "merge-report", "unity-delivery", "none") if direct_merge else
          ("mr", "发起 MR", "feature-mr", "mr-body", "unity-delivery", "none")),
         ("deliver", "交付汇总", "feature-delivery", "delivery", None, "none"),
@@ -374,17 +373,18 @@ def staged_feature_workflow(target, worker_credential, context_credential, pool_
         node = script_node(node_id, label, render(action, "--pool", pool_id, "--follow", *args))
         node.update(artifactOutputs=[artifact(report, report + ".md")], metricStage=metric_stage,
                     maxAttempts=2, maxReworks=0)
-        if node_id in {"review", "test"}:
-            node.update(onFailure="fail", maxReworks=FEATURE_TOTAL_REWORK_LIMIT)
         if evidence:
             node["artifactOutputs"].append(artifact(evidence, evidence + ".json", "application/json"))
+        if node_id == "review":
+            node.update(onFailure="fail", maxAttempts=1, maxReworks=FEATURE_TOTAL_REWORK_LIMIT)
+            node["artifactOutputs"].append(artifact("test-report", "test-report.md"))
         nodes.append(node)
     prompt = DIRECT_MERGE_CONSENT if direct_merge else (
         "打开待审交付物中的测试报告，使用报告开头的任务分支和提交 SHA 验收。"
         "核对需求、独立评审、Unity 测试和未覆盖项。批准后发起 MR；需要修改时填写完整意见并打回开发实现。")
     gate = approval("accept", "人工验收", prompt, "implement")
     gate["maxReworks"] = FEATURE_TOTAL_REWORK_LIMIT
-    nodes.insert(5, gate)
+    nodes.insert(4, gate)
     return definition(target, f"{target.project_id}-{key}", title, lane, nodes, (worker_credential, context_credential))
 
 
@@ -445,7 +445,7 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
             if old.get("type") == node["type"]:
                 for key in ("maxAttempts", "maxReworks", "metricStage", "position", "notifications", "retryStrategy",
                             "carryOver", "executionScope", "credentialEnv", "runOnWorkspaceRebuild", "executorId"):
-                    if key in old:
+                    if key in old and not (node["id"] == "review" and key == "maxAttempts"):
                         node[key] = old[key]
     value = {**live, "nodes": graph["nodes"], "edges": graph["edges"]}
     preview = output_dir / f"{identifier}-staged-preview.json"
@@ -560,6 +560,8 @@ def preflight_worker(api, settings, pool_id, *, staged_feature=False, direct_mer
         raise RuntimeError("Worker does not advertise the staged-feature-direct-merge capability")
     if staged_feature and "staged-feature-checkpoints" not in worker.get("capabilities", []):
         raise RuntimeError("Worker does not advertise the staged-feature-checkpoints capability")
+    if staged_feature and "staged-feature-tdd" not in worker.get("capabilities", []):
+        raise RuntimeError("Worker does not advertise the staged-feature-tdd capability")
     if pool is None:
         if worker["status"] != "idle":
             raise RuntimeError(f"Worker {worker_id} is not ready: {worker['status']}")
