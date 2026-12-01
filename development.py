@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from artifacts import RunContext, log_page, redact_text, safe_child
 from codex_executor import (
-    IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
+    FLEXIBLE_REVIEW_RULES, IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
     STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
 )
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
@@ -46,7 +46,8 @@ STAGES = {
 }
 NEXT_STAGE = {"created": "prepare", "prepared": "implement", "implemented": "compile",
               "compiled": "test", "tested": "review"}
-FIXABLE = {"compile_failed", "tests_failed", "review_changes", "asset_metadata", "tdd_green_failed", "tdd_red_failed"}
+FIXABLE = {"compile_failed", "tests_failed", "review_changes", "asset_metadata", "tdd_green_failed", "tdd_red_failed",
+           "test_scope_invalid"}
 TERMINAL = {"completed", "cancelled", "failed"}
 RETRYABLE = {"git_failed", "timeout", "unity_changed", "workspace_in_use", "license_failed", "package_failed",
              "startup_failed", "test_execution_failed", "not_run", "unsupported", "review_blocked", "dirty_workspace",
@@ -94,6 +95,15 @@ def validation_reset(task):
     if task.get("workflow_mode") == "staged-feature":
         fields["verification"] = None
     return fields
+
+
+def validate_lite_candidate_tests(ctx, selection):
+    flexible = bool(ctx.task.get("flexible_development"))
+    planning = ctx.task["planning"]
+    if flexible and not selection and planning.get("test_selection"):
+        raise ValueError("Provide the final test scope for a task planned with automated tests")
+    allowed = dict.fromkeys(ctx.settings.test_modes) if flexible else ctx.settings.test_assemblies
+    validate_lite_test_selection(selection, allowed, planning["manual_validation"], allow_unlisted_assemblies=flexible)
 
 
 def workflow_pr_outcome(task, error, timestamp):
@@ -372,6 +382,8 @@ class DevelopmentWorker:
         }
         if task.get("workflow_mode") == "staged-feature":
             task.update(implementation_attempt=0, verification=None, git_naming_version=1)
+            if task.get("workflow_id"):
+                task["flexible_development"] = True
         return task
 
     @staticmethod
@@ -440,6 +452,8 @@ class DevelopmentWorker:
             if stage in {"implement", "fix"} and failure == "skills_unavailable":
                 return stage
             if staged_feature and stage == "implement" and failure in RETRYABLE | {"tdd_red_failed", "recovered"}:
+                return "implement"
+            if task.get("flexible_development") and stage == "implement" and failure == "agent_failed":
                 return "implement"
             if staged_feature and stage in {"compile", "review", "test"} and failure == "report_io_failed":
                 return stage
@@ -535,7 +549,8 @@ class DevelopmentWorker:
             attempt = task.get("implementation_attempt", 0)
             if (status == "failed" and stage == "fix" and task.get("rework_pending")
                     and (task["failure_kind"] in REWORK_RETRYABLE or
-                         lite and not task.get("test_selection") and task["failure_kind"] == "no_changes")):
+                         lite and (task.get("flexible_development") or not task.get("test_selection"))
+                         and task["failure_kind"] == "no_changes")):
                 if (payload["implementation_attempt"] != attempt or payload["feedback"] != task["rework_feedback"]):
                     raise RequestConflict("Use the same implementation attempt and feedback to resume rework")
                 return
@@ -740,8 +755,9 @@ class DevelopmentWorker:
                         task.update(rework_pending=True, rework_base_tree=task["revision"],
                                     implementation_attempt=payload["implementation_attempt"],
                                     rework_feedback=payload["feedback"], retry_count=task["retry_count"] + 1)
-                    # A completed compile-only edit can resume after its report was interrupted.
-                    if not (pending and task.get("workflow_id") and not task.get("test_selection")):
+                    # A completed edit can resume after its report was interrupted.
+                    if not (pending and task.get("workflow_id")
+                            and (task.get("flexible_development") or not task.get("test_selection"))):
                         task.update(revision=None, changed_files=[], implementation_result=None, agent_session_id=None)
                     task.update(**validation_reset(task), status="fixing", current_stage="fix", stage_result={}, failure_kind=None,
                                 error_message=None, exit_code=None)
@@ -934,7 +950,8 @@ class DevelopmentWorker:
             try:
                 result = self.run_stage(ctx, action)
             except StageError as error:
-                if error.kind not in FIXABLE or local_fix_count(ctx.task) >= ctx.settings.max_fixes:
+                missing_tests = ctx.task.get("flexible_development") and action == "test" and error.kind == "not_run"
+                if (error.kind not in FIXABLE and not missing_tests) or local_fix_count(ctx.task) >= ctx.settings.max_fixes:
                     raise
                 ctx.save(status="failed", failure_kind=error.kind, error_message=str(error), stage_result=error.result)
                 action = "fix"
@@ -1091,6 +1108,7 @@ class DevelopmentWorker:
 
     def agent_implementation(self, ctx, diagnostics=None):
         git, task = ctx.workspace.git, ctx.task
+        flexible = task.get("flexible_development")
         git.checkout_is(ctx, task, task_checkout(task))
         ctx.save(**validation_reset(ctx.task), revision=None, agent_session_id=None)
         info = self.brief(ctx.task)
@@ -1098,7 +1116,7 @@ class DevelopmentWorker:
             info["test_selection"] = ctx.task["test_selection"]
         if diagnostics:
             info["previous_failure"] = diagnostics
-        require_red = task.get("workflow_mode") == "staged-feature" and (
+        require_red = not flexible and task.get("workflow_mode") == "staged-feature" and (
             not task.get("workflow_id") or task.get("test_selection"))
         red = prepare_red(ctx, info, self.run_unity_for_revision) if require_red else None
         if red:
@@ -1123,20 +1141,30 @@ class DevelopmentWorker:
         snapshot = git.snapshot(ctx, ctx.task)
         if red:
             assert_test_files_unchanged(ctx, snapshot.tree)
+        selection = result.get("test_selection")
+        if flexible and selection is not None:
+            selection = {mode: scopes for mode, scopes in selection.items() if scopes}
+            try:
+                validate_lite_candidate_tests(ctx, selection)
+            except ValueError as error:
+                raise StageError("test_scope_invalid", str(error), result={"test_selection": selection}) from error
         if task.get("workflow_id"):
             paths = git.paths_between(ctx, task_checkout(task), snapshot.tree)
-            if not require_red and any(path.lower().endswith((".cs", ".asmdef", ".asmref")) for path in paths):
+            if not flexible and not require_red and any(path.lower().endswith((".cs", ".asmdef", ".asmref")) for path in paths):
                 raise StageError("plan_evidence_invalid", "Script or assembly changes require a Unity test scope")
         else:
             paths = snapshot.changes
         if not paths or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree")):
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
+        selection_update = {"test_selection": selection} if flexible and selection is not None else {}
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result={
             **result, "changed_files": [entry["path"] for entry in snapshot.changes],
-        })
+        }, **selection_update)
         return ctx.task["implementation_result"]
 
     def stage_implement(self, ctx):
+        if ctx.task.get("flexible_development"):
+            return self.agent_implementation(ctx)
         red = ctx.task.get("tdd_red")
         if red and ctx.workspace.git.snapshot(ctx, ctx.task).tree != red["test_tree"]:
             raise StageError("dirty_workspace", "Inspect the edits left by the interrupted implementation")
@@ -1147,7 +1175,7 @@ class DevelopmentWorker:
     def stage_fix(self, ctx):
         if ctx.job["action"] == "rework":
             task = ctx.task
-            if task.get("workflow_id") and not task.get("test_selection"):
+            if task.get("workflow_id") and (task.get("flexible_development") or not task.get("test_selection")):
                 current = ctx.workspace.git.snapshot(ctx, task).tree
                 if task.get("implementation_result"):
                     if current != task["revision"]:
@@ -1247,8 +1275,7 @@ class DevelopmentWorker:
             raise StageError("unsupported", "Staged features require an approved EditMode test scope")
         try:
             if lite:
-                validate_lite_test_selection(selection, ctx.settings.test_assemblies,
-                                             ctx.task["planning"]["manual_validation"])
+                validate_lite_candidate_tests(ctx, selection)
             else:
                 validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:
@@ -1256,7 +1283,7 @@ class DevelopmentWorker:
         if staged_feature:
             if set(selection) - set(ctx.settings.test_modes):
                 raise StageError("unsupported", "An approved Unity test mode is disabled")
-            if selection:
+            if selection and not ctx.task.get("flexible_development"):
                 assert_test_files_unchanged(ctx, revision)
         selected_modes = tuple(mode for mode in ctx.settings.test_modes
                                if (not lite and not selection) or mode in (selection or {}))
@@ -1325,6 +1352,8 @@ class DevelopmentWorker:
         if staged_feature:
             rules += "\n\n" + STAGED_FEATURE_REVIEW_RULES
             inputs.update(test_selection=task.get("test_selection"), tdd_red=task.get("tdd_red"))
+        if task.get("flexible_development"):
+            rules += "\n\n" + FLEXIBLE_REVIEW_RULES
         try:
             options = {"review": True}
             if task.get("workflow_id") and not getattr(ctx.settings, "ocr_exe", None):
@@ -1409,12 +1438,18 @@ class DevelopmentWorker:
         git = DirectMergeGit(ctx.workspace.git)
         selection = ctx.task.get("test_selection")
         lite = bool(ctx.task.get("workflow_id"))
-        if (not lite and not selection) or selection != ctx.task["planning"].get("test_selection"):
+        if ctx.task.get("flexible_development"):
+            checked_scopes = {
+                mode: [run["scope"] for run in report["runs"]]
+                for mode, report in ctx.task["test_report"].items() if report["status"] == "passed"
+            }
+        else:
+            checked_scopes = ctx.task["planning"].get("test_selection")
+        if (not lite and not selection) or selection != checked_scopes:
             raise StageError("verification_failed", "The approved test selection changed")
         try:
             if lite:
-                validate_lite_test_selection(selection, ctx.settings.test_assemblies,
-                                             ctx.task["planning"]["manual_validation"])
+                validate_lite_candidate_tests(ctx, selection)
             else:
                 validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:

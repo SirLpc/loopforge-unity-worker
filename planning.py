@@ -130,11 +130,12 @@ def selection(value):
     return {mode: scopes for mode, scopes in value.model_dump().items() if scopes}
 
 
-def validate_selected_scopes(scopes, allowed, *, allow_playmode_only=False):
+def validate_selected_scopes(scopes, allowed, *, allow_playmode_only=False, allow_unlisted_assemblies=False):
     if allow_playmode_only and scopes.keys() == {"playmode"}:
         # Reuse the existing required-mode validator with the PlayMode allowlist.
-        scopes, allowed = {"editmode": scopes["playmode"]}, {"editmode": allowed.get("playmode", ())}
-    validate_test_selection(scopes or None, allowed)
+        scopes = {"editmode": scopes["playmode"]}
+        allowed = {"editmode": allowed.get("playmode", ())} if "playmode" in allowed else {}
+    validate_test_selection(scopes or None, allowed, allow_unlisted_assemblies=allow_unlisted_assemblies)
 
 
 def check_scopes(value, allowed, *, baseline=False):
@@ -144,11 +145,12 @@ def check_scopes(value, allowed, *, baseline=False):
     return scopes
 
 
-def validate_lite_test_selection(selection, allowed, manual_validation):
+def validate_lite_test_selection(selection, allowed, manual_validation, *, allow_unlisted_assemblies=False):
     if not isinstance(selection, dict) or not isinstance(manual_validation, str):
         raise ValueError("Provide test scopes and a manual validation string")
     if selection:
-        validate_selected_scopes(selection, allowed, allow_playmode_only=True)
+        validate_selected_scopes(selection, allowed, allow_playmode_only=True,
+                                 allow_unlisted_assemblies=allow_unlisted_assemblies)
     elif manual_validation.strip().casefold().rstrip(".") in {"", "tbd", "n/a", "none", "待定", "无"}:
         raise ValueError("A compile-only plan requires reproducible manual validation")
 

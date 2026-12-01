@@ -64,7 +64,7 @@ def main():
             encoding="utf-8",
         )
     if args.direct_merge:
-        prepare_merge_sources(project)
+        prepare_merge_sources(project, lite=args.feature_lite)
     settings = SimpleNamespace(project=project, unity_exe=exe, unity_version=version, unity_timeout=args.timeout)
     runner = ProcessRunner()
     ctx = SimpleNamespace(artifact=lambda label, suffix, kind: logs / f"{label}-{uuid4().hex[:8]}{suffix}",
@@ -104,12 +104,20 @@ def sample(feature, target):
     return f"public static class AcceptanceSample {{ public const int Feature = {feature}, Target = {target}; }}\n"
 
 
-def prepare_merge_sources(project):
+def prepare_merge_sources(project, *, lite=False):
     (project / "Assets/AcceptanceSample.cs").unlink()
     runtime = project / "Assets/Runtime"
     runtime.mkdir()
     (runtime / "Acceptance.Runtime.asmdef").write_text('{"name":"Acceptance.Runtime"}', encoding="utf-8")
     (project / SCRIPT).write_text(sample(0, 0), encoding="utf-8")
+    if lite:
+        support = project / "Assets/Support"
+        support.mkdir()
+        (support / "Acceptance.Support.asmdef").write_text('{"name":"Acceptance.Support"}', encoding="utf-8")
+        (support / "AcceptanceSupport.cs").write_text(
+            "public static class AcceptanceSupport { public static int Expected(int value) => value; }\n",
+            encoding="utf-8",
+        )
     for mode in MODES:
         assembly = project / f"Assets/{mode}/{mode}.asmdef"
         data = json.loads(assembly.read_text())
@@ -180,6 +188,19 @@ class MergeFixtureAgent:
             check(script.read_text() == sample(value - 1, value - 1), "Unexpected starting feature or target")
             script.write_text(sample(value, value - 1), encoding="utf-8")
             session = "implementation"
+            if ctx.task.get("flexible_development"):
+                for mode in MODES:
+                    assembly = project / f"Assets/{mode}/{mode}.asmdef"
+                    definition = json.loads(assembly.read_text())
+                    if "Acceptance.Support" not in definition["references"]:
+                        definition["references"].append("Acceptance.Support")
+                        assembly.write_text(json.dumps(definition), encoding="utf-8")
+                    test = project / f"Assets/{mode}/{mode}Test.cs"
+                    test.write_text(
+                        f"using NUnit.Framework;\npublic class {mode}Test {{ [Test] public void Runs() "
+                        f"{{ Assert.AreEqual(AcceptanceSupport.Expected({value}), AcceptanceSample.Feature); }} }}\n",
+                        encoding="utf-8",
+                    )
         return {"success": True, "summary": "Applied fixture edit", "changed_files": changed,
                 "implementation_notes": [], "known_issues": [], "session_id": session}
 
@@ -289,14 +310,18 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
     checked = task()
     check(checked["verification"]["test_job_id"] == developed["job_id"] and not checked["review_result"],
           "Development must publish test evidence before independent review")
-    for report in checked["tdd_red"]["runs"]:
-        mode = next(mode for mode in MODES if mode.lower() == report["mode"])
-        red = read_test_results(directory / report["test_results"], report["scope"],
-                                expected_failures={f"{mode}Test.Runs": "Expected the new feature value"})
-        check(red["failed"] == 1, "The fixture expected one verified red assertion")
+    if lite:
+        check(not checked.get("tdd_red"), "Flexible development must verify the final tests")
+    else:
+        for report in checked["tdd_red"]["runs"]:
+            mode = next(mode for mode in MODES if mode.lower() == report["mode"])
+            red = read_test_results(directory / report["test_results"], report["scope"],
+                                    expected_failures={f"{mode}Test.Runs": "Expected the new feature value"})
+            check(red["failed"] == 1, "The fixture expected one verified red assertion")
+    for mode in MODES:
         green = checked["test_report"][mode.lower()]["runs"][0]
         result = read_test_results(directory / green["test_results"], green["scope"], required_passes=[f"{mode}Test.Runs"])
-        check(result["passed"] == 1, "The same fixture must pass on the candidate")
+        check(result["passed"] == 1, "The fixture must pass on the candidate")
     stage("review")
     approved = task()
     claims = claims_for(approved)

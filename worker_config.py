@@ -23,7 +23,7 @@ ASSEMBLY_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
 FIXTURE_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*(?:[.+][A-Za-z_][A-Za-z0-9_]*)*"
 
 
-def validate_test_selection(selection, allowed):
+def validate_test_selection(selection, allowed, *, allow_unlisted_assemblies=False):
     if selection is None and not allowed:
         return
     if not allowed or not isinstance(selection, dict) or not selection.get("editmode"):
@@ -36,7 +36,9 @@ def validate_test_selection(selection, allowed):
             if not isinstance(scope, dict) or set(scope) != {"assembly", "fixtures"}:
                 raise ValueError("Each test scope requires an assembly and fixture names")
             assembly, fixtures = scope["assembly"], scope["fixtures"]
-            if not isinstance(assembly, str) or assembly not in allowed[mode] or assembly in seen:
+            if (not isinstance(assembly, str) or assembly in seen
+                    or not (re.fullmatch(ASSEMBLY_PATTERN, assembly) if allow_unlisted_assemblies
+                            else assembly in allowed[mode])):
                 raise ValueError("Test assembly is not allowed or is repeated")
             seen.add(assembly)
             if not isinstance(fixtures, list) or not 1 <= len(fixtures) <= 20:

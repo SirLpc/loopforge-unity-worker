@@ -11,6 +11,27 @@ from process_runner import StageError
 
 
 class DevelopmentSkillsTests(unittest.TestCase):
+    def test_flexible_codex_schema_requires_selection_but_accepts_null(self):
+        from codex_executor import FlexibleImplementationResult
+
+        schema = FlexibleImplementationResult.model_json_schema()
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertNotIn("default", schema["properties"]["test_selection"])
+        result = FlexibleImplementationResult.model_validate({
+            "success": True, "summary": "Implemented", "changed_files": [],
+            "implementation_notes": [], "known_issues": [], "test_selection": None,
+        })
+        self.assertIsNone(result.test_selection)
+
+    def test_flexible_implementation_can_retry_after_codex_exits(self):
+        from development import DevelopmentWorker
+
+        worker = object.__new__(DevelopmentWorker)
+        task = {"workflow_mode": "staged-feature", "status": "failed",
+                "current_stage": "implement", "failure_kind": "agent_failed",
+                "flexible_development": True}
+        self.assertEqual(worker.next_stage(task), "implement")
+
     def test_restored_skill_files_allow_the_same_implementation_to_retry(self):
         from development import DevelopmentWorker, REWORK_RETRYABLE
 
@@ -81,11 +102,14 @@ class OCRTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             base, commit, tree = "a" * 40, "b" * 40, "c" * 40
-            paths = [{"path": "A.cs", "status": "M"}, {"path": "A.cs.meta", "status": "M"}]
+            paths = [{"path": "A.cs", "status": "A"}, {"path": "A.cs.meta", "status": "A"},
+                     {"path": "Removed.cs", "status": "D"}, {"path": "Old.cs", "status": "D"},
+                     {"path": "New.cs", "status": "A"}]
             preview = {
                 "schema_version": 1, "mode": "range", "from": base, "to": commit, "merge_base": base,
-                "reviewable_files": [{"path": "A.cs", "status": "M"}],
-                "excluded_files": [{"path": "A.cs.meta", "status": "M", "reason": "rules"}],
+                "reviewable_files": [{"path": "A.cs", "status": "added"}, {"path": "New.cs", "status": "renamed"}],
+                "excluded_files": [{"path": "A.cs.meta", "status": "added", "reason": "rules"},
+                                   {"path": "Removed.cs", "status": "deleted"}],
             }
             git = Mock(root=root / "repo")
             git.text.side_effect = [tree, base, "", "100644 blob " + "d" * 40, "100644 blob " + "e" * 40]
@@ -110,11 +134,12 @@ class OCRTests(unittest.TestCase):
             evidence = collect_ocr_evidence(ctx, SimpleNamespace(tree=tree, changes=paths), commit)
             self.assertEqual(git.text.call_args_list[0].args, (ctx, "rev-parse", "--verify", commit + "^{tree}"))
             rule = ctx.run.call_args.args[0]
-            self.assertEqual(rule[-2:], ["--", "A.cs"])
+            self.assertEqual(rule[-3:], ["--", "A.cs", "New.cs"])
             self.assertEqual(rule[rule.index("--from") + 1], base)
             self.assertEqual(rule[rule.index("--to") + 1], commit)
             self.assertEqual(evidence["excluded_files"], preview["excluded_files"])
+            self.assertEqual(evidence["unity_only_files"], ["Old.cs"])
             self.assertEqual(evidence["revision"], tree)
             with self.assertRaisesRegex(StageError, "coverage"):
                 validate_ocr_coverage(evidence, [], verdict="pass")
-            self.assertEqual(validate_ocr_coverage(evidence, ["A.cs"], verdict="pass"), ["A.cs"])
+            self.assertEqual(validate_ocr_coverage(evidence, ["New.cs", "A.cs"], verdict="pass"), ["A.cs", "New.cs"])

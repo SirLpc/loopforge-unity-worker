@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from git_workspace import CACHES, OUTPUTS, SENSITIVE_DIRS, SECRET_SUFFIXES
 from planning import (
-    CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, ClarificationResult, LitePlanResult, PlanResult,
+    CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, ClarificationResult, LitePlanResult, PlanResult, TestModes,
 )
 from process_runner import StageError
 from worker_config import system_env
@@ -29,6 +29,10 @@ class ImplementationResult(StructuredOutput):
     changed_files: list[str]
     implementation_notes: list[str]
     known_issues: list[str]
+
+
+class FlexibleImplementationResult(ImplementationResult):
+    test_selection: TestModes | None
 
 
 class RedTestCase(StructuredOutput):
@@ -98,6 +102,14 @@ Inspect the code, the test design and scope, and the Worker's passing Unity repo
 Check that the tests exercise the required behavior. Request concrete changes for defects in code or tests.
 Record any live checks for human acceptance. Use blocked if the evidence cannot support a decision."""
 
+
+FLEXIBLE_REVIEW_RULES = """Evaluate the actual candidate and its acceptance criteria. The plan's file list is guidance.
+Review additions, modifications, deletions and moves using the before and after context in the Git diff.
+For a deleted file, use the removed lines and look for affected callers, references, assets or coverage.
+Use the old path and removed line number for findings about a deletion. Request changes for concrete defects
+or regressions introduced by the diff. Adding, deleting, moving or editing files outside the initial plan are
+normal development operations and do not by themselves justify request_changes or blocked."""
+
 SUPERPOWERS_FILES = (
     "test-driven-development/SKILL.md",
     "test-driven-development/writing-good-tests.md",
@@ -113,6 +125,9 @@ LITE_DEVELOPMENT_SKILL_FILES = (
     "executing-plans/SKILL.md",
     "systematic-debugging/SKILL.md",
     *SUPERPOWERS_FILES,
+)
+FLEXIBLE_DEVELOPMENT_SKILL_FILES = tuple(
+    name for name in LITE_DEVELOPMENT_SKILL_FILES if name != "test-driven-development/SKILL.md"
 )
 
 
@@ -325,14 +340,17 @@ class CodexExecutor:
         if not superpowers:
             return self._execute(ctx, prompt, "implement", ImplementationResult)
         prompt, evidence = self.development_prompt(ctx, prompt)
-        return self._execute(ctx, prompt, "implement", ImplementationResult, skills=evidence)
+        model = FlexibleImplementationResult if getattr(ctx, "task", {}).get("flexible_development") else ImplementationResult
+        return self._execute(ctx, prompt, "implement", model, skills=evidence)
 
     def prepare_tdd_tests(self, ctx, prompt):
         prompt, evidence = self.development_prompt(ctx, prompt, required=True)
         return self._execute(ctx, prompt, "prepare-tdd-tests", RedTestPlan, skills=evidence)
 
     def development_prompt(self, ctx, prompt, *, required=False):
-        lite = bool(getattr(ctx, "task", {}).get("workflow_id"))
+        task = getattr(ctx, "task", {})
+        lite = bool(task.get("workflow_id"))
+        flexible = task.get("flexible_development")
         root = getattr(self.cfg, "superpowers_skills", None)
         ponytail = getattr(self.cfg, "ponytail_skill", None)
         if lite or required:
@@ -343,6 +361,8 @@ class CodexExecutor:
         sections, evidence = [], {}
         if root:
             files = LITE_DEVELOPMENT_SKILL_FILES if lite else SUPERPOWERS_FILES
+            if flexible:
+                files = FLEXIBLE_DEVELOPMENT_SKILL_FILES
             instructions, evidence["superpowers"] = superpowers_instructions(root, files)
             sections.append(instructions)
         if ponytail:
@@ -358,8 +378,12 @@ class CodexExecutor:
         return "\n\n".join(filter(None, [
             "Follow the configured development skills within the approved task and project rules. "
             "Use Ponytail to reuse existing code and keep the change small. "
-            "The Worker manages Git and Unity. Complete every required TDD and verification step and report "
-            "the results you observed. Follow the Worker task and structured output contract.",
+            "The Worker manages Git and Unity. Follow the Worker task and structured output contract.",
+            ("Use tests appropriate to the change. Update production code, tests, assets, settings and assembly or "
+             "package configuration together as needed. The plan is a starting point. Return test_selection "
+             "with editmode and playmode arrays if the final fixtures or assemblies have changed. Use null "
+             "to keep the current selection. Include the relevant fixtures for added or changed tests."
+             if flexible else "Complete every required TDD and verification step and report the results you observed."),
             worker_controls, *sections, "# Worker task", prompt,
         ])), evidence
 

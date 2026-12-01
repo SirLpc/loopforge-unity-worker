@@ -119,6 +119,72 @@ class LiteWorkflowTests(unittest.TestCase):
     def task(self):
         return self.client.get(f"/api/v1/tasks/{self.task_id}").json()
 
+    def test_development_and_rework_can_change_test_assemblies_and_verify_the_final_scope(self):
+        (self.project / "retired.txt").write_text("Original source notes\n")
+        git(self.project, "add", "retired.txt")
+        git(self.project, "commit", "-m", "Track the note to move")
+        git(self.project, "push", "origin", "main")
+        self.task_id = self.create().json()["task_id"]
+        self.stage("prepare")
+        self.stage("plan", feedback="")
+        planned = self.task()
+        self.stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
+                   plan_digest=planned["planning"]["plan_digest"])
+        execute = self.agent.execute
+
+        def edit_project(ctx, prompt, **options):
+            result = execute(ctx, prompt, **options)
+            if options.get("review"):
+                briefing = json.loads(prompt.rsplit("\n\n", 1)[1])
+                changes = {row["path"]: row["status"] for row in briefing["changed_files"]}
+                self.assertEqual({"retired.txt": changes["retired.txt"], "replacement.txt": changes["replacement.txt"]},
+                                 {"retired.txt": "D", "replacement.txt": "A"})
+                self.assertIn("-Original source notes", briefing["diff"])
+                self.assertIn("+Original source notes", briefing["diff"])
+                self.assertIn("Adding, deleting, moving", prompt)
+                return result
+            project = ctx.settings.project
+            tests = project / "Assets/FeatureTests"
+            tests.mkdir(parents=True, exist_ok=True)
+            attempt = ctx.task["implementation_attempt"]
+            if not attempt:
+                (project / "retired.txt").rename(project / "replacement.txt")
+            assembly = f"Feature.Tests{attempt}"
+            (project / "Assets/FeatureTests.meta").write_text("guid: " + "a" * 32 + "\n")
+            (tests / "Tests.asmdef").write_text(json.dumps({
+                "name": assembly, "references": ["Unity.Animation.Rigging"],
+            }))
+            (tests / "Tests.asmdef.meta").write_text("guid: " + "b" * 32 + "\n")
+            (tests / "Example.cs").write_text(f"// Fixture version {attempt}\n")
+            (tests / "Example.cs.meta").write_text("guid: " + "c" * 32 + "\n")
+            return {**result, "test_selection": {
+                "editmode": [], "playmode": [{"assembly": assembly, "fixtures": ["Game.UnitTests"]}],
+            }}
+
+        with patch.object(self.agent, "execute", side_effect=edit_project):
+            self.stage("run")
+            checked = self.task()
+            self.assertIsNone(checked.get("tdd_red"))
+            self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["scope"]["assembly"], "Feature.Tests0")
+            self.assertEqual(checked["verification"]["revision"], checked["revision"])
+            review = self.stage("review", expected="failed")
+            self.stage("rework", after_job=review["job_id"], workflow_run_id="run-lite",
+                       implementation_attempt=1, feedback="Update the test as well as the implementation")
+            self.stage("run")
+            self.stage("review")
+
+        checked = self.task()
+        self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["scope"]["assembly"], "Feature.Tests1")
+        author = self.root / "author"
+        git(self.root, "clone", str(self.remote), str(author))
+        (author / "concurrent.txt").write_text("Unrelated target change\n")
+        git(author, "add", "concurrent.txt")
+        git(author, "commit", "-m", "Advance main concurrently")
+        git(author, "push", "origin", "main")
+        claims = {**claims_for(checked), "delivery_mode": "direct-merge", "workflow_id": WORKFLOW}
+        self.stage("workflow-deliver", approval=sign_approval(claims, self.key, time.time()))
+        self.assertEqual(self.task()["delivery"]["verification"]["runs"][0]["scope"]["assembly"], "Feature.Tests1")
+
     def test_prepare_retry_keeps_selected_base_after_hydration_failure(self):
         created = self.create()
         self.task_id = created.json()["task_id"]

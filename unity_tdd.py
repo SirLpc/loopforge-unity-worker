@@ -23,6 +23,8 @@ def in_test_directories(path, proof):
 
 
 def required_cases(task, mode, scope):
+    if task.get("flexible_development"):
+        return None
     return [case["name"] for case in task["tdd_red"]["cases"] if case["mode"] == mode
             and case["assembly"] == scope["assembly"] and case["fixture"] in scope["fixtures"]]
 
