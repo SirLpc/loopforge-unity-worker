@@ -87,7 +87,8 @@ class LiteGitTests(unittest.TestCase):
 
         bound = {"subject": "更换问候语", "parent": parent, "tree": snapshot.tree, "attempt": 1}
         cases = ({}, {**bound, "subject": 42}, {**bound, "subject": "使用 fixture-token"},
-                 {**bound, "subject": "使用 fixture-\u202etoken"}, {**bound, "parent": task["base_commit"]},
+                 {**bound, "subject": "使用 fixture-\u202etoken"}, {**bound, "subject": "ghp_" + "Q" * 36},
+                 {**bound, "parent": task["base_commit"]},
                  {**bound, "tree": "0" * 40}, {**bound, "attempt": 0})
         for summary in cases:
             with self.subTest(summary=summary):
@@ -96,6 +97,25 @@ class LiteGitTests(unittest.TestCase):
 
         task["implementation_result"] = {"git_summary": {**bound, "subject": " 修正\n问候语\u202e条件 "}}
         self.assertEqual(message(self.ctx, snapshot, parent).splitlines()[0], "返工：修正 问候语条件")
+
+    def test_compile_repair_gets_round_paths_when_the_agent_omitted_its_summary(self):
+        import json
+
+        worker = self.start_compile_only_rework()
+        worker.cfg = SimpleNamespace(secrets=())
+        self.ctx.task.update(git_naming_version=2, flexible_development=True, implementation_attempt=0)
+
+        def implement(ctx, prompt, **kwargs):
+            self.write("hello.txt", b"changed round greeting")
+            return {"success": True, "summary": "", "git_subject": None}
+
+        agent = self.ctx.workspace.agent
+        agent.execute.side_effect = implement
+        worker.agent_implementation(self.ctx)
+        worker.agent_implementation(self.ctx, {"kind": "compile_failed"})
+        prompt = agent.execute.call_args.args[1]
+        briefing = json.loads(prompt.rsplit("\n\n", 1)[1])
+        self.assertEqual(briefing["previous_implementation_paths"], ["hello.txt"])
 
     def test_compile_only_rework_rejects_an_unassociated_edit_before_the_agent(self):
         worker = self.start_compile_only_rework()

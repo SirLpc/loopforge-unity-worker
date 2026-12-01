@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from artifacts import SECRET_PATTERN
 from git_naming import matches_task_branch
 from process_runner import StageError
 from unity_executor import assert_unity_closed
@@ -24,7 +25,6 @@ GIT_CONTROLS = {".git", ".gitmodules", ".lfsconfig", ".gitattributes"}
 SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".codex", ".azure", "secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".kdbx"}
 BUILD_SUFFIXES = {".apk", ".aab", ".ipa", ".exe", ".appx", ".msix"}
-SECRET_PATTERN = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:gh[pousr]_[A-Za-z0-9]{30,}|AKIA[A-Z0-9]{16})")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 GUID_LINE = "^guid: [a-fA-F0-9]{32}[ \t]*\r?$"
 GUID = re.compile(GUID_LINE.encode("ascii"), re.M)

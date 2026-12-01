@@ -7,6 +7,9 @@ from process_runner import StageError
 
 
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
+SECRET_PATTERN = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:gh[pousr]_[A-Za-z0-9]{30,}|AKIA[A-Z0-9]{16})")
+SECRET_TEXT_PATTERN = re.compile(SECRET_PATTERN.pattern.decode("ascii"))
+PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
 
 
 def safe_child(directory, name):
@@ -26,6 +29,11 @@ def redact_text(text, secrets):
     for value in sorted(secrets, key=len, reverse=True):
         text = text.replace(value, "[redacted]")
     return text
+
+
+def redact_git_text(text, secrets):
+    text = PRIVATE_KEY_BLOCK.sub("[redacted]", text)
+    return SECRET_TEXT_PATTERN.sub("[redacted]", redact_text(text, secrets))
 
 
 def log_page(path, offset, limit, secrets, *, live=False, tail=False, binary=False):

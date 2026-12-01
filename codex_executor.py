@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Literal, Protocol
@@ -257,6 +258,15 @@ def permission_args(settings, cwd, *, review, planning=False):
     return [part for override in overrides for part in ("-c", override)]
 
 
+def timeout_within(limit, deadline):
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StageError("timeout", "Git naming exceeded its time limit")
+    return min(limit, remaining)
+
+
 class CodexExecutor:
     def __init__(self, settings):
         self.cfg = settings
@@ -271,12 +281,12 @@ class CodexExecutor:
                 values[name] = value
         return values
 
-    def capabilities(self, ctx, env):
+    def capabilities(self, ctx, env, *, deadline=None):
         if self.help is None:
             results = []
             for args in (["--version"], ["exec", "--help"], ["sandbox", "--help"]):
-                process = ctx.run([self.cfg.codex_exe, *args], "codex-capabilities", timeout=30, env=env,
-                                  publish=True, max_output=250_000)
+                process = ctx.run([self.cfg.codex_exe, *args], "codex-capabilities",
+                                  timeout=timeout_within(30, deadline), env=env, publish=True, max_output=250_000)
                 if process.exit_code:
                     raise StageError("unsupported", "Codex capability detection failed", process.exit_code)
                 results.append(process.stdout.read_text(encoding="utf-8", errors="replace"))
@@ -288,7 +298,7 @@ class CodexExecutor:
             self.help = exec_help
         return self.help
 
-    def verify_sandbox(self, ctx, cwd, options, env, review):
+    def verify_sandbox(self, ctx, cwd, options, env, review, *, deadline=None):
         if os.name != "nt":
             raise StageError("unsupported", "The Codex Windows sandbox is required")
         nonce = ctx.prefix("sandbox-check").name
@@ -323,7 +333,7 @@ class CodexExecutor:
             process = ctx.run(
                 [self.cfg.codex_exe, *options, "sandbox", "--include-managed-config", "--permission-profile",
                  "unity_worker", "--", str(powershell), "-NoProfile", "-NonInteractive", "-Command", body],
-                "codex-sandbox", cwd=cwd, timeout=45, env=env, publish=True, max_output=250_000,
+                "codex-sandbox", cwd=cwd, timeout=timeout_within(45, deadline), env=env, publish=True, max_output=250_000,
             )
             if process.exit_code or "UNITY_SANDBOX_OK" not in process.stdout.read_text(encoding="utf-8", errors="replace"):
                 raise StageError("unsupported", "Codex Windows sandbox did not verify the required file permissions",
@@ -424,10 +434,13 @@ class CodexExecutor:
         ])), evidence
 
     def _execute(self, ctx, prompt, action, model, *, skills=None):
-        env = self.environment()
-        help_text = self.capabilities(ctx, env)
-        review = action == "review"
         naming = action == "name-lite-task"
+        deadline = time.monotonic() + min(self.cfg.codex_timeout, 30) if naming else None
+        env = self.environment()
+        help_text = self.capabilities(ctx, env, deadline=deadline)
+        if naming and "--output-schema" not in help_text:
+            raise StageError("unsupported", "Git naming requires structured Codex output")
+        review = action == "review"
         planning = action in {"clarify", "plan", "design-lite"}
         isolated = review or naming
         if isolated:
@@ -436,7 +449,7 @@ class CodexExecutor:
         else:
             cwd = getattr(self.cfg, "checkout", self.cfg.project)
         options = permission_args(self.cfg, cwd, review=isolated, planning=planning)
-        self.verify_sandbox(ctx, cwd, options, env, isolated or planning)
+        self.verify_sandbox(ctx, cwd, options, env, isolated or planning, deadline=deadline)
         output = ctx.prefix("agent-response").with_suffix(".json")
         switches = ["--strict-config", "--ignore-user-config", "--ignore-rules", "--output-last-message", str(output)]
         if isolated or planning:
@@ -453,7 +466,7 @@ class CodexExecutor:
         process = ctx.run(
             [self.cfg.codex_exe, *options, "exec", *switches, "-"],
             "codex" if action == "implement" else f"codex-{action}",
-            cwd=cwd, timeout=min(self.cfg.codex_timeout, 30) if naming else self.cfg.codex_timeout,
+            cwd=cwd, timeout=timeout_within(self.cfg.codex_timeout, deadline),
             env=env, publish=True, data=prompt.encode("utf-8"),
         )
         identifier = session_id(process.stdout) if json_events else None

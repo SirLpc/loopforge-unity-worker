@@ -214,11 +214,45 @@ class LiteCodexSkillsTests(unittest.TestCase):
         self.assertEqual(list(options["cwd"].iterdir()), [])
         self.assertIn(f'{toml_string(options["cwd"])}="read"', " ".join(argv))
         self.assertIn("permissions.unity_worker.network.enabled=false", " ".join(argv))
-        self.assertEqual(options["timeout"], 30)
+        self.assertGreater(options["timeout"], 0)
+        self.assertLessEqual(options["timeout"], 30)
         self.assertIn("修复菜单焦点", options["data"].decode())
         schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_bytes())
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schema["required"]), {"git_title", "git_slug"})
+
+    def test_name_lite_task_skips_unstructured_cli(self):
+        self.agent.capabilities.return_value = "--skip-git-repo-check"
+        self.output = {"git_title": "修复菜单焦点", "git_slug": "fix-menu-focus"}
+        self.ctx.run.side_effect = self.codex_result
+        with self.assertRaises(StageError) as error:
+            self.agent.name_lite_task(self.ctx, "修复菜单焦点")
+        self.assertEqual(error.exception.kind, "unsupported")
+        self.ctx.run.assert_not_called()
+
+    def test_naming_time_budget_includes_cold_capability_detection(self):
+        clock = [0.0]
+        calls = []
+
+        def run(argv, label, **options):
+            calls.append((label, options["timeout"]))
+            clock[0] += 12.0
+            if label != "codex-capabilities":
+                return self.codex_result(argv, label, **options)
+            stdout = self.root / f"capabilities-{len(calls)}.txt"
+            stdout.write_text("--strict-config --ignore-user-config --ignore-rules --output-last-message "
+                              "--permission-profile --include-managed-config --skip-git-repo-check --output-schema",
+                              encoding="utf-8")
+            return SimpleNamespace(exit_code=0, stdout=stdout)
+
+        self.output = {"git_title": "修复菜单焦点", "git_slug": "fix-menu-focus"}
+        self.ctx.run.side_effect = run
+        capabilities = CodexExecutor.capabilities.__get__(self.agent)
+        with patch.object(self.agent, "capabilities", side_effect=capabilities), patch("time.monotonic", lambda: clock[0]):
+            with self.assertRaises(StageError) as error:
+                self.agent.name_lite_task(self.ctx, "修复菜单焦点")
+        self.assertEqual(error.exception.kind, "timeout")
+        self.assertEqual(calls, [("codex-capabilities", 30), ("codex-capabilities", 18), ("codex-capabilities", 6)])
 
     def test_design_requires_the_installed_skills_before_launch(self):
         self.write_skill("brainstorming/SKILL.md")

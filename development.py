@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import get_args
 from uuid import uuid4
 
-from artifacts import RunContext, log_page, redact_text, safe_child
+from artifacts import RunContext, log_page, redact_git_text, redact_text, safe_child
 from codex_executor import (
     FLEXIBLE_REVIEW_RULES, IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
     STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
@@ -213,6 +213,9 @@ class DevelopmentWorker:
         if isinstance(value, dict):
             return {key: self.clean_output(item) for key, item in value.items()}
         return value
+
+    def redact_git_metadata(self, value: str) -> str:
+        return redact_git_text(value, self.cfg.secrets)
 
     def task(self, task_id, *, include_rework=False):
         with self.store.connect() as db:
@@ -1002,7 +1005,7 @@ class DevelopmentWorker:
             return legacy_task_branch(task["task_id"])
         assignment = task.get("prepare_assignment")
         if "git_naming" not in task and not assignment:
-            requirement = self.clean_output(task["requirement"])
+            requirement = self.redact_git_metadata(task["requirement"])
             slug = short_english_slug(requirement)
             title = requirement.strip() if slug else ""
             if not slug and (name_task := getattr(ctx.workspace.agent, "name_lite_task", None)):
@@ -1015,12 +1018,16 @@ class DevelopmentWorker:
                 except OSError:
                     result = None
                 if isinstance(result, dict):
-                    if isinstance(result.get("git_title"), str):
-                        title = self.clean_output(result["git_title"])
+                    title = clean_git_subject(result.get("git_title"), redact=self.redact_git_metadata)
                     if isinstance(result.get("git_slug"), str):
-                        slug = self.clean_output(result["git_slug"])
+                        slug = self.redact_git_metadata(result["git_slug"])
+            if not title:
+                for line in requirement.splitlines():
+                    title = clean_git_subject(line.replace("[redacted]", ""), redact=self.redact_git_metadata)
+                    if title:
+                        break
             ctx.check_cancelled()
-            title, branch = task_git_names(task["task_id"], requirement, title, slug, redact=self.clean_output)
+            title, branch = task_git_names(task["task_id"], "", title, slug, redact=self.redact_git_metadata)
             ctx.save(git_naming={"git_title": title, "git_branch": branch})
         branch = task_git_metadata(task).get("git_branch")
         if not matches_task_branch({**task, "task_branch": branch}) or (
@@ -1164,7 +1171,11 @@ class DevelopmentWorker:
             summary = previous.get("git_summary") or {}
             if diagnostics and (summary.get("parent"), summary.get("attempt")) == (
                     parent, task["implementation_attempt"]):
-                info["previous_implementation_summary"] = (summary.get("subject") or previous.get("summary", ""))[:500]
+                previous_summary = summary.get("subject") or previous.get("summary", "").strip()
+                if previous_summary:
+                    info["previous_implementation_summary"] = self.redact_git_metadata(previous_summary)[:500]
+                else:
+                    info["previous_implementation_paths"] = summary.get("paths", [])
         require_red = not flexible and task.get("workflow_mode") == "staged-feature" and (
             not task.get("workflow_id") or task.get("test_selection"))
         red = prepare_red(ctx, info, self.run_unity_for_revision) if require_red else None
@@ -1216,9 +1227,10 @@ class DevelopmentWorker:
         selection_update = {"test_selection": selection} if flexible and selection is not None else {}
         implementation = {**result, "changed_files": [entry["path"] for entry in snapshot.changes]}
         if named:
-            subject = clean_git_subject(implementation.pop("git_subject", None), redact=self.clean_output)
+            subject = clean_git_subject(implementation.pop("git_subject", None), redact=self.redact_git_metadata)
             implementation["git_summary"] = {
                 "subject": subject, "parent": parent, "tree": snapshot.tree, "attempt": task["implementation_attempt"],
+                "paths": [self.redact_git_metadata(path) for path in paths[:12]],
             }
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result=implementation,
                  **selection_update)
@@ -1279,20 +1291,20 @@ class DevelopmentWorker:
         summary = implementation.get("git_summary") or {}
         subject = ""
         if (summary.get("parent"), summary.get("tree"), summary.get("attempt")) == (parent, snapshot.tree, attempt):
-            subject = clean_git_subject(summary.get("subject"), redact=self.clean_output)
+            subject = clean_git_subject(summary.get("subject"), redact=self.redact_git_metadata)
         if not subject:
             paths = git.paths_between(ctx, parent, snapshot.tree)
             names = []
             for path in paths:
-                name = clean_git_subject(PurePosixPath(path).name, redact=self.clean_output)
+                name = clean_git_subject(PurePosixPath(path).name, redact=self.redact_git_metadata)
                 if name and name not in names:
                     names.append(name)
                 if len(names) == 2:
                     break
             if names and len(paths) <= 2:
-                subject = clean_git_subject("更新 " + " 和 ".join(names), redact=self.clean_output)
+                subject = clean_git_subject("更新 " + " 和 ".join(names), redact=self.redact_git_metadata)
             elif names:
-                subject = clean_git_subject(f"更新 {names[0]} 等 {len(paths)} 个文件", redact=self.clean_output)
+                subject = clean_git_subject(f"更新 {names[0]} 等 {len(paths)} 个文件", redact=self.redact_git_metadata)
             if not subject:
                 subject = f"更新 {len(paths)} 个文件"
         return task_commit_message(task, "返工" if attempt else "实现", attempt=attempt, subject=subject)

@@ -264,6 +264,22 @@ class LiteWorkflowTests(unittest.TestCase):
             self.stage("prepare")
         self.assertEqual(self.task()["task_branch"], "ai/task-xiu-fu-zan-ting-cai-dan-" + self.task_id.replace("-", ""))
 
+    def test_lite_prepare_redacts_recognized_credentials_and_uses_the_requirement_fallback(self):
+        token = "ghp_" + "Q" * 36
+        key_body = "synthetic-key-payload"
+        requirement = ("修复暂停菜单\n备注 " + token + "\n-----BEGIN PRIVATE KEY-----\n"
+                       + key_body + "\n-----END PRIVATE KEY-----")
+        self.agent.naming_response = {"git_title": token, "git_slug": token}
+        self.task_id = self.create(requirement=requirement).json()["task_id"]
+        self.stage("prepare")
+
+        prompt, = self.agent.naming_inputs
+        self.assertTrue(token not in prompt)
+        self.assertTrue(key_body not in prompt)
+        task = self.task()
+        self.assertEqual(task["git_naming"]["git_title"], "修复暂停菜单")
+        self.assertEqual(task["task_branch"], "ai/task-xiu-fu-zan-ting-cai-dan-" + self.task_id.replace("-", ""))
+
     def test_lite_prepare_does_not_create_a_branch_if_naming_is_cancelled(self):
         self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
         with patch.object(self.agent, "name_lite_task", side_effect=StageError("cancelled", "Cancelled")):
