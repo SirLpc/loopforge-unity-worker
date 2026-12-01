@@ -354,6 +354,8 @@ class FeatureStage:
             sections["计划中的人工验收项"] = self.task["planning"]["manual_validation"]
             if reason := self.task["planning"].get("manual_reason"):
                 sections["采用人工验收的原因"] = reason
+            if (self.task["planning"].get("reproduction") or {}).get("method") == "manual":
+                sections["人工复测记录"] = "在当前审批的补充上下文中填写复测场景和实际结果。"
         write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
                               "独立评审": result}, filename="test-report.md")
         return {**fields, "review_result": result}, {"独立评审": result}

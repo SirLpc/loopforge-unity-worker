@@ -799,6 +799,42 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", "main^2"), last_rework)
         self.assert_commit_subject(self.remote, "main", "合入：更新问候语美术说明")
 
+    def test_manual_bug_changed_merge_tree_never_reaches_push(self):
+        admission = self.create(**BUG_LITE)
+        self.assertEqual(admission.status_code, 202, admission.text)
+        self.task_id = admission.json()["task_id"]
+        self.stage("prepare")
+        design = {**self.agent.design_lite(None, None), "reproduction": {
+            "method": "manual", "expected": "The new greeting is visible", "actual": "The old greeting is visible",
+            "steps": ["Inspect the greeting on the target display"], "hypothesis": "Display reads old data",
+            "evidence": "On the approved display, the current greeting was old",
+        }}
+        with patch.object(self.agent, "design_lite", return_value=design):
+            self.stage("plan", feedback="")
+        planned = self.task()
+        self.stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
+                   plan_digest=planned["planning"]["plan_digest"])
+        self.stage("run")
+        with patch.object(self.agent, "execute", return_value={
+            "verdict": "pass", "summary": "Visual candidate reviewed", "issues": [],
+            "reviewed_files": [], "session_id": "manual-bug-review",
+        }):
+            self.stage("review")
+
+        author = self.root / "author"
+        git(self.root, "clone", "--branch", "main", str(self.remote), str(author))
+        (author / "concurrent.txt").write_text("A newer main tree\n")
+        git(author, "add", "concurrent.txt")
+        git(author, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Advance main")
+        git(author, "push", "origin", "main")
+        target_before_merge = git(self.remote, "rev-parse", "refs/heads/main")
+        claims = {**claims_for(self.task()), "workflow_id": BUG_LITE["workflow_id"], "delivery_mode": "direct-merge"}
+        proof = sign_approval(claims, self.key, time.time())
+        result = self.stage("workflow-deliver", approval=proof, expected="failed")
+        self.assertEqual(result["failure_kind"], "manual_retest_required")
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/main"), target_before_merge)
+        self.assertTrue(self.task()["lease"])
+
     def test_bug_lite_worker_admission_binds_profile_to_workflow(self):
         valid = {"workflow_id": "game-issue-fix-lite", "planning_profile": "issue-fix"}
         for invalid in (

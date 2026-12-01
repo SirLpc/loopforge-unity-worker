@@ -247,6 +247,8 @@ class FeatureContextTests(unittest.TestCase):
             self.bodies[meta["id"]] = raw
             documents[name] = {"path": "docs/superpowers/" + name + "s/task.md", "sha256": meta["sha256"]}
         self.set_feature_evidence("design", documents=documents)
+        if suffix == "issue-fix-lite":
+            self.set_feature_evidence("design", reproduction={"method": "test"})
 
     def test_bug_lite_context_accepts_only_its_project_and_frozen_graph(self):
         from workflow_approval import verify_approval
@@ -260,6 +262,22 @@ class FeatureContextTests(unittest.TestCase):
         with patch.dict(workflow, projectId="another-project"), self.assertRaises(ContextError):
             self.context()
         self.set_feature_evidence("implement", workflow_id=PROJECT + "-feature-lite")
+        with self.assertRaises(ContextError):
+            self.context()
+
+    def test_manual_bug_approval_requires_a_current_retest_note(self):
+        from hashlib import sha256
+
+        self.use_lite_snapshot("issue-fix-lite")
+        self.set_feature_evidence("design", reproduction={"method": "manual"})
+        with self.assertRaisesRegex(ContextError, "manual retest"):
+            self.context()
+        approval = next(meta for meta in self.run["artifacts"] if meta["nodeId"] == "accept")
+        note = "\n人工批准继续\n\n人工补充上下文：\n重生场景复测，HUD 按预期恢复。\n".encode()
+        self.bodies[approval["id"]] = self.relay.HUMAN_APPROVAL + note
+        approval["sha256"] = sha256(self.bodies[approval["id"]]).hexdigest()
+        self.assertEqual(self.context()["approval"]["claims"]["approval_digest"], approval["sha256"])
+        approval["attempt"] -= 1
         with self.assertRaises(ContextError):
             self.context()
 

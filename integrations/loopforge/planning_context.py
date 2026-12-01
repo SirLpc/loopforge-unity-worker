@@ -306,6 +306,8 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         return context
 
     binding = dict(scope)
+    bug = lite_planning_profile(project_id, workflow_id) == "issue-fix"
+    manual_retest = False
     previous = checkout = task_branch = checked = test_report = None
     for upstream in order[:order.index(node)]:
         prior = nodes[upstream]
@@ -315,6 +317,8 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         if upstream == "accept":
             if raw != HUMAN_APPROVAL and not raw.startswith(HUMAN_APPROVAL + b"\n"):
                 raise ContextError("Current decision is not an approval by a human gate")
+            if manual_retest and not raw.partition("\n人工补充上下文：\n".encode())[2].strip():
+                raise ContextError("The current approval requires a manual retest note")
             claims = {k: v for k, v in binding.items() if k != "workflow_project_id"}
             claims.update(project_id=project_id, accept_attempt=prior["attempt"], test_job_id=test_job_id,
                           approval_artifact_id=meta["id"], approval_digest=meta["sha256"],
@@ -350,6 +354,11 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                 raise ContextError("Invalid task branch evidence")
         if upstream == "design":
             binding["plan_digest"] = record["plan_digest"]
+            if bug:
+                reproduction = record.get("reproduction")
+                if not isinstance(reproduction, dict) or reproduction.get("method") not in ("test", "manual"):
+                    raise ContextError("The current Bug plan has no reproduction method")
+                manual_retest = reproduction["method"] == "manual"
             if lite:
                 documents = record.get("documents") or {}
                 if not re.fullmatch(GIT_ID, documents.get("commit_sha") or ""):

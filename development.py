@@ -1737,6 +1737,12 @@ class DevelopmentWorker:
         return review
 
     def verify_merge(self, ctx, candidate):
+        approved_tree = ctx.task["approved_revision"]
+        if (candidate.tree_sha != approved_tree
+                and (ctx.task["planning"].get("reproduction") or {}).get("method") == "manual"):
+            raise StageError("manual_retest_required", "The merge candidate differs from the manually retested tree.",
+                             result={"approved_tree": approved_tree, "candidate_tree": candidate.tree_sha,
+                                     "candidate_commit": candidate.commit_sha})
         git = DirectMergeGit(ctx.workspace.git)
         selection = ctx.task.get("test_selection")
         lite = bool(ctx.task.get("workflow_id"))
