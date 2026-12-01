@@ -1,20 +1,23 @@
 """Operate on a single resident Git checkout. Preserve unknown work and caches."""
 
+import json
 import os
 import re
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from shutil import disk_usage
+from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from threading import Event
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from artifacts import SECRET_PATTERN
+from artifacts import SECRET_PATTERN, safe_child
 from git_naming import matches_task_branch
 from process_runner import StageError
-from unity_executor import assert_unity_closed
+from unity_executor import assert_unity_closed, clear_exited_batch_lock
 from worker_config import PROJECT_VERSION, system_env
 
 
@@ -729,7 +732,9 @@ class GitWorkspace:
         # Partial writes stay on the checkout volume and outside Git status.
         self.check_path(path)
         destination = self.root / path
-        with TemporaryDirectory(prefix="unity-worker-write-", dir=self.root / ".git") as scratch:
+        git_metadata = self.root / ".git"
+        scratch_parent = self.root.parent if git_metadata.is_file() else git_metadata
+        with TemporaryDirectory(prefix="unity-worker-write-", dir=scratch_parent) as scratch:
             temp = Path(scratch) / "content"
             temp.write_bytes(content)
             if preserve_mode:
@@ -989,6 +994,110 @@ class GitWorkspace:
         raw = self.git(ctx, "diff-tree", "--name-only", "--no-renames", "--no-commit-id",
                        "-r", "-z", before, after)[1]
         return raw.decode("utf-8").split("\0")[:-1]
+
+    def replace_test_sources(self, ctx, original, candidate, paths):
+        pathspecs = ("\0".join(paths) + "\0").encode("utf-8")
+        for revision in (original, candidate):
+            _, names = self.git(ctx, "--literal-pathspecs", "ls-tree", "-z", revision, "--", *paths)
+            files = {line.split(b"\t", 1)[1].decode("utf-8") for line in names.split(b"\0")
+                     if line.startswith(b"100644 blob ")}
+            if files != set(paths):
+                raise StageError("tdd_scope_invalid", "Red revalidation requires edits to existing test source files")
+
+        index = ctx.directory / f"index-{uuid4().hex}"
+        try:
+            self.git(ctx, "read-tree", original, index=index)
+            self.git(ctx, "--literal-pathspecs", "restore", f"--source={candidate}", "--staged",
+                     "--pathspec-from-file=-", "--pathspec-file-nul", data=pathspecs, index=index)
+            return self.text(ctx, "write-tree", index=index)
+        finally:
+            index.unlink(missing_ok=True)
+            index.with_suffix(".lock").unlink(missing_ok=True)
+
+    @contextmanager
+    def red_test_checkout(self, ctx, tree):
+        commit = self.text(ctx, *UTF8_COMMIT, "commit-tree", tree, "-p", task_checkout(ctx.task),
+                           "--no-gpg-sign", "-m", "Verify revised Unity red tests")
+        self.validate_unity_revision(ctx, commit)
+        lfs = self.validate_lfs_filters(ctx, commit)
+        if not self.cfg.init_submodules:
+            def contains_gitlinks(listing):
+                with listing.open("rb") as rows:
+                    return any(row.startswith(b"160000 ") for row in rows)
+
+            _, has_modules = self.git(ctx, "ls-tree", "-r", commit, limit=None, read=contains_gitlinks)
+            if has_modules:
+                raise StageError("unsupported", "Isolated red tests require submodule initialization for this project")
+        homes = (ctx.settings.logs, Path(gettempdir()).resolve())
+        home = max(homes, key=lambda path: disk_usage(path).free)
+        scratch = Path(mkdtemp(prefix="red-", dir=home)).resolve()
+        root = scratch / "repo"
+        project = root / self.unity_prefix
+        ctx.save(red_test_scratch=scratch.name, red_test_home=str(scratch.parent))
+        safe_to_cleanup = True
+        try:
+            self.git(ctx, "-c", "core.longpaths=true", "worktree", "add", "--detach", "--", str(root), commit)
+            checkout = GitWorkspace(replace(self.cfg, git_root=root, project=project))
+            checkout.hydrate_checkout(ctx, lfs=lfs, lfs_remote=self.cfg.git_remote)
+            if lfs:
+                checkout.git(ctx, "lfs", "checkout")
+                _, entries = checkout.git(ctx, "lfs", "ls-files", "--json", "--include=", "--exclude=", limit=None,
+                                          read=lambda listing: json.loads(listing.read_bytes())["files"])
+                if any(not entry["checkout"] for entry in entries):
+                    raise StageError("workspace_changed", "Git LFS assets are missing in the isolated red checkout")
+            yield checkout
+        except StageError as error:
+            safe_to_cleanup = error.kind != "recovery_required"
+            if error.kind == "cancelled":
+                clear_exited_batch_lock(project)
+            raise
+        finally:
+            if safe_to_cleanup:
+                self.cleanup_red_test_checkout(ctx)
+
+    def restore_isolated_import_outputs(self, ctx, tree):
+        rows = self.status(ctx)
+        if not rows or not (self.root / ".git").is_file():
+            return False
+        for status, path in rows:
+            asset = PurePosixPath(path)
+            if (status != " M" or not asset.is_relative_to(self.asset_prefix)
+                    or asset.suffix.lower() not in {".anim", ".asset", ".prefab"}):
+                return False
+        assert_unity_closed(self.project)
+        # The first cold import is discarded. Reset the derived sources and
+        # retain only this isolated editor's Library for a clean second run.
+        paths = ("\0".join(path for _, path in rows) + "\0").encode("utf-8")
+        _, attributes = self.git(ctx, "check-attr", "-z", "--stdin", "filter", data=paths)
+        if any(value not in {b"unspecified", b"unset"} for value in attributes.split(b"\0")[2::3]):
+            return False
+        self.git(ctx, "--literal-pathspecs", "restore", f"--source={tree}", "--worktree",
+                 "--pathspec-from-file=-", "--pathspec-file-nul", data=paths)
+        return True
+
+    def cleanup_red_test_checkout(self, ctx):
+        name = ctx.task.get("red_test_scratch")
+        if not name:
+            return
+        home = Path(ctx.task.get("red_test_home") or ctx.settings.logs)
+        scratch = safe_child(home, name)
+        root = scratch / "repo"
+        cancel = ctx.cancel
+        try:
+            if not name.startswith("red-") or root.resolve() != root:
+                raise StageError("unsafe_change", "Unexpected isolated red test checkout path")
+            if (root / ".git").is_file():
+                assert_unity_closed(root / self.unity_prefix)
+                ctx.cancel = Event()
+                self.git(ctx, "-c", "core.longpaths=true", "worktree", "remove", "--force", "--", str(root))
+            if scratch.exists():
+                scratch.rmdir()
+        except (OSError, StageError) as error:
+            raise StageError("recovery_required", "Inspect the isolated red test checkout before recovery",
+                             result={"red_test_checkout": str(root)}) from error
+        finally:
+            ctx.cancel = cancel
+        ctx.save(red_test_scratch=None, red_test_home=None)
 
     def test_directories(self, ctx, tree, assemblies):
         import json

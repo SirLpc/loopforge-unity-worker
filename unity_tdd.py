@@ -42,18 +42,56 @@ def required_cases(task, mode, scope):
             and case["assembly"] == scope["assembly"] and case["fixture"] in scope["fixtures"]]
 
 
-def assert_test_files_unchanged(ctx, tree):
+RED_SCOPE_CHANGED = "Tests changed after the verified red step"
+
+
+def verified_red(ctx):
     proof = ctx.task.get("tdd_red") or {}
     # Lite review rework keeps the original reproduction and verifies it on each candidate.
     proof_attempt = 0 if uses_lite_red(ctx.task) else ctx.task["implementation_attempt"]
     if proof.get("implementation_attempt") != proof_attempt or not proof.get("runs"):
         raise StageError("tdd_red_failed", "This implementation has no verified Unity red step")
+    return proof
+
+
+def assert_test_files_unchanged(ctx, tree):
+    proof = verified_red(ctx)
     paths = ctx.workspace.git.paths_between(ctx, proof["test_tree"], tree)
     if proof.get("coverage_only") and paths:
         raise StageError("tdd_scope_invalid", "Coverage-only rework changed the workspace after adding tests")
     if any(in_test_directories(path, proof) for path in paths):
-        raise StageError("tdd_scope_invalid", "Tests changed after the verified red step")
+        raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED)
     return proof
+
+
+def revalidate_red(ctx, candidate, validate):
+    proof = verified_red(ctx)
+    if not uses_lite_red(ctx.task) or proof.get("coverage_only"):
+        raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED)
+    git = ctx.workspace.git
+    paths = [path for path in git.paths_between(ctx, proof["test_tree"], candidate)
+             if in_test_directories(path, proof)]
+    if not paths or any(not path.lower().endswith(".cs") for path in paths):
+        raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED, result={"test_paths": paths})
+    tree = git.replace_test_sources(ctx, proof["test_tree"], candidate, paths)
+    if set(git.paths_between(ctx, proof["test_tree"], tree)) != set(paths):
+        raise StageError("tdd_scope_invalid", "The isolated red tree differs outside the revised test sources")
+
+    cases = [case for case in proof["cases"] if case["expected_message"] is not None]
+    groups = approved_cases(cases, ctx.task["test_selection"])
+    if not groups:
+        raise StageError("tdd_red_failed", "Red revalidation requires approved failing cases")
+    runs = []
+    with git.red_test_checkout(ctx, tree) as checkout:
+        for (mode, assembly), (fixtures, failures) in groups.items():
+            scope = {"assembly": assembly, "fixtures": sorted(fixtures)}
+            report = validate(ctx, checkout, mode, tree, scope=scope, expected_failures=failures)
+            runs.append({"scope": scope, **report})
+    # The resident checkout stayed leased while the isolated editor ran.
+    if git.snapshot(ctx, ctx.task).tree != candidate:
+        raise StageError("workspace_changed", "Candidate changed during red revalidation")
+    return {**proof, "test_tree": tree, "red_tree": tree, "runs": runs,
+            "previous_test_tree": proof["test_tree"], "previous_runs": proof["runs"]}
 
 
 def approved_cases(cases, selection):

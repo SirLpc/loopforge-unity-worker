@@ -294,7 +294,7 @@ class UnityExecutor:
                                  if self.git_workspace and mode != "startup_smoke" else nullcontext())
             with preserve_settings:
                 try:
-                    process = ctx.run(argv, mode, timeout=cfg.unity_timeout, env=system_env(), publish=True)
+                    process = ctx.run(argv, mode, cwd=cfg.project, timeout=cfg.unity_timeout, env=system_env(), publish=True)
                 except StageError as error:
                     # ProcessRunner reports recovery_required if it cannot verify the timed-out tree stopped.
                     if error.kind == "timeout":

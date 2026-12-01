@@ -7,6 +7,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -203,6 +204,164 @@ class LiteWorkflowTests(unittest.TestCase):
         reworked = self.task()
         self.assertEqual(reworked["tdd_red"], checked["tdd_red"])
         self.assertEqual(reworked["test_report"]["playmode"]["runs"][0]["passed"], 1)
+
+    def prepare_fixture_correction(self, corrected="corrected greeting"):
+        tests = self.project / "Assets/TddTests"
+        tests.mkdir(parents=True)
+        (tests / "PlayTests.asmdef").write_text('{"name":"PlayTests","optionalUnityReferences":["TestAssemblies"]}')
+        (tests / "PlayTests.asmdef.meta").write_text("guid: " + "a" * 32 + "\n")
+        tests.with_suffix(".meta").write_text("guid: " + "b" * 32 + "\n")
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Declare the PlayMode test assembly")
+        git(self.project, "push", "origin", "main")
+        scope = {"assembly": "PlayTests", "fixtures": ["Game.UnitTests"]}
+        case = "Game.UnitTests.Runs"
+        selection = {"playmode": [scope]}
+        design = {**self.agent.design_lite(None, None), "test_before_implementation": True,
+                  "test_selection": {"editmode": [], **selection}}
+
+        def write_reproduction(ctx, prompt):
+            self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
+            (tests / "GreetingTest.cs").write_text("new artwork greeting\n")
+            (tests / "GreetingTest.cs.meta").write_text("guid: " + "c" * 32 + "\n")
+            return {"success": True, "cases": [{"mode": "playmode", "assembly": "PlayTests",
+                    "fixture": "Game.UnitTests", "name": case, "expected_message": "Expected updated greeting"}]}
+
+        def implement_then_correct_fixture(ctx, prompt, **options):
+            repair = "previous_failure" in json.loads(prompt.rsplit("\n\n", 1)[1])
+            (self.project / "hello.txt").write_text("corrected greeting\n")
+            if repair:
+                (tests / "GreetingTest.cs").write_text(corrected + "\n")
+            return {"success": True, "summary": "Update greeting"}
+
+        self.task_id = self.create().json()["task_id"]
+        self.stage("prepare")
+        with patch.object(self.agent, "design_lite", return_value=design):
+            self.stage("plan", feedback="")
+        planned = self.task()
+        self.stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
+                   plan_digest=planned["planning"]["plan_digest"])
+        self.enterContext(patch.object(self.agent, "prepare_tdd_tests", create=True, side_effect=write_reproduction))
+        self.enterContext(patch.object(self.agent, "execute", side_effect=implement_then_correct_fixture))
+        return case
+
+    def test_lite_reverifies_a_corrected_fixture_before_publishing(self):
+        from unity_executor import UnityExecutor
+
+        asset = Path("Assets/Derived.anim")
+        (self.project / asset.parent).mkdir()
+        (self.project / asset).write_text("frozen animation\n")
+        meta = asset.with_suffix(".anim.meta")
+        (self.project / meta).write_text("guid: " + "d" * 32 + "\n")
+        git(self.project, "add", "--", str(asset), str(meta))
+        git(self.project, "commit", "-m", "Add checked-in animation")
+        git(self.project, "push", "origin", "main")
+        case = self.prepare_fixture_correction()
+        run = UnityExecutor.run
+        isolated_results = []
+
+        def simulate_first_import(unity, ctx, mode, **options):
+            result = run(unity, ctx, mode, **options)
+            if unity.settings.project != self.project and options.get("expected_failures"):
+                imported = unity.settings.project / asset
+                self.assertEqual(imported.read_text(), "frozen animation\n")
+                if not isolated_results:
+                    imported.write_text("reimported animation\n")
+                isolated_results.append(result["test_results"])
+            return result
+
+        with patch.object(UnityExecutor, "run", simulate_first_import):
+            job = self.stage("run")
+        self.assertEqual(len(isolated_results), 2)
+        checked = self.task()
+        red = checked["tdd_red"]
+        self.assertEqual(red["runs"][0]["expected_failures"], [case])
+        self.assertEqual(red["runs"][0]["import_warmup"]["test_results"], isolated_results[0])
+        self.assertEqual(red["runs"][0]["test_results"], isolated_results[1])
+        self.assertEqual(git(self.project, "show", f"{red['test_tree']}:hello.txt"), "old")
+        self.assertEqual(git(self.project, "show", f"{red['test_tree']}:Assets/TddTests/GreetingTest.cs"),
+                         "corrected greeting")
+        self.assertEqual(checked["verification"]["test_job_id"], job["job_id"])
+        self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["passed"], 1)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_lite_resumes_an_existing_failed_red_scope_job(self):
+        case = self.prepare_fixture_correction()
+        from unity_tdd import RED_SCOPE_CHANGED
+
+        with patch.object(DevelopmentWorker, "revalidate_lite_red",
+                          side_effect=StageError("tdd_scope_invalid", RED_SCOPE_CHANGED)):
+            failed = self.stage("run", expected="failed")
+        self.assertEqual(failed["failure_kind"], "tdd_scope_invalid")
+        self.assertEqual(self.task()["current_stage"], "fix")
+        shortcut = self.action("fix", after_job=failed["job_id"])
+        self.assertEqual(shortcut.status_code, 409, shortcut.text)
+        with patch.object(self.agent, "execute", side_effect=AssertionError("Candidate is already implemented")):
+            retry = self.stage("run", after_job=failed["job_id"])
+        checked = self.task()
+        self.assertEqual(checked["retry_count"], 1)
+        self.assertEqual(checked["verification"]["test_job_id"], retry["job_id"])
+        self.assertEqual(checked["tdd_red"]["runs"][0]["expected_failures"], [case])
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_lite_resumes_a_review_rework_that_corrected_an_approved_fixture(self):
+        from unity_tdd import RED_SCOPE_CHANGED
+
+        review_agent = self.agent.execute
+        case = self.prepare_fixture_correction()
+        self.stage("run")
+        prior = self.task()
+        with patch.object(self.agent, "execute", side_effect=review_agent):
+            review = self.stage("review", expected="failed")
+
+        def address_review(ctx, prompt, **options):
+            (self.project / "hello.txt").write_text("reviewed greeting\n")
+            (self.project / "Assets/TddTests/GreetingTest.cs").write_text("reviewed greeting\n")
+            return {"success": True, "summary": "Address review and improve the fixture"}
+
+        rework = {"workflow_run_id": "run-lite", "implementation_attempt": 1, "feedback": "Correct the fixture"}
+        with (patch.object(self.agent, "execute", side_effect=address_review),
+              patch.object(DevelopmentWorker, "revalidate_lite_red",
+                           side_effect=StageError("tdd_scope_invalid", RED_SCOPE_CHANGED))):
+            failed = self.stage("rework", after_job=review["job_id"], expected="failed", **rework)
+        self.assertEqual(failed["failure_kind"], "tdd_scope_invalid")
+        with patch.object(self.agent, "execute", side_effect=AssertionError("Review edits are already present")):
+            resumed = self.stage("rework", after_job=failed["job_id"], **rework)
+            green = self.stage("run", after_job=resumed["job_id"])
+        recovered = self.task()
+        self.assertEqual(recovered["implementation_attempt"], 1)
+        self.assertEqual(recovered["tdd_red"]["previous_test_tree"], prior["tdd_red"]["test_tree"])
+        self.assertEqual(recovered["tdd_red"]["runs"][0]["expected_failures"], [case])
+        self.assertEqual(recovered["verification"]["test_job_id"], green["job_id"])
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+
+    def test_lite_retains_isolated_checkout_until_process_recovery_is_confirmed(self):
+        self.prepare_fixture_correction()
+        scratch_home = self.root / "editor-temp"
+        scratch_home.mkdir()
+        with (patch.object(DevelopmentWorker, "validate_isolated_red",
+                           side_effect=StageError("recovery_required", "Could not verify that the process tree stopped")),
+              patch("git_workspace.gettempdir", return_value=str(scratch_home)),
+              patch("git_workspace.disk_usage", side_effect=lambda path: SimpleNamespace(free=int(path == scratch_home)))):
+            job = self.stage("run", expected="recovery_required")
+        self.assertEqual(job["failure_kind"], "recovery_required")
+        checked = self.task()
+        self.assertEqual(Path(checked["red_test_home"]), scratch_home)
+        root = scratch_home / checked["red_test_scratch"] / "repo"
+        self.assertTrue(root.is_dir())
+        self.assertIsNone(checked["verification"])
+        self.assertEqual((self.project / "hello.txt").read_text(), "corrected greeting\n")
+
+    def test_lite_keeps_the_original_proof_if_the_revised_fixture_does_not_fail_on_base(self):
+        self.prepare_fixture_correction(corrected="old")
+        job = self.stage("run", expected="failed")
+        self.assertEqual(job["failure_kind"], "tdd_red_revalidation_failed")
+        checked = self.task()
+        self.assertIsNone(checked["verification"])
+        self.assertEqual(git(self.project, "show", f"{checked['tdd_red']['test_tree']}:Assets/TddTests/GreetingTest.cs"),
+                         "new artwork greeting")
+        self.assertEqual((self.project / "Assets/TddTests/GreetingTest.cs").read_text(), "old\n")
+        self.assertEqual(len(git(self.project, "worktree", "list").splitlines()), 1)
 
     def test_development_and_rework_can_change_test_assemblies_and_verify_the_final_scope(self):
         (self.project / "retired.txt").write_text("Original source notes\n")

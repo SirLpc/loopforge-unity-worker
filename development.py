@@ -30,7 +30,11 @@ from pull_requests import HostedPullRequests
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
-from unity_tdd import assert_test_files_unchanged, prepare_red, required_cases, requires_red, uses_lite_red
+from unity_tdd import (
+    RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red, required_cases, requires_red,
+    revalidate_red,
+    uses_lite_red,
+)
 from worker_config import (
     FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service, validate_test_selection,
 )
@@ -130,6 +134,25 @@ def stage_finalizes_with_job(task, action):
         or (action == stage and stage in {"compile", "review"})
         or (task.get("workflow_id") and action == stage == "prepare")
     )
+
+
+def is_review_rework(task):
+    review = task.get("rework_review") or {}
+    return (task.get("rework_pending") and review.get("verdict") == "request_changes"
+            and review.get("revision") == task.get("rework_base_tree"))
+
+
+def needs_red_revalidation(task, *, review_rework=False):
+    if not (uses_lite_red(task) and task["current_stage"] == "fix" and task["lease"]
+            and task.get("approved_plan_digest") and (task.get("tdd_red") or {}).get("runs")
+            and bool(task.get("rework_pending")) == review_rework and not task.get("commit_sha")):
+        return False
+    if review_rework and not is_review_rework(task):
+        return False
+    failure = task["failure_kind"]
+    if task.get("red_revalidation_tree") or task.get("resume_red_revalidation"):
+        return failure in RETRYABLE | {"recovered"}
+    return failure == "tdd_scope_invalid" and task["error_message"] == RED_SCOPE_CHANGED
 
 
 def local_fix_count(task):
@@ -456,6 +479,10 @@ class DevelopmentWorker:
         if task["status"] == "failed":
             if failure == "queue_timeout" and stage == "created":
                 return "prepare"
+            if needs_red_revalidation(task):
+                return "fix"
+            if stage == "implemented" and failure == "recovered" and task.get("red_revalidation_tree"):
+                return "compile"
             if stage == "fix" and task.get("rework_pending"):
                 return None
             if stage in {"implement", "fix"} and failure == "skills_unavailable":
@@ -557,7 +584,7 @@ class DevelopmentWorker:
                 raise RequestConflict("Rework does not match the current workflow run")
             attempt = task.get("implementation_attempt", 0)
             if (status == "failed" and stage == "fix" and task.get("rework_pending")
-                    and (task["failure_kind"] in REWORK_RETRYABLE or
+                    and (task["failure_kind"] in REWORK_RETRYABLE or needs_red_revalidation(task, review_rework=True) or
                          lite and (task.get("flexible_development") or not task.get("test_selection"))
                          and task["failure_kind"] == "no_changes")):
                 if (payload["implementation_attempt"] != attempt or payload["feedback"] != task["rework_feedback"]):
@@ -599,6 +626,8 @@ class DevelopmentWorker:
             if task["pool_id"] not in self.cfg.pools:
                 raise RequestConflict("The task's workspace pool is no longer configured")
             first = self.next_stage(task)
+            if action == "fix" and needs_red_revalidation(task):
+                raise RequestConflict("Use run to revalidate the corrected Unity tests")
             if (task["task_type"] == "development" and first
                     and (action == first or (action == "run" and not (staged_feature and first == "review")))):
                 if task["lease"] or (first == "prepare" and task["slot_id"] is None):
@@ -755,6 +784,8 @@ class DevelopmentWorker:
                                 plan_version=task.get("plan_version", 0) + 1)
                 if action == "rework":
                     pending = task.get("rework_pending")
+                    if pending and needs_red_revalidation(task, review_rework=True):
+                        task["resume_red_revalidation"] = True
                     if not pending:
                         if task.get("workflow_id"):
                             if task["failure_kind"] == "review_changes":
@@ -835,6 +866,7 @@ class DevelopmentWorker:
                 result = self.stage_direct_merge(ctx)
             elif action in {"release", "recover"}:
                 assert_unity_closed(ctx.settings.project)
+                workspace.git.cleanup_red_test_checkout(ctx)
                 if task.get("delivery_mode") == "direct-merge" and task.get("approval"):
                     outcome = job.get("abandonment_outcome")
                     recover_merge_checkout(ctx, released=action == "release" or outcome is not None,
@@ -928,12 +960,14 @@ class DevelopmentWorker:
                 task.update(status=status, current_stage=finished, stage_result=result,
                             failure_kind=None, error_message=None, exit_code=0)
                 if finished == "tested":
+                    task.pop("red_revalidation_tree", None)
                     task["verification"] = {"revision": task["revision"], "test_job_id": job["job_id"],
                                             "implementation_attempt": task.get("implementation_attempt", 0)}
                     if task.get("publish_checkpoints"):
                         task["verification"]["checkout"] = task["compile_report"]["checkout"]
                 elif action == "rework":
                     task.pop("rework_pending", None)
+                    task.pop("resume_red_revalidation", None)
             if action == "merge" and not error:
                 task.update(status="completed", current_stage="delivered", finished_at=timestamp, stage_result=result,
                             error_message=None, failure_kind=None, exit_code=0)
@@ -1208,7 +1242,7 @@ class DevelopmentWorker:
         named = task.get("git_naming_version") == LITE_GIT_NAMING_VERSION
         parent = task_checkout(task)
         git.checkout_is(ctx, task, parent)
-        ctx.save(**validation_reset(ctx.task), revision=None, agent_session_id=None)
+        ctx.save(**validation_reset(ctx.task), revision=None, agent_session_id=None, red_revalidation_tree=None)
         info = self.brief(ctx.task)
         if ctx.task.get("test_selection"):
             info["test_selection"] = ctx.task["test_selection"]
@@ -1233,6 +1267,9 @@ class DevelopmentWorker:
             red = prepare_red(ctx, info, self.run_unity_for_revision)
         if red:
             info["verified_red"] = self.clean_output(red)
+        refreshable_tests = lite_red and diagnostics and (
+            diagnostics.get("kind") in {"tests_failed", "tdd_green_failed"}
+            or diagnostics.get("kind") == "rework_requested" and is_review_rework(task))
         try:
             options = {"superpowers": True} if (
                 task.get("workflow_id") or getattr(ctx.settings, "superpowers_skills", None)
@@ -1251,8 +1288,13 @@ class DevelopmentWorker:
                         "Return null if the change cannot be summarized."
                     )
                 if red:
-                    rules += ("\nUse the verified assertion and runtime data as evidence. "
-                              "Preserve the tests prepared for the red step.")
+                    rules += "\nUse the verified assertion and runtime data as evidence."
+                    if refreshable_tests:
+                        rules += (" Keep the approved cases and their expected failure assertions. "
+                                  "Existing approved test sources can be corrected. The Worker will run "
+                                  "the revised tests against the original baseline before verifying the candidate.")
+                    else:
+                        rules += " Preserve the tests prepared for the red step."
                     if flexible:
                         rules += " Return null for test_selection to keep the approved fixture scope."
                 result = ctx.workspace.agent.execute(
@@ -1263,7 +1305,12 @@ class DevelopmentWorker:
         ctx.save(agent_session_id=result.get("session_id"))
         snapshot = git.snapshot(ctx, ctx.task)
         if red:
-            assert_test_files_unchanged(ctx, snapshot.tree)
+            try:
+                assert_test_files_unchanged(ctx, snapshot.tree)
+            except StageError as error:
+                if not (refreshable_tests and error.kind == "tdd_scope_invalid" and str(error) == RED_SCOPE_CHANGED):
+                    raise
+                red = self.revalidate_lite_red(ctx, snapshot.tree)
         selection = result.get("test_selection")
         if flexible and selection is not None:
             selection = {mode: scopes for mode, scopes in selection.items() if scopes}
@@ -1288,6 +1335,8 @@ class DevelopmentWorker:
                 "subject": subject, "parent": parent, "tree": snapshot.tree, "attempt": task["implementation_attempt"],
                 "paths": [self.redact_git_metadata(path) for path in paths[:12]],
             }
+        if red:
+            selection_update["tdd_red"] = red
         ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result=implementation,
                  **selection_update)
         return ctx.task["implementation_result"]
@@ -1304,7 +1353,55 @@ class DevelopmentWorker:
             ctx.workspace.git.clean(ctx)
         return self.agent_implementation(ctx)
 
+    def revalidate_lite_red(self, ctx, candidate):
+        pending = ctx.task.get("red_revalidation_tree")
+        if pending:
+            if pending != candidate:
+                raise StageError("workspace_changed", "Candidate differs from the pending red revalidation")
+            if ctx.task.get("revision") == candidate:
+                return assert_test_files_unchanged(ctx, candidate)
+        else:
+            ctx.save(red_revalidation_tree=candidate)
+        try:
+            return revalidate_red(ctx, candidate, self.validate_isolated_red)
+        except StageError as error:
+            if error.kind not in {"tdd_red_failed", "compile_failed", "not_run", "tests_failed"}:
+                raise
+            raise StageError("tdd_red_revalidation_failed", f"Revised tests did not reproduce the approved failure: {error}",
+                             error.exit_code, error.result) from error
+
+    def validate_isolated_red(self, ctx, checkout, mode, tree, **kwargs):
+        unity = UnityExecutor(checkout.cfg, permit=ctx.workspace.unity.permit, git_workspace=checkout)
+        warmup = None
+        for attempt in range(2):
+            checkout.assert_clean(ctx)
+            report = unity.run(ctx, mode, **kwargs)
+            if checkout.text(ctx, "rev-parse", "HEAD^{tree}") != tree:
+                raise StageError("unity_changed", "The isolated red test checkout changed during validation")
+            if attempt == 0 and checkout.restore_isolated_import_outputs(ctx, tree):
+                warmup = {key: report[key] for key in ("log", "test_results")}
+                continue
+            checkout.assert_clean(ctx)
+            if warmup:
+                report["import_warmup"] = warmup
+            return report
+
     def stage_fix(self, ctx):
+        resume_review = ctx.job["action"] == "rework" and ctx.task.get("resume_red_revalidation")
+        if resume_review or (ctx.job["action"] == "run" and needs_red_revalidation(ctx.task)):
+            snapshot = ctx.workspace.git.snapshot(ctx, ctx.task, check_meta=True)
+            if not resume_review and not ctx.task.get("red_revalidation_tree"):
+                previous = ((ctx.task.get("implementation_result") or {}).get("git_summary") or {}).get("tree")
+                proof = ctx.task["tdd_red"]
+                if (not previous or any(not in_test_directories(path, proof) for path in
+                                        ctx.workspace.git.paths_between(ctx, previous, snapshot.tree))):
+                    raise StageError("workspace_changed", "Candidate differs from the failed Unity validation outside tests")
+            proof = self.revalidate_lite_red(ctx, snapshot.tree)
+            implementation = {"success": True, "summary": "Revalidated the corrected Unity reproduction",
+                              "changed_files": [entry["path"] for entry in snapshot.changes]}
+            ctx.save(**validation_reset(ctx.task), revision=snapshot.tree, tdd_red=proof,
+                     implementation_result=implementation)
+            return implementation
         if ctx.job["action"] == "rework":
             task = ctx.task
             if task.get("workflow_id") and (task.get("flexible_development") or not task.get("test_selection")):
@@ -1330,6 +1427,9 @@ class DevelopmentWorker:
     def stage_compile(self, ctx):
         publish = bool(ctx.task.get("publish_checkpoints"))
         before = ctx.workspace.git.snapshot(ctx, ctx.task)
+        revalidated = ctx.task.get("red_revalidation_tree")
+        if revalidated and revalidated != before.tree:
+            raise StageError("workspace_changed", "Candidate changed after the red tests were revalidated")
         if not before.changes:
             raise StageError("no_changes", "No Git differences to validate")
         ctx.save(**validation_reset(ctx.task), revision=before.tree, changed_files=before.changes)
