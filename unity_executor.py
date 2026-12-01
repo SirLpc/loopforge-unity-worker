@@ -176,6 +176,13 @@ def check_test_scope(root, scope):
         raise StageError("not_run", "One or more approved test fixtures did not execute")
 
 
+def failed_test_details(cases):
+    return [{"name": case.get("fullname", case.get("name", ""))[:512],
+             "message": case.findtext("failure/message", "").strip()[:1024],
+             "stack": case.findtext("failure/stack-trace", "").strip()[:1800]}
+            for case in cases[:3]]
+
+
 def read_test_results(path, scope=None, *, expected_failures=None, required_passes=None):
     invalid = "Unity Test Framework XML is missing, invalid or inconsistent"
     try:
@@ -216,17 +223,13 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
                    and expected_failures[case.get("fullname")] in case.findtext("failure/message", "")}
         if (outcome not in {"Failed", "Failed(Child)"} or counts["failed"] != len(expected_failures)
                 or matches != set(expected_failures) or counts["inconclusive"]):
-            raise StageError("tdd_red_failed", "The expected Unity assertion failures were not observed", result=counts)
-        return {**counts, "expected_failures": sorted(matches)}
+            raise StageError("tdd_red_failed", "The expected Unity assertion failures were not observed",
+                             result={**counts, "failed_tests": failed_test_details(failed_cases)})
+        return {**counts, "expected_failures": sorted(matches), "failed_tests": failed_test_details(failed_cases)}
     if counts["failed"]:
         failed_cases = [case for case in cases if case.get("result") == "Failed"]
-        failures = [
-            {"name": case.get("fullname", case.get("name", ""))[:512],
-             "message": case.findtext("failure/message", "").strip()[:1024],
-             "stack": case.findtext("failure/stack-trace", "").strip()[:1800]}
-            for case in failed_cases[:3]
-        ]
-        raise StageError("tests_failed", "Unity test cases failed", result={**counts, "failed_tests": failures})
+        raise StageError("tests_failed", "Unity test cases failed",
+                         result={**counts, "failed_tests": failed_test_details(failed_cases)})
     if not counts["passed"]:
         raise StageError("not_run", "No Unity tests passed or failed", result=counts)
     if outcome != "Passed" or counts["inconclusive"]:

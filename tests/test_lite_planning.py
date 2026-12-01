@@ -42,7 +42,7 @@ class LitePlanningTests(unittest.TestCase):
         self.base = git(self.project, "rev-parse", "HEAD")
         git(self.project, "switch", "-c", "ai/task-greeting")
         cfg = SimpleNamespace(project=self.project, git_exe=shutil.which("git"), git_timeout=10,
-                              secrets=(), test_assemblies=ALLOWED)
+                              secrets=(), test_assemblies=ALLOWED, test_modes=("editmode", "playmode"))
         runner = ProcessRunner()
 
         def run(argv, label, cwd, **options):
@@ -117,6 +117,26 @@ class LitePlanningTests(unittest.TestCase):
         planning.validate_lite_test_selection({"playmode": [PLAYMODE]}, ALLOWED, "")
         planning.validate_lite_test_selection(
             {"editmode": [{"assembly": "EditorTests", "fixtures": ["Game.EditorTests"]}]}, ALLOWED, "")
+
+    def test_test_first_plan_rejects_an_empty_or_disabled_scope(self):
+        design = {**response(), "test_before_implementation": True}
+        for scopes, modes in (({"editmode": [], "playmode": []}, ("editmode", "playmode")),
+                              (design["test_selection"], ("editmode",))):
+            with self.subTest(scopes=scopes, modes=modes):
+                self.ctx.settings.test_modes = modes
+                self.agent.design_lite.return_value = {
+                    **design, "test_selection": scopes, "manual_reason": "Visual observation",
+                    "manual_validation": "Open the welcome scene and read the greeting.",
+                }
+                with self.assertRaisesRegex(StageError, "before implementation") as caught:
+                    planning.investigate_lite(self.ctx)
+                self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+
+    def test_test_first_plan_requires_an_existing_approved_assembly(self):
+        self.agent.design_lite.return_value = {**response(), "test_before_implementation": True}
+        with self.assertRaisesRegex(StageError, "test assembly directories") as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
 
     def test_scope_rejects_wrong_mode_assembly_and_nonliteral_fixtures(self):
         cases = [

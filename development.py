@@ -30,7 +30,7 @@ from pull_requests import HostedPullRequests
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
-from unity_tdd import assert_test_files_unchanged, prepare_red, required_cases
+from unity_tdd import assert_test_files_unchanged, prepare_red, required_cases, requires_red, uses_lite_red
 from worker_config import (
     FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service, validate_test_selection,
 )
@@ -103,6 +103,8 @@ def validation_reset(task):
 def validate_lite_candidate_tests(ctx, selection):
     flexible = bool(ctx.task.get("flexible_development"))
     planning = ctx.task["planning"]
+    if uses_lite_red(ctx.task) and selection != planning["test_selection"]:
+        raise ValueError("Keep the approved fixture scope for tests run before implementation")
     if flexible and not selection and planning.get("test_selection"):
         raise ValueError("Provide the final test scope for a task planned with automated tests")
     allowed = dict.fromkeys(ctx.settings.test_modes) if flexible else ctx.settings.test_assemblies
@@ -1157,6 +1159,7 @@ class DevelopmentWorker:
     def agent_implementation(self, ctx, diagnostics=None):
         git, task = ctx.workspace.git, ctx.task
         flexible = task.get("flexible_development")
+        lite_red = uses_lite_red(task)
         named = task.get("git_naming_version") == LITE_GIT_NAMING_VERSION
         parent = task_checkout(task)
         git.checkout_is(ctx, task, parent)
@@ -1177,11 +1180,14 @@ class DevelopmentWorker:
                     info["previous_implementation_summary"] = self.redact_git_metadata(previous_summary)[:500]
                 else:
                     info["previous_implementation_paths"] = summary.get("paths", [])
-        require_red = not flexible and task.get("workflow_mode") == "staged-feature" and (
-            not task.get("workflow_id") or task.get("test_selection"))
-        red = prepare_red(ctx, info, self.run_unity_for_revision) if require_red else None
+        require_red = requires_red(task)
+        red = None
+        if lite_red and task["implementation_attempt"]:
+            red = assert_test_files_unchanged(ctx, git.snapshot(ctx, task).tree)
+        elif require_red:
+            red = prepare_red(ctx, info, self.run_unity_for_revision)
         if red:
-            info["verified_red"] = red
+            info["verified_red"] = self.clean_output(red)
         try:
             options = {"superpowers": True} if (
                 task.get("workflow_id") or getattr(ctx.settings, "superpowers_skills", None)
@@ -1200,7 +1206,10 @@ class DevelopmentWorker:
                         "Return null if the change cannot be summarized."
                     )
                 if red:
-                    rules += "\nImplement the verified failing behavior. Preserve the tests prepared for the red step."
+                    rules += ("\nUse the verified assertion and runtime data as evidence. "
+                              "Preserve the tests prepared for the red step.")
+                    if flexible:
+                        rules += " Return null for test_selection to keep the approved fixture scope."
                 result = ctx.workspace.agent.execute(
                     ctx, rules + "\n\n" + json.dumps(info, ensure_ascii=False), **options)
         except StageError as error:
@@ -1223,7 +1232,8 @@ class DevelopmentWorker:
                 raise StageError("plan_evidence_invalid", "Script or assembly changes require a Unity test scope")
         else:
             paths = snapshot.changes
-        if not paths or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree")):
+        if (not paths or (lite_red and snapshot.tree == red["test_tree"])
+                or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree"))):
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
         selection_update = {"test_selection": selection} if flexible and selection is not None else {}
         implementation = {**result, "changed_files": [entry["path"] for entry in snapshot.changes]}
@@ -1239,6 +1249,8 @@ class DevelopmentWorker:
 
     def stage_implement(self, ctx):
         if ctx.task.get("flexible_development"):
+            if uses_lite_red(ctx.task) and not (ctx.task.get("tdd_preparation") or ctx.task.get("tdd_red")):
+                ctx.workspace.git.clean(ctx)
             return self.agent_implementation(ctx)
         red = ctx.task.get("tdd_red")
         if red and ctx.workspace.git.snapshot(ctx, ctx.task).tree != red["test_tree"]:
@@ -1395,11 +1407,10 @@ class DevelopmentWorker:
                 validate_test_selection(selection, ctx.settings.test_assemblies)
         except ValueError as error:
             raise StageError("unsupported", str(error)) from error
-        if staged_feature:
-            if set(selection) - set(ctx.settings.test_modes):
-                raise StageError("unsupported", "An approved Unity test mode is disabled")
-            if selection and not ctx.task.get("flexible_development"):
-                assert_test_files_unchanged(ctx, revision)
+        if staged_feature and set(selection) - set(ctx.settings.test_modes):
+            raise StageError("unsupported", "An approved Unity test mode is disabled")
+        if requires_red(ctx.task):
+            assert_test_files_unchanged(ctx, revision)
         selected_modes = tuple(mode for mode in ctx.settings.test_modes
                                if (not lite and not selection) or mode in (selection or {}))
         skipped_reason = (ctx.task["planning"]["manual_validation"] if lite and not selection

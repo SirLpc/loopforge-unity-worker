@@ -91,7 +91,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, env))
         self.enterContext(patch("unity_executor.unity_product_version", return_value="2022.3.62f3"))
         settings = replace(Settings.load(), expected_remote_identity=identity, workflow_approval_key=self.key,
-                           ocr_exe=sys.executable)
+                           ocr_exe=sys.executable, test_assemblies={"playmode": ("PlayTests",)})
         slot = SlotSettings("slot", "game", True, settings)
         pool = PoolSettings("game", identity, (slot,), direct_merge=True)
         self.agent = VisualAgent()
@@ -138,6 +138,71 @@ class LiteWorkflowTests(unittest.TestCase):
         if round_number is not None:
             expected.append(f"Implementation-Round: {round_number}")
         self.assertEqual(message, expected)
+
+    def test_lite_can_reproduce_a_playmode_failure_and_keep_the_verified_case_during_rework(self):
+        tests = self.project / "Assets/TddTests"
+        tests.mkdir(parents=True)
+        (tests / "PlayTests.asmdef").write_text('{"name":"PlayTests","optionalUnityReferences":["TestAssemblies"]}')
+        (tests / "PlayTests.asmdef.meta").write_text("guid: " + "a" * 32 + "\n")
+        tests.with_suffix(".meta").write_text("guid: " + "b" * 32 + "\n")
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Declare the PlayMode test assembly")
+        git(self.project, "push", "origin", "main")
+        scope = {"assembly": "PlayTests", "fixtures": ["Game.UnitTests"]}
+        case = "Game.UnitTests.Runs"
+        selection = {"playmode": [scope]}
+        design = {**self.agent.design_lite(None, None), "test_before_implementation": True,
+                  "test_selection": {"editmode": [], **selection}}
+
+        def write_reproduction(ctx, prompt):
+            self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
+            (tests / "GreetingTest.cs").write_text("new artwork greeting\n")
+            (tests / "GreetingTest.cs.meta").write_text("guid: " + "c" * 32 + "\n")
+            return {"success": True, "cases": [{"mode": "playmode", "assembly": "PlayTests",
+                    "fixture": "Game.UnitTests", "name": case, "expected_message": "Expected updated greeting"}]}
+
+        implement = self.agent.execute
+
+        def implement_after_red(ctx, prompt, **options):
+            self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
+            evidence = json.loads(prompt.rsplit("\n\n", 1)[1])["verified_red"]["runs"][0]
+            self.assertEqual(evidence["expected_failures"], [case])
+            self.assertEqual(evidence["failed_tests"][0]["message"], "Expected updated greeting")
+            return implement(ctx, prompt, **options)
+
+        self.task_id = self.create().json()["task_id"]
+        self.stage("prepare")
+        with patch.object(self.agent, "design_lite", return_value=design):
+            self.stage("plan", feedback="")
+        planned = self.task()
+        self.assertTrue(planned["planning"]["test_before_implementation"])
+        self.stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
+                   plan_digest=planned["planning"]["plan_digest"])
+
+        with patch.object(self.agent, "prepare_tdd_tests", create=True, side_effect=write_reproduction) as prepare, \
+             patch.object(self.agent, "execute", side_effect=implement_after_red):
+            job = self.stage("run")
+        prepare.assert_called_once()
+        checked = self.task()
+        self.assertEqual(checked["test_selection"], selection)
+        red = checked["tdd_red"]["runs"][0]
+        green = checked["test_report"]["playmode"]["runs"][0]
+        self.assertEqual((red["failed"], green["passed"]), (1, 1))
+        self.assertEqual(red["scope"], green["scope"])
+        self.assertEqual(checked["verification"]["test_job_id"], job["job_id"])
+
+        def rework_implementation(ctx, prompt, **options):
+            (self.project / "follow-up.txt").write_text("Address the review without changing the behavior.\n")
+            return {"success": True, "summary": "Addressed feedback"}
+
+        review = self.stage("review", expected="failed")
+        with patch.object(self.agent, "execute", side_effect=rework_implementation):
+            self.stage("rework", after_job=review["job_id"], workflow_run_id="run-lite", implementation_attempt=1,
+                       feedback="Address the review without changing the behavior")
+        self.stage("run")
+        reworked = self.task()
+        self.assertEqual(reworked["tdd_red"], checked["tdd_red"])
+        self.assertEqual(reworked["test_report"]["playmode"]["runs"][0]["passed"], 1)
 
     def test_development_and_rework_can_change_test_assemblies_and_verify_the_final_scope(self):
         (self.project / "retired.txt").write_text("Original source notes\n")

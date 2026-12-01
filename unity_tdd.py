@@ -11,7 +11,8 @@ from unity_executor import fixture_pattern
 TEST_AUTHORING_RULES = """Prepare the RED step of the approved Unity change. Write only tests and their assets
 in the approved test assembly directories. Leave production code untouched. Use the actual production
 behavior in a named test and return its complete NUnit name and a distinctive assertion message.
-The Worker will run it before implementation. Use a null expected_message for additional passing
+Include the runtime observations needed for diagnosis in the assertion message. The Worker will
+run it before implementation. Use a null expected_message for additional passing
 regression tests. For a coverage-only rework, declare the new cases with null messages and preserve
 existing test files. Leave assembly definition and reference files intact."""
 
@@ -22,8 +23,20 @@ def in_test_directories(path, proof):
     return owner in proof["test_directories"]
 
 
-def required_cases(task, mode, scope):
+def uses_lite_red(task):
+    return bool(task.get("flexible_development") and (task.get("planning") or {}).get("test_before_implementation"))
+
+
+def requires_red(task):
+    if task.get("workflow_mode") != "staged-feature":
+        return False
     if task.get("flexible_development"):
+        return uses_lite_red(task)
+    return not task.get("workflow_id") or bool(task.get("test_selection"))
+
+
+def required_cases(task, mode, scope):
+    if not requires_red(task):
         return None
     return [case["name"] for case in task["tdd_red"]["cases"] if case["mode"] == mode
             and case["assembly"] == scope["assembly"] and case["fixture"] in scope["fixtures"]]
@@ -31,7 +44,9 @@ def required_cases(task, mode, scope):
 
 def assert_test_files_unchanged(ctx, tree):
     proof = ctx.task.get("tdd_red") or {}
-    if proof.get("implementation_attempt") != ctx.task["implementation_attempt"] or not proof.get("runs"):
+    # Lite review rework keeps the original reproduction and verifies it on each candidate.
+    proof_attempt = 0 if uses_lite_red(ctx.task) else ctx.task["implementation_attempt"]
+    if proof.get("implementation_attempt") != proof_attempt or not proof.get("runs"):
         raise StageError("tdd_red_failed", "This implementation has no verified Unity red step")
     paths = ctx.workspace.git.paths_between(ctx, proof["test_tree"], tree)
     if proof.get("coverage_only") and paths:

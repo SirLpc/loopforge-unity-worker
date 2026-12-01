@@ -18,6 +18,7 @@ from planning import (
     CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, ClarificationResult, LitePlanResult, PlanResult, TestModes,
 )
 from process_runner import StageError
+from unity_tdd import requires_red
 from worker_config import system_env
 
 
@@ -396,7 +397,7 @@ class CodexExecutor:
     def development_prompt(self, ctx, prompt, *, required=False):
         task = getattr(ctx, "task", {})
         lite = bool(task.get("workflow_id"))
-        flexible = task.get("flexible_development")
+        flexible = task.get("flexible_development") and not requires_red(task)
         root = getattr(self.cfg, "superpowers_skills", None)
         ponytail = getattr(self.cfg, "ponytail_skill", None)
         if lite or required:

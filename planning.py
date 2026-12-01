@@ -69,9 +69,17 @@ class LitePlanResult(PlanModel):
     acceptance_criteria: list[ClarificationItem] = Field(max_length=20)
     source_evidence: list[Citation] = Field(max_length=12)
     test_selection: TestModes
+    test_before_implementation: bool
     manual_validation: str = Field(max_length=4000)
     manual_reason: str = Field(max_length=2000)
     questions: list[ClarificationItem] = Field(max_length=20)
+
+    @model_validator(mode="before")
+    @classmethod
+    def allow_missing_test_order(cls, value):
+        if isinstance(value, dict) and "test_before_implementation" not in value:
+            return {**value, "test_before_implementation": False}
+        return value
 
 
 CLARIFICATION_RULES = """Clarify this Unity requirement using the assigned read-only checkout.
@@ -111,9 +119,13 @@ without requesting approval, delegating work, writing files, running Unity or pr
 making Git changes. Follow these session rules when a skill describes an interactive workflow.
 Return the design and implementation plan as two complete Markdown strings.
 Document the goal, scope, justified assumptions, and observable acceptance criteria in the design.
-Provide actionable steps, likely paths and verification in the plan. Include red/green testing
-for changes to testable behavior. Cite existing repo-relative files using a 1-based line number
-and the whole nonblank trimmed line at that position, from the prepared checkout.
+Provide actionable steps, likely paths and verification in the plan. Cite existing repo-relative
+files using a 1-based line number and the whole nonblank trimmed line from the prepared checkout.
+Set test_before_implementation to true when the repair depends on reproducing the current behavior
+in a focused Unity test, for example to capture the first incorrect animation frame. Describe what
+the failing assertion should observe and which runtime values it should report. Select fixtures in
+existing configured test assemblies. The Worker will run the reproduction before production edits
+and require the same cases to pass afterward. For other plans set test_before_implementation to false.
 Choose only configured test assemblies and literal fully qualified fixture classes. Each mode is
 a list of assembly/fixtures objects, with an empty list to omit that mode. Either mode can be selected
 on its own. For an asset or visual change without a suitable automated fixture, both modes may be
@@ -122,8 +134,9 @@ reproducible acceptance checks after import and compile. Otherwise these can be 
 Reflect the selected validation in the plan.
 The Worker will run verification, write the Markdown files and manage Git.
 Return questions only for missing critical input that prevents an actionable plan after considering
-the source, baseline and feedback. In that case keep the other fields empty, including both mode
-lists. For a complete plan use an empty questions list."""
+the source, baseline and feedback. If a targeted test cannot collect the runtime evidence needed
+to plan a repair, ask for the missing reproduction evidence. For questions set test_before_implementation
+to false and keep the other fields empty, including both mode lists. For a complete plan use an empty questions list."""
 
 
 def selection(value):
@@ -278,11 +291,21 @@ def investigate_lite(ctx):
         if not all((value.requirement_summary, value.spec, value.plan, value.acceptance_criteria, value.source_evidence)):
             raise ValueError("The design lacks required documents, acceptance criteria or source evidence")
         final_scopes = selection(value.test_selection)
+        if value.test_before_implementation and (not final_scopes or final_scopes.keys() - ctx.settings.test_modes):
+            raise StageError("plan_evidence_invalid", "Unity tests before implementation require an enabled fixture scope")
         validate_lite_test_selection(final_scopes, allowed, value.manual_validation)
         if not final_scopes and not value.manual_reason:
             raise ValueError("A compile-only plan requires a reason for the manual scope")
     except ValueError as error:
         raise StageError("plan_evidence_invalid", "Planning output lacks valid documents, source evidence or test scopes") from error
     check_citations(ctx, value.source_evidence, commit=commit)
+    if value.test_before_implementation:
+        assemblies = {scope["assembly"] for scopes in final_scopes.values() for scope in scopes}
+        try:
+            ctx.workspace.git.test_directories(ctx, commit, assemblies)
+        except StageError as error:
+            if error.kind != "tdd_scope_invalid":
+                raise
+            raise StageError("plan_evidence_invalid", str(error)) from error
     result = value.model_dump(exclude={"questions"})
     return {**result, "test_selection": final_scopes, "baseline": baseline, **evidence}
