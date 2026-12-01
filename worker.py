@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from artifacts import artifact_bytes, log_page, safe_child, task_directory
 from development import DevelopmentWorker, RequestConflict, SlotNotFound, TaskNotFound
+from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError, reserve_project
 from pull_requests import HostedPullRequests
 from worker_config import REMOTE_PATTERN, Settings, legacy_service, load_service_settings
@@ -81,13 +82,15 @@ class PlanningTaskRequest(OperationRequest):
             raise ValueError("Staged feature tasks require a LoopForge project ID")
         if self.delivery_mode and not self.publish_checkpoints:
             raise ValueError("Direct merge requires tested commit checkpoints")
-        if self.publish_checkpoints and (self.workflow_mode != "staged-feature" or self.planning_profile != "feature"):
-            raise ValueError("Checkpoint publication requires a staged feature task")
         if self.workflow_id is not None and (
-            self.workflow_mode != "staged-feature" or self.workflow_id != f"{self.workflow_project_id}-feature-lite"
-            or self.delivery_mode != "direct-merge"
+            self.workflow_mode != "staged-feature" or self.delivery_mode != "direct-merge"
+            or lite_planning_profile(self.workflow_project_id, self.workflow_id) != self.planning_profile
         ):
-            raise ValueError("The lite workflow requires its project and direct-merge checkpoints")
+            raise ValueError("The lite workflow requires its project, planning profile and direct-merge checkpoints")
+        if self.publish_checkpoints and (
+            self.workflow_mode != "staged-feature" or (self.workflow_id is None and self.planning_profile != "feature")
+        ):
+            raise ValueError("Checkpoint publication requires an installed staged workflow")
         return self
 
 

@@ -102,7 +102,11 @@ class FeatureStage:
         self.direct = context.get("delivery_mode") == "direct-merge"
         require(context.get("delivery_mode") in (None, "direct-merge") and
                 self.node != ("mr" if self.direct else "merge"), "Signed context has a different delivery mode")
-        self.lite = context["workflow_id"] == context["workflow_project_id"] + "-feature-lite"
+        profile = api.lite_planning_profile(context["workflow_project_id"], context["workflow_id"])
+        self.lite = profile is not None
+        require(self.lite or context["workflow_id"] == context["workflow_project_id"] + "-feature",
+                "Unknown staged workflow")
+        self.profile = profile or "feature"
         require(not self.lite or self.direct, "Lite delivery requires direct merge")
         self.attempt = context["node_attempt"]
         self.ref = context.get("upstream")
@@ -115,7 +119,7 @@ class FeatureStage:
                     "Upstream evidence belongs to a different workflow or pool")
             task_id = self.source["task_id"]
         else:
-            payload = {"workflow_mode": "staged-feature", "planning_profile": "feature", "pool_id": args.pool,
+            payload = {"workflow_mode": "staged-feature", "planning_profile": self.profile, "pool_id": args.pool,
                        "publish_checkpoints": True,
                        "workflow_project_id": context["workflow_project_id"], "workflow_run_id": context["workflow_run_id"],
                        "requirement": context["requirement"],
@@ -138,7 +142,7 @@ class FeatureStage:
     def check_task(self):
         t = self.task
         require(t.get("task_id") == self.task_id and t.get("workflow_mode") == "staged-feature"
-                and t.get("planning_profile") == "feature" and t.get("pool_id") == self.args.pool
+                and t.get("planning_profile") == self.profile and t.get("pool_id") == self.args.pool
                 and t.get("delivery_mode") == self.ctx.get("delivery_mode")
                 and (not self.direct or t.get("publish_checkpoints") is True)
                 and (not self.lite or t.get("workflow_id") == self.ctx["workflow_id"])
@@ -526,7 +530,7 @@ def feature_main(argv):
     signal.signal(signal.SIGTERM, interrupt)
     try:
         context = api.planning_context(args.action)
-        lite = context["workflow_id"] == context["workflow_project_id"] + "-feature-lite"
+        lite = api.lite_planning_profile(context["workflow_project_id"], context["workflow_id"]) is not None
         client = api.Client(os.environ.get("UNITY_WORKER_URL", ""), os.environ.get("UNITY_WORKER_TOKEN", ""),
                             reconnect_seconds=90 if lite else 0)
         return FeatureStage(client, args, context).run()

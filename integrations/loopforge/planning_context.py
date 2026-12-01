@@ -20,6 +20,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import UUID, NAMESPACE_URL, uuid5
 
 from git_naming import legacy_task_branch, valid_task_branch
+from integrations.loopforge.worker_client import lite_planning_profile
 
 
 PLANNING_PROFILES = ("feature", "ui", "issue-fix")
@@ -241,7 +242,7 @@ def feature_order(wf, project_id):
     kinds = [(n.get("id"), n.get("type")) for n in wf.get("nodes", [])]
     edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
     delivery_node = "merge" if ("merge", "script") in kinds else "mr"
-    if wf.get("id") == project_id + "-feature-lite":
+    if lite_planning_profile(project_id, wf.get("id")) is not None:
         order = ("prepare", "design", "implement", "review", "accept", "merge")
         gate = next((n for n in wf["nodes"] if n.get("id") == "accept"), {})
         if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT or gate.get("rejectTo") != "implement":

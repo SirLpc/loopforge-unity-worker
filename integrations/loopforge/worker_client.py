@@ -18,6 +18,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 
+BUG_LITE_SUFFIX = "issue-fix-lite"
+
+
+def lite_planning_profile(project_id: str | None, workflow_id: str | None) -> str | None:
+    if project_id and workflow_id == f"{project_id}-feature-lite":
+        return "feature"
+    if project_id and workflow_id == f"{project_id}-{BUG_LITE_SUFFIX}":
+        return "issue-fix"
+    return None
+
+
 class ClientError(Exception):
     pass
 

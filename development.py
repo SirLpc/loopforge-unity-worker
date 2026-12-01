@@ -24,6 +24,7 @@ from git_naming import (
 )
 from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
+from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import ProcessRunner, StageError
 from planning import assert_baseline, clarify_requirements, investigate, investigate_lite, validate_lite_test_selection
 from pull_requests import HostedPullRequests
@@ -635,8 +636,10 @@ class DevelopmentWorker:
         raise RequestConflict(f"Operation is unavailable at {status}/{stage}")
 
     def workflow_delivery_action(self, db, task, claims):
-        if task.get("workflow_mode") != "staged-feature" or task.get("planning_profile") != "feature":
-            raise RequestConflict("Workflow delivery requires a staged feature")
+        workflow_id = task.get("workflow_id")
+        profile = lite_planning_profile(task.get("workflow_project_id"), workflow_id) if workflow_id else "feature"
+        if task.get("workflow_mode") != "staged-feature" or not profile or task.get("planning_profile") != profile:
+            raise RequestConflict("Delivery requires a matching staged workflow and planning profile")
         verification = task.get("verification") or {}
         expected = {
             "project_id": task["workflow_project_id"],

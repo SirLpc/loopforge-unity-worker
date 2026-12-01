@@ -422,7 +422,10 @@ class FeatureScriptTests(unittest.TestCase):
     def test_lite_merge_reconnects_after_release_with_separate_receipts(self):
         self.check_merge_and_release(lite=True)
 
-    def check_merge_and_release(self, lite):
+    def test_bug_lite_script_uses_lite_resume_and_profile(self):
+        self.check_merge_and_release(lite=True, bug=True)
+
+    def check_merge_and_release(self, lite, *, bug=False):
         import hashlib
         import json
         from contextlib import chdir, redirect_stderr
@@ -467,7 +470,8 @@ class FeatureScriptTests(unittest.TestCase):
                    "stage_result": {"released": True}}
         if lite:
             for bound in (source, task, ctx, claims):
-                bound["workflow_id"] = "garden-feature-lite"
+                bound["workflow_id"] = "garden-issue-fix-lite" if bug else "garden-feature-lite"
+            task["planning_profile"] = "issue-fix" if bug else "feature"
             task.update(test_selection={}, planning={"manual_validation": "Inspect the preview in the editor.", "test_selection": {}})
             receipt["verification"]["runs"] = []
         ids, posts = {}, []
@@ -498,7 +502,8 @@ class FeatureScriptTests(unittest.TestCase):
             return job
 
         with (test_directory() as root, chdir(root), patch.object(worker_client, "planning_context", return_value=ctx),
-              patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request))):
+              patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request)) as client,
+              patch.object(worker_client, "wait_job", wraps=worker_client.wait_job) as waiter):
             inputs = Path(".agentflow/inputs")
             inputs.mkdir(parents=True)
             def mount(name, identifier, record):
@@ -540,6 +545,8 @@ class FeatureScriptTests(unittest.TestCase):
                 self.assertEqual((record["merge_job_id"], record["release_job_id"]), (merge_id, release_id))
                 self.assertEqual((record["delivery"], record["release"]["released"]), (receipt, True))
                 self.assertEqual(posts, ["workflow-deliver", "release"])
+                self.assertEqual(client.call_args.kwargs["reconnect_seconds"], 90)
+                self.assertTrue(waiter.call_args.kwargs["detach_on_timeout"])
                 return
             for where, change in [(merge, {"action": "pr"}), (merge, {"stage_result": {}}),
                                   (receipt, {"target_branch": "foreign"}), (receipt, {"source_sha": "9" * 40}),

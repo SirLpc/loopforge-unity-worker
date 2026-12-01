@@ -218,10 +218,10 @@ class FeatureContextTests(unittest.TestCase):
             self.set_feature_evidence(node, verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
                                                           "implementation_attempt": 1, "checkout": checkout})
 
-    def use_lite_snapshot(self):
+    def use_lite_snapshot(self, suffix="feature-lite"):
         import hashlib
         wf, nodes = self.run["workflowSnapshot"], self.run["nodes"]
-        wf["id"] = self.run["workflowId"] = PROJECT + "-feature-lite"
+        wf["id"] = self.run["workflowId"] = PROJECT + "-" + suffix
         order = ("prepare", "design", "implement", "review", "accept", "merge")
         wf["nodes"] = [{"id": n, "type": "script"} for n in order]
         wf["nodes"][4].update(type="approval", taskPrompt=self.relay.DIRECT_MERGE_CONSENT, rejectTo="implement")
@@ -247,6 +247,21 @@ class FeatureContextTests(unittest.TestCase):
             self.bodies[meta["id"]] = raw
             documents[name] = {"path": "docs/superpowers/" + name + "s/task.md", "sha256": meta["sha256"]}
         self.set_feature_evidence("design", documents=documents)
+
+    def test_bug_lite_context_accepts_only_its_project_and_frozen_graph(self):
+        from workflow_approval import verify_approval
+
+        self.use_lite_snapshot("issue-fix-lite")
+        claims = verify_approval(self.context()["approval"], self.key, 1001)
+        self.assertEqual(claims["workflow_id"], PROJECT + "-issue-fix-lite")
+        workflow = self.run["workflowSnapshot"]
+        with patch.dict(workflow["nodes"][4], rejectTo="prepare"), self.assertRaises(ContextError):
+            self.context()
+        with patch.dict(workflow, projectId="another-project"), self.assertRaises(ContextError):
+            self.context()
+        self.set_feature_evidence("implement", workflow_id=PROJECT + "-feature-lite")
+        with self.assertRaises(ContextError):
+            self.context()
 
     def test_lite_approval_requires_the_matching_six_node_graph_and_archived_documents(self):
         from workflow_approval import verify_approval

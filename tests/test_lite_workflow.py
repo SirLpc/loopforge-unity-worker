@@ -764,5 +764,21 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", "main^2"), last_rework)
         self.assert_commit_subject(self.remote, "main", "合入：更新问候语美术说明")
 
+    def test_bug_lite_worker_admission_binds_profile_to_workflow(self):
+        valid = {"workflow_id": "game-issue-fix-lite", "planning_profile": "issue-fix"}
+        for invalid in (
+            {"planning_profile": "feature"}, {"workflow_id": WORKFLOW},
+            {"workflow_id": "other-issue-fix-lite"}, {"workflow_id": "game-issue-fix-lite-extra"},
+            {"publish_checkpoints": None}, {"delivery_mode": None},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.create(**{**valid, **invalid}).status_code, 422)
+        response = self.create(**valid)
+        self.assertEqual(response.status_code, 202, response.text)
+        task = self.client.get("/api/v1/tasks/" + response.json()["task_id"]).json()
+        self.assertEqual((task["workflow_id"], task["planning_profile"]),
+                         ("game-issue-fix-lite", "issue-fix"))
+        self.assertTrue(task["flexible_development"])
+
     def test_workflow_id_cannot_target_a_different_project(self):
         self.assertEqual(self.create(workflow_id="other-feature-lite").status_code, 422)
