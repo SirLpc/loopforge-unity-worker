@@ -10,6 +10,7 @@ import signal
 import socket
 import sys
 import time
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -25,36 +26,91 @@ class Interrupted(ClientError):
     pass
 
 
+class PollTimeout(ClientError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 class Client:
-    def __init__(self, url, token):
+    def __init__(self, url, token, *, reconnect_seconds=0):
         parsed = urlsplit(url)
         if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment or not token):
             raise ClientError("Set a Worker HTTP(S) URL and token using the environment")
+        if not 0 <= reconnect_seconds < float("inf"):
+            raise ClientError("Set a finite non-negative Worker reconnect window")
         self.url, self.token = url.rstrip("/"), token
+        self.reconnect_seconds = reconnect_seconds
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def request(self, path, payload=None):
+        route = path.split("?", 1)[0]
+        # Log pages can wait for the next poll when the Worker is unavailable.
+        log_read = payload is None and route.endswith("/logs")
+        bound = self.reconnect_seconds > 0 and _request_bound(route, payload)
+        timeout = 3 if log_read and self.reconnect_seconds else 15
+        deadline = None
+        if self.reconnect_seconds and not log_read and (payload is None or bound):
+            deadline = time.monotonic() + self.reconnect_seconds
+            timeout = min(timeout, self.reconnect_seconds)
+        attempt_limit = 1 if self.reconnect_seconds else 3
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         request = Request(self.url + path, data=body, headers={
             "Authorization": "Bearer " + self.token, "Accept": "application/json", "Content-Type": "application/json",
         })
-        for attempt in range(3):
+        attempt = 0
+        while True:
             try:
-                with self.opener.open(request, timeout=15) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return json.load(response)
             except HTTPError as error:
-                if error.code not in (502, 503, 504) or attempt == 2:
-                    raise ClientError(f"Worker {path.split('?')[0]} returned HTTP {error.code}") from None
-            except (URLError, OSError) as error:
-                if attempt == 2:
-                    raise ClientError("Worker connection failed. Check the saved task/job before retrying.") from error
-            time.sleep(1 + attempt)
+                with error:
+                    retryable = error.code in (502, 503, 504) or (bound and error.code == 409 and _worker_stopping(error))
+                failure = ClientError(f"Worker {route} returned HTTP {error.code}")
+                cause = None
+                if not retryable:
+                    raise failure from None
+            except (URLError, OSError, IncompleteRead) as error:
+                failure = ClientError("Worker connection failed. Check the saved task/job before retrying.")
+                cause = error
+                if isinstance(error, IncompleteRead) and deadline is None:
+                    raise failure from cause
+            attempt += 1
+            if deadline is None:
+                if attempt == attempt_limit:
+                    raise failure from cause
+                time.sleep(attempt)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(attempt, 3, remaining))
+            timeout = min(15, deadline - time.monotonic())
+            if timeout <= 0:
+                raise failure from cause
+
+
+def _request_bound(route, payload):
+    if route not in {"/api/v1/tasks", "/api/v1/planning-tasks"} and not route.startswith("/api/v1/tasks/"):
+        return False
+    request_id = payload.get("request_id") if isinstance(payload, dict) else None
+    if not isinstance(request_id, str):
+        return False
+    try:
+        UUID(request_id)
+    except ValueError:
+        return False
+    return True
+
+
+def _worker_stopping(response):
+    try:
+        return json.loads(response.read(1024)) == {"detail": "Worker is shutting down"}
+    except (OSError, HTTPException, ValueError):
+        return False
 
 
 def operation_id(scope, action, attempt):
@@ -258,7 +314,7 @@ def check_delivery(task, previous):
         raise ClientError("The upstream artifact references a different revision")
 
 
-def wait_job(client, task_path, job_id, wait_seconds, follow, *, queue_wait_seconds=None):
+def wait_job(client, task_path, job_id, wait_seconds, follow, *, queue_wait_seconds=None, detach_on_timeout=False):
     queue_deadline = time.monotonic() + (queue_wait_seconds or wait_seconds) + 3
     execution_deadline = None
     seen = {}
@@ -278,10 +334,20 @@ def wait_job(client, task_path, job_id, wait_seconds, follow, *, queue_wait_seco
                 if artifact["kind"] == "log" and artifact["job_id"] == job_id:
                     name = artifact["name"]
                     query = urlencode({"name": name, "offset": seen.get(name, 0)})
-                    page = client.request(task_path + "/logs?" + query)
-                    if page["text"]:
-                        print(page["text"], end="", flush=True)
-                    seen[name] = page["next_offset"]
+                    try:
+                        page = client.request(task_path + "/logs?" + query)
+                    except Interrupted:
+                        raise
+                    except (ClientError, OSError, ValueError):
+                        continue
+                    if not isinstance(page, dict):
+                        continue
+                    text, offset = page.get("text"), page.get("next_offset")
+                    if not isinstance(text, str) or type(offset) is not int or offset < 0:
+                        continue
+                    if text:
+                        print(text, end="", flush=True)
+                    seen[name] = offset
         if status not in {"queued", "running"}:
             return task, job
         current = time.monotonic()
@@ -289,6 +355,8 @@ def wait_job(client, task_path, job_id, wait_seconds, follow, *, queue_wait_seco
             execution_deadline = current + wait_seconds
         remaining = (execution_deadline if status == "running" else queue_deadline) - current
         if remaining <= 0:
+            if detach_on_timeout:
+                raise PollTimeout(f"Polling timed out for Worker job {job_id}. Retry the stage to reattach.")
             raise Interrupted(f"Polling timed out for Worker job {job_id}")
         time.sleep(min(3, remaining))
 

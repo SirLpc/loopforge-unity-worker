@@ -293,8 +293,13 @@ class UnityExecutor:
             preserve_settings = (self.git_workspace.preserve_splash_setting()
                                  if self.git_workspace and mode != "startup_smoke" else nullcontext())
             with preserve_settings:
-                process = ctx.run(argv, mode, timeout=cfg.unity_timeout, env=system_env(), publish=True)
-                # ProcessRunner returns only after verifying that its process tree has stopped.
+                try:
+                    process = ctx.run(argv, mode, timeout=cfg.unity_timeout, env=system_env(), publish=True)
+                except StageError as error:
+                    # ProcessRunner reports recovery_required if it cannot verify the timed-out tree stopped.
+                    if error.kind == "timeout":
+                        clear_exited_batch_lock(cfg.project)
+                    raise
                 clear_exited_batch_lock(cfg.project)
         if mode == "startup_smoke":
             if process.exit_code:

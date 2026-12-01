@@ -51,7 +51,7 @@ class LiteGitTests(unittest.TestCase):
         return {"task_id": self.task_id, **self.workspace.prepare(self.ctx, self.branch, **options)}
 
     def repair(self, commit):
-        return self.workspace.repair_baseline_asset_meta(self.ctx, commit)
+        return self.workspace.repair_baseline_asset_meta(self.ctx, commit).restored
 
     def start_compile_only_rework(self):
         task = self.prepare(repair_baseline=True)
@@ -311,6 +311,51 @@ class LiteGitTests(unittest.TestCase):
 
         self.assertEqual(error.exception.kind, "baseline_asset_metadata")
         self.assertFalse((self.project / "Assets/Icon.png.meta").exists())
+
+    def test_does_not_generate_a_guid_for_new_art_in_a_mixed_commit(self):
+        self.write("Assets/New.png", b"new art")
+        self.seed_asset("Assets/Scene.prefab", blob=b"guid: " + ORIGINAL_GUID.encode())
+        commit = self.commit_main("Add an icon along with a serialized prefab")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.workspace.repair_baseline_asset_meta(self.ctx, commit, allow_import=True)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertFalse((self.project / "Assets/New.png.meta").exists())
+
+    def test_does_not_generate_a_guid_if_a_merged_branch_had_metadata(self):
+        git(self.project, "switch", "-c", "art-topic")
+        self.seed_asset()
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Import art with its original metadata")
+        git(self.project, "rm", "Assets/Icon.png.meta")
+        git(self.project, "commit", "-m", "Remove metadata from the topic")
+        git(self.project, "switch", "main")
+        git(self.project, "merge", "--no-ff", "--no-edit", "art-topic")
+        git(self.project, "push", "origin", "main")
+        base = git(self.project, "rev-parse", "HEAD")
+        self.prepare(repair_baseline=True)
+
+        with self.assertRaises(StageError) as error:
+            self.workspace.repair_baseline_asset_meta(self.ctx, base, allow_import=True)
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+
+    def test_does_not_accept_a_generated_guid_already_owned_by_another_asset(self):
+        self.seed_asset()
+        self.commit_main("Import original art")
+        self.write("Assets/New.png", b"new art")
+        base = self.commit_main("Add an icon without metadata")
+        task = self.prepare(repair_baseline=True)
+        self.write("Assets/New.png.meta", metadata(ORIGINAL_GUID))
+        snapshot = self.workspace.snapshot(self.ctx, task)
+
+        with self.assertRaises(StageError) as error:
+            self.workspace.check_imported_asset_meta(self.ctx, base, snapshot.tree, ["Assets/New.png.meta"])
+
+        self.assertEqual(error.exception.kind, "baseline_asset_metadata")
+        self.assertIn("Assets/Icon.png.meta", str(error.exception))
 
     def test_blocks_multiple_history_guids_for_the_same_asset(self):
         self.seed_asset()

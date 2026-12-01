@@ -6,6 +6,118 @@ from pathlib import Path
 from uuid import uuid4
 
 
+class WorkerRequestTests(unittest.TestCase):
+    def test_reconnects_during_worker_restart_with_the_same_operation(self):
+        import json
+        from http.client import IncompleteRead, RemoteDisconnected
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.error import HTTPError, URLError
+        from integrations.loopforge import worker_client
+
+        url = "http://worker.example"
+        path = f"/api/v1/tasks/{uuid4()}/prepare?after_job={uuid4()}"
+        payload = {"request_id": str(uuid4()), "queue_wait_seconds": 60}
+        receipt = {"job_id": str(uuid4()), "action": "prepare", "status": "queued"}
+        results = iter([
+            RemoteDisconnected(), URLError(ConnectionRefusedError()), IncompleteRead(b"{"),
+            HTTPError(url + path, 409, "Conflict", {}, BytesIO(b'{"detail":"Worker is shutting down"}')),
+            BytesIO(json.dumps(receipt).encode()),
+        ])
+        requests = []
+        clock = [0]
+
+        def open_request(request, timeout):
+            requests.append((request.full_url, request.get_method(), json.loads(request.data)))
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        client = worker_client.Client(url, "test-token", reconnect_seconds=20)
+        with (patch.object(client.opener, "open", open_request),
+              patch.object(worker_client.time, "monotonic", lambda: clock[0]),
+              patch.object(worker_client.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))):
+            self.assertEqual(client.request(path, payload), receipt)
+        self.assertEqual(requests, [(url + path, "POST", payload)] * 5)
+
+    def test_reconnect_window_bounds_read_retries_and_socket_timeout(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from integrations.loopforge import worker_client
+
+        clock = [0]
+        attempts = []
+
+        def unavailable(request, timeout):
+            attempts.append((clock[0], timeout))
+            raise HTTPError(request.full_url, 503, "Service Unavailable", {}, BytesIO())
+
+        client = worker_client.Client("http://worker.example", "test-token", reconnect_seconds=5)
+        with (patch.object(client.opener, "open", unavailable),
+              patch.object(worker_client.time, "monotonic", lambda: clock[0]),
+              patch.object(worker_client.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+              self.assertRaisesRegex(worker_client.ClientError, "HTTP 503")):
+            client.request(f"/api/v1/jobs/{uuid4()}")
+        self.assertEqual(attempts, [(0, 5), (1, 4), (3, 2)])
+        self.assertEqual(clock[0], 5)
+
+    def test_reconnect_does_not_retry_credentials_or_operation_conflicts(self):
+        import json
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from integrations.loopforge import worker_client
+
+        url = "http://worker.example"
+        path = f"/api/v1/tasks/{uuid4()}/prepare"
+        client = worker_client.Client(url, "test-token", reconnect_seconds=20)
+        for code, detail in ((401, "Unauthorized"), (403, "Invalid or expired workflow approval"),
+                             (409, "The task already has an active job"), (409, "Worker is shutting down?")):
+            response = HTTPError(url + path, code, detail, {}, BytesIO(json.dumps({"detail": detail}).encode()))
+            with (self.subTest(code=code, detail=detail), patch.object(client.opener, "open", side_effect=response) as send,
+                  self.assertRaisesRegex(worker_client.ClientError, f"HTTP {code}")):
+                client.request(path, {"request_id": str(uuid4())})
+            send.assert_called_once()
+
+    def test_opt_in_reconnect_does_not_replay_an_unbound_post(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+        from integrations.loopforge import worker_client
+
+        client = worker_client.Client("http://worker.example", "test-token", reconnect_seconds=20)
+        for path, payload in (("/api/v1/planning-tasks", {}), ("/api/v1/planning-tasks", {"request_id": "not-a-uuid"}),
+                              ("/api/v1/storage/slots/main/clean", {"request_id": str(uuid4())})):
+            with (self.subTest(path=path, payload=payload),
+                  patch.object(client.opener, "open", side_effect=URLError(ConnectionRefusedError())) as send,
+                  self.assertRaises(worker_client.ClientError)):
+                client.request(path, payload)
+            send.assert_called_once()
+
+    def test_default_client_keeps_three_connection_attempts(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+        from integrations.loopforge import worker_client
+
+        client = worker_client.Client("http://worker.example", "test-token")
+        with (patch.object(client.opener, "open", side_effect=URLError(ConnectionRefusedError())) as send,
+              patch.object(worker_client.time, "sleep"), self.assertRaises(worker_client.ClientError)):
+            client.request("/health")
+        self.assertEqual(send.call_count, 3)
+
+    def test_legacy_unbound_post_is_not_replayed_after_a_truncated_receipt(self):
+        from http.client import IncompleteRead
+        from unittest.mock import patch
+        from integrations.loopforge import worker_client
+
+        client = worker_client.Client("http://worker.example", "test-token")
+        with (patch.object(client.opener, "open", side_effect=IncompleteRead(b"{")) as send,
+              patch.object(worker_client.time, "sleep"), self.assertRaises(worker_client.ClientError)):
+            client.request("/api/v1/storage/slots/main/clean", {"confirmed": True, "cache": "Temp"})
+        send.assert_called_once()
+
+
 class ScriptTests(unittest.TestCase):
     def test_signed_local_context_rejects_stale_or_foreign_container_records(self):
         import hashlib
@@ -166,6 +278,86 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(actual_task, task)
         self.assertEqual(actual_job["status"], "succeeded")
         self.assertEqual(clock[0], 9)
+
+    def test_polling_continues_when_followed_log_pages_are_unavailable(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from integrations.loopforge import worker_client
+
+        task = {"task_id": "task", "current_stage": "prepare",
+                "artifacts": [{"kind": "log", "job_id": "job", "name": "unity.log"}]}
+        logs = iter([worker_client.ClientError("Worker logs returned HTTP 404"), {"text": "line one\n", "next_offset": 9},
+                     worker_client.ClientError("Worker connection failed"), {"detail": "Gateway initializing"},
+                     {"text": "line two\n", "next_offset": 18}])
+        statuses = iter(["running", "running", "running", "running", "failed"])
+        log_requests = []
+
+        def request(path):
+            if path == "/api/v1/jobs/job":
+                return {"job_id": "job", "status": next(statuses), "failure_kind": "baseline_failed"}
+            if path == "/tasks/task":
+                return task
+            log_requests.append(path)
+            page = next(logs)
+            if isinstance(page, Exception):
+                raise page
+            return page
+
+        output = StringIO()
+        with patch.object(worker_client.time, "sleep"), redirect_stdout(output):
+            actual_task, job = worker_client.wait_job(SimpleNamespace(request=request), "/tasks/task", "job", 30, True)
+        self.assertEqual(actual_task, task)
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["failure_kind"], "baseline_failed")
+        self.assertTrue(output.getvalue().endswith("line one\nline two\n"))
+        self.assertEqual(log_requests, [f"/tasks/task/logs?name=unity.log&offset={offset}" for offset in (0, 0, 9, 9, 9)])
+
+    def test_signal_while_following_logs_still_interrupts_job_wait(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from integrations.loopforge import worker_client
+
+        def request(path):
+            if path == "/api/v1/jobs/job":
+                return {"job_id": "job", "status": "running"}
+            if path == "/tasks/task":
+                return {"task_id": "task", "current_stage": "prepare",
+                        "artifacts": [{"kind": "log", "job_id": "job", "name": "unity.log"}]}
+            raise worker_client.Interrupted("Runner signal")
+
+        with redirect_stdout(StringIO()), self.assertRaises(worker_client.Interrupted):
+            worker_client.wait_job(SimpleNamespace(request=request), "/tasks/task", "job", 30, True)
+
+    def test_poll_timeout_can_detach_without_raising_an_interruption(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from integrations.loopforge import worker_client
+
+        task = {"task_id": "task", "current_stage": "prepare", "artifacts": []}
+        clock = [0]
+
+        def request(path):
+            if path == "/api/v1/jobs/job":
+                return {"job_id": "job", "status": "running"}
+            self.assertEqual(path, "/tasks/task")
+            return task
+
+        with (patch.object(worker_client.time, "monotonic", lambda: clock[0]),
+              patch.object(worker_client.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+              redirect_stdout(StringIO())):
+            with self.assertRaisesRegex(worker_client.Interrupted, "job"):
+                worker_client.wait_job(SimpleNamespace(request=request), "/tasks/task", "job", 4, False)
+            self.assertEqual(clock[0], 4)
+            with self.assertRaisesRegex(worker_client.ClientError, "job") as caught:
+                worker_client.wait_job(SimpleNamespace(request=request), "/tasks/task", "job", 4, False,
+                                       detach_on_timeout=True)
+            self.assertNotIsInstance(caught.exception, worker_client.Interrupted)
+            self.assertEqual(clock[0], 8)
 
     def test_delivery_rejects_mismatched_pool_or_slot(self):
         from integrations.loopforge.worker_client import ClientError, check_delivery

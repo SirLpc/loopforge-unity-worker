@@ -32,6 +32,8 @@ GUID = re.compile(GUID_LINE.encode("ascii"), re.M)
 GUID_FIELD = re.compile(rb"^guid[ \t]*:([^\r\n]*)", re.I | re.M)
 GUID_VALUE = re.compile(rb"[a-f0-9]{32}", re.I)
 ASSET_CONTAINER_SUFFIXES = {".androidlib", ".androidpack", ".bundle", ".framework", ".plugin"}
+RAW_ART_SUFFIXES = {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".psd", ".psb", ".exr", ".hdr",
+                    ".fbx", ".obj", ".wav", ".ogg", ".mp3"}
 
 
 def task_checkout(task) -> str:
@@ -85,6 +87,12 @@ class IndexEntry:
 class Snapshot:
     tree: str
     changes: list
+
+
+@dataclass(frozen=True)
+class BaselineMetaRepair:
+    restored: list[str]
+    to_import: list[str]
 
 
 class GitWorkspace:
@@ -518,7 +526,30 @@ class GitWorkspace:
                 message = "Missing .meta files in the Unity Git baseline. Commit the missing files, then start a new task."
             raise StageError("baseline_asset_metadata", message, result=result)
 
-    def _recover_asset_meta(self, ctx, commit, path):
+    def _raw_art_additions(self, ctx, commit):
+        parent = self.text(ctx, "rev-parse", commit + "^1", allowed=(0, 128))
+        if not SHA.fullmatch(parent):
+            return set()
+        _, raw = self.git(ctx, "diff", "--no-ext-diff", "--no-renames", "--raw", "-z", parent, commit, "--", limit=None)
+        fields = raw.decode("utf-8").split("\0")[:-1]
+        additions = set()
+        for header, path in zip(fields[::2], fields[1::2]):
+            old_mode, mode, _, _, status = header[1:].split()
+            if (status not in {"A", "M"} or mode not in {"100644", "100755"}
+                    or old_mode not in {"000000", "100644", "100755"}
+                    or not path.startswith(self.asset_prefix.as_posix() + "/")):
+                return set()
+            if path.endswith(".meta"):
+                if status != "A":
+                    return set()
+                continue
+            if PurePosixPath(path).suffix.lower() not in RAW_ART_SUFFIXES:
+                return set()
+            if status == "A":
+                additions.add(path)
+        return additions
+
+    def _recover_asset_meta(self, ctx, commit, path, *, art_additions=None):
         asset = path.removesuffix(".meta")
         cache = {}
 
@@ -539,11 +570,11 @@ class GitWorkspace:
         if not current or current[0] not in {"file", "040000", "160000"}:
             raise baseline_meta_error(commit, path, "unsupported asset type")
         history = self.text(ctx, "--literal-pathspecs", "log", "--first-parent", "--full-history", "--format=%H",
-                            "--no-renames", commit, "--", asset, path, limit=None)
+                            "--no-renames", commit, "--", asset, path, limit=None).splitlines()
         content = guid = None
         seen = set()
         known_guids = set()
-        for ancestor in history.splitlines():
+        for ancestor in history:
             entries = self.tree_entries(ctx, ancestor, asset, path)
             if identity(entries.get(asset)) != current:
                 # Do not recover across deletion, replacement or unknown ancestry.
@@ -564,6 +595,23 @@ class GitWorkspace:
             if guid is None and len(fields) == 1 and GUID.fullmatch(fields[0].group()):
                 guid, content = fields[0][1].strip(), candidate
         if guid is None:
+            if art_additions is not None and len(history) == 1 and not known_guids:
+                # A first-parent merge can introduce a topic's art along with unrelated code.
+                # Still require the original addition and reject any earlier tracked identity on that topic.
+                origins = self.text(ctx, "--literal-pathspecs", "log", "--full-history", "--no-merges", "--format=%H",
+                                    "--no-renames", commit, "--", asset, path, limit=None).splitlines()
+                if len(origins) == 1:
+                    introduced = origins[0]
+                    if introduced not in art_additions:
+                        art_additions[introduced] = self._raw_art_additions(ctx, introduced)
+                    additions = art_additions[introduced]
+                    added = (current[0] == "file" and asset in additions
+                             or current[0] == "040000" and any(p.startswith(asset + "/") for p in additions))
+                    if added and identity(self.tree_entries(ctx, introduced, asset).get(asset)) == current:
+                        meta_history = self.text(ctx, "--literal-pathspecs", "log", "--full-history", "-1", "--format=%H",
+                                                 commit, "--", path)
+                        if not meta_history:
+                            return None
             raise baseline_meta_error(commit, path, "no valid metadata for the same asset in the first-parent history")
         return guid, content
 
@@ -583,7 +631,35 @@ class GitWorkspace:
             raise baseline_meta_error(commit, path, "the malformed field contains a different GUID")
         return original[:field.start()] + b"guid: " + guid + original[field.end():]
 
-    def repair_baseline_asset_meta(self, ctx, commit) -> list[str]:
+    def _check_meta_guid_owners(self, ctx, base, tree, owners):
+        if not owners:
+            return
+        # Inspect only the GUID field each .meta owns, including files outside Unity's import rules.
+        _, raw = self.git(ctx, "grep", "-ilz", "-a", "--no-textconv", "-F", "-f", "-", tree,
+                          "--", f":(glob){self.asset_prefix}/**/*.meta", allowed=(0, 1),
+                          data=b"\n".join(owners) + b"\n", limit=None)
+        for row in raw.decode("utf-8").split("\0")[:-1]:
+            path = row.split(":", 1)[1]
+            content = self.git(ctx, "show", f"{tree}:{path}")[1]
+            for field in GUID_FIELD.finditer(content):
+                guid = field[1].strip().lower()
+                if guid in owners and owners[guid] != path:
+                    raise baseline_meta_error(base, owners[guid], f"the GUID is already claimed by {path}")
+
+    def check_imported_asset_meta(self, ctx, base, tree, paths):
+        owners = {}
+        for path in paths:
+            content = self.git(ctx, "show", f"{tree}:{path}")[1]
+            fields = list(GUID_FIELD.finditer(content))
+            if b"\0" in content or len(fields) != 1 or not GUID.fullmatch(fields[0].group()):
+                raise baseline_meta_error(base, path, "Unity did not generate exactly one valid GUID")
+            guid = fields[0][1].strip().lower()
+            if guid in owners:
+                raise baseline_meta_error(base, path, f"Unity generated a GUID also claimed by {owners[guid]}")
+            owners[guid] = path
+        self._check_meta_guid_owners(ctx, base, tree, owners)
+
+    def repair_baseline_asset_meta(self, ctx, commit, *, allow_import=False, pending_import=None) -> BaselineMetaRepair:
         self.validate(ctx)
         if self.text(ctx, "rev-parse", "HEAD") != commit:
             raise StageError("workspace_changed", "HEAD no longer matches the Unity baseline")
@@ -592,6 +668,9 @@ class GitWorkspace:
         missing, invalid = set(missing), set(invalid)
         proposals = {}
         owners = {}
+        to_import = set()
+        art_additions = ({} if allow_import and missing
+                         and self.text(ctx, "rev-parse", "--is-shallow-repository") == "false" else None)
 
         for path in sorted(missing | invalid):
             if path in missing and path in entries:
@@ -600,7 +679,11 @@ class GitWorkspace:
                 self.check_path(path)
             except StageError as error:
                 raise baseline_meta_error(commit, path, str(error)) from error
-            guid, historic = self._recover_asset_meta(ctx, commit, path)
+            recovered = self._recover_asset_meta(ctx, commit, path, art_additions=art_additions if path in missing else None)
+            if recovered is None:
+                to_import.add(path)
+                continue
+            guid, historic = recovered
             content = self._repair_meta_guid(ctx, commit, path, guid, historic) if path in invalid else historic
             owner_key = guid.lower()
             if owner_key in owners:
@@ -608,42 +691,39 @@ class GitWorkspace:
             owners[owner_key] = path
             proposals[path] = content
 
-        if proposals:
-            if missing:
-                paths = ("\0".join(missing) + "\0").encode("utf-8")
-                _, ignored = self.git(ctx, "check-ignore", "-z", "--stdin", "--no-index", allowed=(0, 1), data=paths)
-                if ignored:
-                    path = ignored.split(b"\0")[0].decode()
-                    raise baseline_meta_error(commit, path, "the destination is ignored in Git")
-            # Search all tracked .meta files for affected GUIDs, including paths
-            # outside the Unity import rules. Count only their own GUID fields.
-            _, raw = self.git(ctx, "grep", "-ilz", "-a", "--no-textconv", "-F", "-f", "-", commit,
-                              "--", f":(glob){self.asset_prefix}/**/*.meta",
-                              allowed=(0, 1), data=b"\n".join(owners) + b"\n", limit=None)
-            for row in raw.decode("utf-8").split("\0")[:-1]:
-                path = row.split(":", 1)[1]
-                if path in proposals:
-                    continue
-                content = self.git(ctx, "show", f"{commit}:{path}")[1]
-                for field in GUID_FIELD.finditer(content):
-                    guid = field[1].strip().lower()
-                    if guid in owners:
-                        raise baseline_meta_error(commit, owners[guid], f"the proposed GUID is already claimed by {path}")
+        if missing:
+            paths = ("\0".join(sorted(missing)) + "\0").encode("utf-8")
+            _, ignored = self.git(ctx, "check-ignore", "-z", "--stdin", "--no-index", allowed=(0, 1), data=paths)
+            if ignored:
+                path = ignored.split(b"\0")[0].decode()
+                raise baseline_meta_error(commit, path, "the destination is ignored in Git")
+        self._check_meta_guid_owners(ctx, commit, commit, owners)
+        pending_import = pending_import or {}
+        if pending_import and set(pending_import["paths"]) != to_import:
+            raise StageError("workspace_changed", "The expected Unity metadata import paths changed")
+        hashes = pending_import.get("sha256", {})
 
         written = set()
         for state, path in self.status(ctx):
+            if (state == "??" and path in hashes and
+                    sha256((self.root / path).read_bytes()).hexdigest() == hashes[path]):
+                written.add(path)
+                continue
             if (path not in proposals or state != ("??" if path in missing else " M")
                     or (self.root / path).read_bytes() != proposals[path]):
                 raise StageError("dirty_workspace", "Workspace changed before Unity metadata repair",
                                  result={"dirty_paths": [path]})
             written.add(path)
+        if missing_import := set(hashes) - written:
+            raise StageError("dirty_workspace", "Previously generated Unity metadata is missing",
+                             result={"dirty_paths": sorted(missing_import)[:30]})
         for path in sorted(missing - written):
             if (self.root / path).exists():
                 raise baseline_meta_error(commit, path, "the destination is already present in the checkout")
         for path, content in proposals.items():
             if path not in written:
                 self.write_worktree_file(path, content, preserve_mode=path in invalid)
-        return list(proposals)
+        return BaselineMetaRepair(list(proposals), sorted(to_import))
 
     def write_worktree_file(self, path, content, *, preserve_mode=False):
         # Partial writes stay on the checkout volume and outside Git status.

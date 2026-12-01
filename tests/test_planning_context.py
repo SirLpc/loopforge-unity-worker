@@ -88,6 +88,67 @@ class PlanningContextTests(unittest.TestCase):
                 write_context(root, "run-891", {"replaced": True})
             self.assertEqual(json.loads(target.read_text()), record)
 
+    def publish_contexts(self, bindings, clock, *, inspect_delay=0, read_delay=1, **options):
+        from integrations.loopforge import planning_context as relay
+
+        owners = dict(bindings.values())
+        writes = []
+
+        def identify(sandbox, _workspace_root):
+            clock[0] += inspect_delay
+            return bindings[sandbox]
+
+        def read(path):
+            clock[0] += read_delay
+            run_id = path.rsplit("/", 1)[1]
+            state = self.run_state()
+            state.update(id=run_id, executionContext={"projectId": PROJECT, "workspaceRunId": owners[run_id]})
+            return state
+
+        def capture(_workspace_root, owner, envelope):
+            writes.append((owner, clock[0], envelope))
+
+        with (patch.object(relay.time, "time", side_effect=lambda: clock[0]),
+              patch.object(relay, "list_sandboxes", return_value=list(bindings)),
+              patch.object(relay, "sandbox_identity", side_effect=identify),
+              patch.object(relay, "write_context", side_effect=capture)):
+            relay.publish_workspace_contexts(Path("/local"), "s" * 32, read, PROJECT, **options)
+        return writes
+
+    def test_contexts_publish_while_each_workspace_observation_is_fresh(self):
+        bindings = {"012345abcdef": ("run-890", "run-890"), "abcdef012345": ("run-891", "run-891")}
+        writes = self.publish_contexts(bindings, [100], inspect_delay=3, read_delay=3)
+        self.assertEqual([(owner, written) for owner, written, _ in writes], [("run-890", 106), ("run-891", 112)])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "context.json"
+            for sandbox, (owner, written, envelope), expected_issue in zip(bindings, writes, (103, 109)):
+                self.assertEqual(envelope["payload"]["issued_at"], expected_issue)
+                path.write_text(json.dumps(envelope), encoding="utf-8")
+                with patch("integrations.loopforge.worker_client.time.time", return_value=written):
+                    ctx = read_planning_context(path, "plan", "s" * 32, sandbox, 101)
+                self.assertEqual(ctx["workflow_run_id"], owner)
+
+    def test_shared_workspace_preserves_fresh_contexts_with_their_original_age(self):
+        from integrations.loopforge.worker_client import ClientError
+
+        first, second = "012345abcdef", "abcdef012345"
+        bindings = {first: ("run-890", "run-890"), second: ("run-891", "run-890")}
+        recent_contexts = {}
+        self.publish_contexts(bindings, [100], recent_contexts=recent_contexts)
+        _, written, envelope = self.publish_contexts(bindings, [104], recent_contexts=recent_contexts)[0]
+        self.assertEqual(set(envelope["payload"]["sandboxes"]), {first, second})
+        self.assertEqual(envelope["payload"]["issued_at"], 101)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "context.json"
+            path.write_text(json.dumps(envelope), encoding="utf-8")
+            with patch("integrations.loopforge.worker_client.time.time", return_value=written):
+                self.assertEqual(read_planning_context(path, "plan", "s" * 32, second, 100)["workflow_run_id"], "run-891")
+                with self.assertRaises(ClientError):
+                    read_planning_context(path, "plan", "s" * 32, second, 102)
+        _, _, envelope = self.publish_contexts(bindings, [116], recent_contexts=recent_contexts)[0]
+        self.assertEqual(set(envelope["payload"]["sandboxes"]), {first})
+
+
 class FeatureContextTests(unittest.TestCase):
     def setUp(self):
         import hashlib
@@ -366,6 +427,49 @@ class FeatureContextTests(unittest.TestCase):
     def test_lite_human_rejection_forwards_full_feedback(self):
         self.use_lite_snapshot()
         self.check_human_rework("merge")
+
+    def test_lite_automatic_retry_preserves_verified_human_rejection(self):
+        from hashlib import sha256
+
+        self.use_lite_snapshot()
+        nodes = self.run["nodes"]
+        for node in ("review", "accept", "merge"):
+            nodes[node]["status"] = "pending"
+        nodes["review"]["startedAt"] = "2026-11-26T12:55:00Z"
+        nodes["accept"]["startedAt"] = "2026-11-26T13:00:00Z"
+        rejection = "Keep backward compatibility for old model assets."
+        note = "Verify playback in the existing garden scene."
+        raw = ("# 人工补充上下文\n\n" + note + "\n").encode()
+        self.bodies["accept-context"] = raw
+        self.run["artifacts"].append({"id": "accept-context", "runId": self.run_id, "nodeId": "accept", "attempt": 3,
+                                      "name": "human-context", "sha256": sha256(raw).hexdigest()})
+        error = "工作区: exit status 1"
+        nodes["implement"].update(status="running", attempt=5, feedback=error, error=error,
+                                  startedAt="2026-11-26T13:10:00Z", finishedAt="2026-11-26T13:09:00Z")
+        self.run["telemetrySequence"] = 150
+        decision = {"runId": self.run_id, "nodeId": "accept", "name": "gate.rejected", "sequence": 65,
+                    "category": "verification", "phase": "finish", "source": {},
+                    "timestamp": "2026-11-26T13:05:00Z", "message": "打回到 implement：" + rejection}
+
+        def context():
+            def telemetry(path):
+                events = [decision] if "nodeId=accept" in path else []
+                return {"runId": self.run_id, "sequence": 150, "events": events, "hasMore": False}
+
+            return self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000,
+                                              telemetry_reader=telemetry)
+
+        result = context()
+        self.assertEqual(result["feedback"], rejection + "\n\n人工补充上下文：\n" + note)
+        self.assertEqual(result["upstream"]["id"], "artifact-94-design")
+        with patch.dict(self.bodies, {"accept-context": b"changed"}):
+            self.assertTrue(context()["feedback_error"])
+        with patch.dict(nodes["review"], startedAt="2026-11-26T13:07:00Z"):
+            self.assertTrue(context().get("feedback_error"))
+        for invalid in ({"error": "different failure"}, {"finishedAt": "2026-11-26T13:04:00Z"},
+                        {"finishedAt": "2026-11-26T13:11:00Z"}):
+            with self.subTest(invalid=invalid), patch.dict(nodes["implement"], invalid):
+                self.assertTrue(context()["feedback_error"])
 
     def check_human_rework(self, delivery_node):
         import hashlib

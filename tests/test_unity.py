@@ -56,6 +56,7 @@ class UnityEvidenceTests(unittest.TestCase):
         unrelated = b"  m_ShowUnitySplashScreen: 1\r\n  m_ShowUnitySplashLogo: 0\r\n"
         for failure, editor_output, expected in (
             (None, unrelated, unrelated),
+            ("timeout", rewritten, original),
             ("recovery_required", rewritten, rewritten),
             ("cancelled", rewritten, original),
         ):
@@ -75,14 +76,19 @@ class UnityEvidenceTests(unittest.TestCase):
                     return SimpleNamespace(exit_code=0)
 
                 ctx = SimpleNamespace(artifact=lambda *args: project / "compile.log", run=run)
-                with patch.object(UnityExecutor, "validate"), patch("unity_executor.inspect_log",
-                       return_value=(None, cfg.unity_version, True, True)):
+                with (patch.object(UnityExecutor, "validate"), patch("unity_executor.inspect_log",
+                      return_value=(None, cfg.unity_version, True, True)),
+                      patch("unity_executor.clear_exited_batch_lock") as cleanup):
                     if failure:
                         with self.assertRaises(StageError) as error:
                             executor.run(ctx, "compile")
                         self.assertEqual(error.exception.kind, failure)
                     else:
                         executor.run(ctx, "compile")
+                    if failure in (None, "timeout"):
+                        cleanup.assert_called_once_with(project)
+                    else:
+                        cleanup.assert_not_called()
                 self.assertEqual(path.read_bytes(), expected)
 
     def test_scoped_run_uses_literal_filters_and_checks_each_fixture(self):

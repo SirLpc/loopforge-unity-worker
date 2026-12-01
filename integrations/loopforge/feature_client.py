@@ -191,12 +191,15 @@ class FeatureStage:
         job_id = str(UUID(job["job_id"]))
         try:
             self.task, job = api.wait_job(self.client, self.path, job_id, self.args.wait_seconds, self.args.follow,
-                                         queue_wait_seconds=self.args.queue_wait_seconds)
+                                         queue_wait_seconds=self.args.queue_wait_seconds, detach_on_timeout=self.lite)
         except (KeyboardInterrupt, api.Interrupted):
             current_task = self.client.request(self.path)
             running = self.client.request("/api/v1/jobs/" + job_id)
             if current_task.get("job_id") == job_id and running["status"] in {"queued", "running"}:
-                self.client.request(self.path + "/cancel", {"request_id": api.operation_id(job_id, "cancel", 0)})
+                cancel = self.path + "/cancel"
+                if self.lite:
+                    cancel += "?after_job=" + job_id
+                self.client.request(cancel, {"request_id": api.operation_id(job_id, "cancel", 0)})
             raise api.ClientError("Node stopped while waiting for Worker job " + job_id) from None
         self.check_task()
         require(job["task_id"] == self.task_id and job["job_id"] == job_id and job["action"] in actions,
@@ -523,7 +526,9 @@ def feature_main(argv):
     signal.signal(signal.SIGTERM, interrupt)
     try:
         context = api.planning_context(args.action)
-        client = api.Client(os.environ.get("UNITY_WORKER_URL", ""), os.environ.get("UNITY_WORKER_TOKEN", ""))
+        lite = context["workflow_id"] == context["workflow_project_id"] + "-feature-lite"
+        client = api.Client(os.environ.get("UNITY_WORKER_URL", ""), os.environ.get("UNITY_WORKER_TOKEN", ""),
+                            reconnect_seconds=90 if lite else 0)
         return FeatureStage(client, args, context).run()
     except (OSError, KeyError, TypeError, ValueError, api.ClientError) as error:
         print("Unity Worker: " + str(error), file=sys.stderr)

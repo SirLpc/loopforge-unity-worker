@@ -1049,15 +1049,26 @@ class DevelopmentWorker:
         base = task["base_commit"]
         receipt = task.get("baseline_checkpoint")
         if receipt is None:
-            repaired = git.repair_baseline_asset_meta(ctx, base)
-            snapshot = git.snapshot(ctx, task, check_meta=True)
+            pending = task.get("baseline_meta_import") or {}
+            if pending and pending["base_commit"] != base:
+                raise StageError("workspace_changed", "Unity metadata import belongs to a different baseline")
+            repair = git.repair_baseline_asset_meta(ctx, base, allow_import=True, pending_import=pending)
+            snapshot = self.import_baseline_metadata(ctx, base, repair.to_import) if repair.to_import else (
+                git.snapshot(ctx, task, check_meta=True))
+            repaired = sorted(repair.restored + repair.to_import)
+            changed = {entry["path"] for entry in snapshot.changes}
+            if changed != set(repaired):
+                raise StageError("workspace_changed", "Baseline checkpoint does not contain exactly the planned metadata",
+                                 result={"changed_paths": sorted(changed ^ set(repaired))[:30]})
             compiled = self.run_unity_for_revision(ctx, "compile", snapshot.tree)
             if repaired:
-                message = "fix: restore Unity baseline metadata"
+                message = "fix: complete Unity baseline metadata" if repair.to_import else "fix: restore Unity baseline metadata"
                 if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
-                    message = task_commit_message(task, "基线", subject=f"恢复 {len(repaired)} 个 Unity .meta 文件")
+                    verb = "补齐" if repair.to_import else "恢复"
+                    message = task_commit_message(task, "基线", subject=f"{verb} {len(repaired)} 个 Unity .meta 文件")
+                generated = {"generated_meta_paths": repair.to_import} if repair.to_import else {}
                 receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint", snapshot, message,
-                                                 repaired_paths=repaired, compile=compiled)
+                                                 repaired_paths=repaired, compile=compiled, **generated)
         else:
             receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint")
         prepared = receipt["commit_sha"] if receipt else base
@@ -1066,8 +1077,42 @@ class DevelopmentWorker:
                   "repair_commit": prepared if receipt else None,
                   "repaired_paths": receipt["repaired_paths"] if receipt else [],
                   "compile": receipt["compile"] if receipt else compiled}
-        ctx.save(prepared_commit=prepared, working_commit=prepared, baseline=result)
+        if receipt and receipt.get("generated_meta_paths"):
+            result["generated_meta_paths"] = receipt["generated_meta_paths"]
+        ctx.save(prepared_commit=prepared, working_commit=prepared, baseline=result, baseline_meta_import=None)
         return result
+
+    def import_baseline_metadata(self, ctx, base, paths):
+        git = ctx.workspace.git
+        before = git.snapshot(ctx, ctx.task, check_meta=True)
+        missing = {path for path in paths if not (git.root / path).exists()}
+        if missing:
+            pending = ctx.task.get("baseline_meta_import") or {"base_commit": base, "paths": paths}
+            ctx.save(baseline_meta_import=pending)
+            failure = None
+            try:
+                ctx.workspace.unity.run(ctx, "compile")
+            except StageError as error:
+                if error.kind in {"cancelled", "recovery_required", "workspace_in_use"}:
+                    raise
+                failure = error
+            after = git.snapshot(ctx, ctx.task)
+            changes = set(git.paths_between(ctx, before.tree, after.tree))
+            if changes - missing:
+                raise StageError("unity_changed", "Unity changed files outside the planned baseline metadata import",
+                                 result={"unexpected_paths": sorted(changes - missing)[:30]})
+            observed = sorted(set(paths) - (missing - changes))
+            git.check_imported_asset_meta(ctx, base, after.tree, observed)
+            hashes = {path: hashlib.sha256((git.root / path).read_bytes()).hexdigest() for path in observed}
+            ctx.save(baseline_meta_import={**pending, "sha256": hashes})
+            if failure:
+                raise failure
+            if missing - changes:
+                raise StageError("baseline_asset_metadata", "Unity did not generate all planned baseline metadata",
+                                 result={"missing_meta_paths": sorted(missing - changes)[:30]})
+            return after
+        git.check_imported_asset_meta(ctx, base, before.tree, paths)
+        return before
 
     def build_clarification(self, ctx):
         ctx.save(status="clarifying", current_stage="clarify", finished_at=None)

@@ -331,6 +331,107 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertTrue(release["stage_result"]["released"])
         self.assertFalse(self.task()["lease"])
 
+    def add_art_without_meta(self, *, merged_with_code=False):
+        if merged_with_code:
+            established = self.project / "Assets/Existing.png"
+            established.parent.mkdir(parents=True, exist_ok=True)
+            established.write_bytes(b"existing art")
+            established.with_suffix(".png.meta").write_text("guid: " + "c" * 32 + "\n", encoding="utf-8")
+            git(self.project, "add", "Assets")
+            git(self.project, "commit", "-m", "Track an existing texture")
+            git(self.project, "switch", "-c", "art-topic")
+            established.write_bytes(b"updated art")
+        image = self.project / "Assets/Icons/New.png"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"fixture image")
+        git(self.project, "add", "Assets")
+        git(self.project, "commit", "-m", "Add an icon without metadata")
+        if merged_with_code:
+            (self.project / "feature.cs").write_text("// Unrelated code in the same merge\n", encoding="utf-8")
+            git(self.project, "add", "feature.cs")
+            git(self.project, "commit", "-m", "Add unrelated code")
+            git(self.project, "switch", "main")
+            git(self.project, "merge", "--no-ff", "--no-edit", "art-topic")
+        git(self.project, "push", "origin", "main")
+        self.task_id = self.create().json()["task_id"]
+        return {"Assets/Icons.meta": "a" * 32, "Assets/Icons/New.png.meta": "b" * 32}
+
+    def test_prepare_imports_new_art_metadata_and_compiles_the_captured_tree(self):
+        expected = self.add_art_without_meta(merged_with_code=True)
+        base = git(self.remote, "rev-parse", "main")
+        compiled = []
+        run_tool = FixtureRunner.run
+
+        def import_art(runner, argv, cwd, prefix, **kwargs):
+            result = run_tool(runner, argv, cwd, prefix, **kwargs)
+            if "-batchmode" in argv:
+                compiled.append({name for name in expected if (self.project / name).exists()})
+                for name, guid in expected.items():
+                    path = self.project / name
+                    if not path.exists():
+                        path.write_text(f"fileFormatVersion: 2\nguid: {guid}\n", encoding="utf-8")
+            return result
+
+        with patch.object(FixtureRunner, "run", import_art):
+            self.stage("prepare")
+
+        task = self.task()
+        self.assertEqual(compiled, [set(), set(expected)])
+        self.assertEqual(task["baseline"]["generated_meta_paths"], sorted(expected))
+        self.assertEqual(task["baseline"]["repaired_paths"], sorted(expected))
+        self.assertEqual(git(self.project, "diff", "--name-only", base, task["prepared_commit"]).splitlines(), sorted(expected))
+        self.assertEqual(git(self.remote, "rev-parse", "main"), base)
+
+    def test_prepare_does_not_commit_unexpected_unity_changes_alongside_generated_metadata(self):
+        expected = self.add_art_without_meta()
+        base = git(self.remote, "rev-parse", "main")
+        run_tool = FixtureRunner.run
+
+        def import_with_extra_edit(runner, argv, cwd, prefix, **kwargs):
+            result = run_tool(runner, argv, cwd, prefix, **kwargs)
+            if "-batchmode" in argv:
+                for name, guid in expected.items():
+                    (self.project / name).write_text(f"fileFormatVersion: 2\nguid: {guid}\n", encoding="utf-8")
+                (self.project / "hello.txt").write_text("Unrelated change\n", encoding="utf-8")
+            return result
+
+        with patch.object(FixtureRunner, "run", import_with_extra_edit):
+            failure = self.stage("prepare", expected="failed")
+
+        self.assertEqual(failure["failure_kind"], "unity_changed")
+        self.assertEqual(failure["stage_result"]["unexpected_paths"], ["hello.txt"])
+        self.assertEqual((self.project / "hello.txt").read_text(), "Unrelated change\n")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), base)
+
+    def test_prepare_reuses_metadata_after_unity_stops_during_the_first_import(self):
+        expected = self.add_art_without_meta()
+        run_tool = FixtureRunner.run
+        batches = []
+        first_meta = self.project / "Assets/Icons.meta"
+
+        def interrupt_first_import(runner, argv, cwd, prefix, **kwargs):
+            result = run_tool(runner, argv, cwd, prefix, **kwargs)
+            if "-batchmode" in argv:
+                batches.append(argv)
+                for name, guid in expected.items():
+                    path = self.project / name
+                    if not path.exists() and (len(batches) != 1 or path == first_meta):
+                        path.write_text(f"fileFormatVersion: 2\nguid: {guid}\n", encoding="utf-8")
+                if len(batches) == 1:
+                    raise StageError("timeout", "Unity stopped after creating metadata")
+            return result
+
+        with patch.object(FixtureRunner, "run", interrupt_first_import):
+            self.assertEqual(self.stage("prepare", expected="failed")["failure_kind"], "timeout")
+            observed = first_meta.read_bytes()
+            first_meta.write_text("guid: " + "c" * 32 + "\n", encoding="utf-8")
+            self.assertEqual(self.stage("prepare", expected="failed")["failure_kind"], "dirty_workspace")
+            first_meta.write_bytes(observed)
+            self.stage("prepare")
+
+        self.assertEqual(len(batches), 3)
+        self.assertEqual(self.task()["baseline"]["generated_meta_paths"], sorted(expected))
+
     def test_lite_prepare_uses_readable_ascii_heading_without_model_call(self):
         self.task_id = self.create(requirement="Fix menu focus").json()["task_id"]
         self.stage("prepare")

@@ -23,6 +23,7 @@ from git_naming import legacy_task_branch, valid_task_branch
 
 
 PLANNING_PROFILES = ("feature", "ui", "issue-fix")
+CONTEXT_TTL_SECONDS = 10
 SANDBOX = re.compile(r"/agentflow-rt-run-(run-[0-9]+)-[a-f0-9]{12}\Z")
 
 
@@ -184,7 +185,8 @@ def full_rejection_feedback(run, feedback, reader, telemetry_reader):
             or not control_time(gate["startedAt"]) <= rejected <= started):
         raise ContextError("Rejection does not belong to the current gate attempt")
     retry = latest_control(run, "implement", {"node.retry_requested"}, telemetry_reader, after=source["sequence"])
-    if retry and not rejected <= control_time(retry["timestamp"]) <= started:
+    feedback_at = control_time(retry["timestamp"]) if retry else rejected
+    if not rejected <= feedback_at <= started:
         raise ContextError("Retry does not belong to the current implementation attempt")
 
     reason = source["message"][len(prefix):].strip()
@@ -204,9 +206,19 @@ def full_rejection_feedback(run, feedback, reader, telemetry_reader):
         if not separator or label not in {"从指定节点重跑", "从中断处继续"}:
             raise ContextError("Unknown implementation retry feedback")
         displayed = note
-    if public_feedback(displayed) != feedback or len(reason) > 4000 or "\0" in reason:
-        raise ContextError("Full rejection feedback differs from the current node or exceeds the Worker limit")
-    return reason
+    if len(reason) > 4000 or "\0" in reason:
+        raise ContextError("Full rejection feedback exceeds the Worker limit or contains invalid text")
+    if public_feedback(displayed) == feedback:
+        return reason
+    # LoopForge carries a failed attempt's error and finish time into an automatic retry.
+    # Reject and manual retry clear both fields before scheduling another attempt.
+    error, finished = implementation.get("error"), implementation.get("finishedAt")
+    review_started = run["nodes"]["review"].get("startedAt")
+    # A later review may have sent this implementation back without visiting the human gate again.
+    if (error and finished and review_started and control_time(review_started) <= rejected
+            and feedback_at <= control_time(finished) < started and public_feedback(error) == feedback):
+        return reason
+    raise ContextError("Full rejection feedback differs from the current node")
 
 
 
@@ -524,7 +536,7 @@ def watch_worker_tasks(stopping, platform_call, worker_call, project_id):
 
 
 def signed_context(secret, sandboxes, issued):
-    payload = {"issued_at": issued, "expires_at": issued + 10, "sandboxes": sandboxes}
+    payload = {"issued_at": issued, "expires_at": issued + CONTEXT_TTL_SECONDS, "sandboxes": sandboxes}
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     signature = hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
     return {"payload": payload, "signature": signature}
@@ -565,12 +577,23 @@ def list_sandboxes():
     return result.stdout.split()
 
 
-def publish_workspace_contexts(workspace_root, context_secret, platform_call, project_id, approval_key=None):
-    workspaces = {}
-    issued = time.time()
-    for sandbox in list_sandboxes():
+def publish_workspace_contexts(workspace_root, context_secret, platform_call, project_id, approval_key=None,
+                               *, recent_contexts=None):
+    workspaces = {} if recent_contexts is None else recent_contexts
+    sandboxes = list_sandboxes()
+    active = set(sandboxes)
+    for owner, records in tuple(workspaces.items()):
+        for removed in records.keys() - active:
+            del records[removed]
+        if not records:
+            del workspaces[owner]
+
+    for sandbox in sandboxes:
         try:
             run_id, workspace_owner = sandbox_identity(sandbox, workspace_root)
+            records = workspaces.setdefault(workspace_owner, {})
+            records.pop(sandbox, None)
+            issued = time.time()
             run = platform_call("/api/runs/" + run_id)
             if (run.get("executionContext", {}).get("workspaceRunId") or run_id) != workspace_owner:
                 continue
@@ -587,10 +610,19 @@ def publish_workspace_contexts(workspace_root, context_secret, platform_call, pr
                 record = run_context(run, run_id, operation, project_id)
         except (ContextError, AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError):
             continue
-        workspaces.setdefault(workspace_owner, {})[sandbox] = {"operation": operation, **record}
-    for owner, records in workspaces.items():
+        records[sandbox] = (issued, {"operation": operation, **record})
+        now = time.time()
+        for expired, (observed, _) in tuple(records.items()):
+            if not observed <= now <= observed + CONTEXT_TTL_SECONDS:
+                del records[expired]
+        if not records:
+            continue
+        # Existing clients use one issue time for all records in the workspace.
+        # Use the earliest retained observation so republishing cannot renew a sibling.
+        oldest = min(observed for observed, _ in records.values())
+        contexts = {hostname: context for hostname, (_, context) in records.items()}
         try:
-            write_context(workspace_root, owner, signed_context(context_secret, records, issued))
+            write_context(workspace_root, workspace_owner, signed_context(context_secret, contexts, oldest))
         except (ContextError, OSError):
             # A workspace can vanish during normal Runner cleanup.
             continue
@@ -635,10 +667,12 @@ def main():
         worker_call = service_client(args.worker_url.rstrip("/"), worker_token)
         Thread(target=watch_worker_tasks, args=(stopping, platform_call, worker_call, args.project_id),
                name="unity-worker-run-cleanup", daemon=True).start()
+    recent_contexts = {}
     try:
         while True:
             try:
-                publish_workspace_contexts(workspace_root, context_secret, platform_call, args.project_id, approval_key)
+                publish_workspace_contexts(workspace_root, context_secret, platform_call, args.project_id, approval_key,
+                                           recent_contexts=recent_contexts)
             except (OSError, subprocess.SubprocessError):
                 pass
             time.sleep(2)
