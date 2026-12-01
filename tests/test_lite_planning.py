@@ -227,6 +227,26 @@ class LiteCodexSkillsTests(unittest.TestCase):
         self.assertEqual(caught.exception.kind, "skills_unavailable")
         self.ctx.run.assert_not_called()
 
+    def test_named_lite_implementation_accepts_optional_git_subject(self):
+        from codex_executor import FLEXIBLE_DEVELOPMENT_SKILL_FILES
+
+        for name in FLEXIBLE_DEVELOPMENT_SKILL_FILES:
+            self.write_skill(name)
+        self.ctx.task.update(git_naming_version=2, flexible_development=True)
+        self.ctx.run.side_effect = self.codex_result
+        result = {"success": True, "summary": "Implemented", "changed_files": [],
+                  "implementation_notes": [], "known_issues": [], "test_selection": None}
+        for output, expected in ((result, None), ({**result, "git_subject": 42}, None),
+                                 ({**result, "git_subject": "修复导航焦点"}, "修复导航焦点")):
+            with self.subTest(output=output):
+                self.output = output
+                received = self.agent.execute(self.ctx, "Approved plan", superpowers=True)
+                self.assertIn("git_subject", received)
+                self.assertEqual(received["git_subject"], expected)
+                argv = self.ctx.run.call_args.args[0]
+                schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_bytes())
+                self.assertIn("git_subject", schema["required"])
+
     def test_lite_development_adds_execution_and_debugging_to_the_existing_skills(self):
         files = [self.write_skill(name) for name in (
             "executing-plans/SKILL.md", "systematic-debugging/SKILL.md",

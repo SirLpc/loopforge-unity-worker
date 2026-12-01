@@ -68,6 +68,35 @@ class LiteGitTests(unittest.TestCase):
         self.ctx.workspace.agent.execute.return_value = {"success": True, "summary": "No edits"}
         return DevelopmentWorker.__new__(DevelopmentWorker)
 
+    def test_lite_checkpoint_messages_fall_back_to_current_paths(self):
+        task = self.prepare(repair_baseline=True)
+        self.write("earlier.txt", b"previous round")
+        git(self.project, "add", "earlier.txt")
+        git(self.project, "commit", "-m", "Previous round")
+        parent = git(self.project, "rev-parse", "HEAD")
+        task.update(working_commit=parent, git_naming_version=2, implementation_attempt=1,
+                    git_naming={"git_title": "更新问候语", "git_branch": self.branch})
+        self.write("hello.txt", b"current round")
+        snapshot = self.workspace.snapshot(self.ctx, task)
+        self.ctx.task = task
+        self.ctx.workspace = SimpleNamespace(git=self.workspace)
+        worker = DevelopmentWorker.__new__(DevelopmentWorker)
+        worker.cfg = SimpleNamespace(secrets=("fixture-token",))
+        message = getattr(worker, "lite_checkpoint_message", None)
+        self.assertTrue(callable(message), "verified commits support round-specific subjects")
+
+        bound = {"subject": "更换问候语", "parent": parent, "tree": snapshot.tree, "attempt": 1}
+        cases = ({}, {**bound, "subject": 42}, {**bound, "subject": "使用 fixture-token"},
+                 {**bound, "subject": "使用 fixture-\u202etoken"}, {**bound, "parent": task["base_commit"]},
+                 {**bound, "tree": "0" * 40}, {**bound, "attempt": 0})
+        for summary in cases:
+            with self.subTest(summary=summary):
+                task["implementation_result"] = {"git_summary": summary}
+                self.assertEqual(message(self.ctx, snapshot, parent).splitlines()[0], "返工：更新 hello.txt")
+
+        task["implementation_result"] = {"git_summary": {**bound, "subject": " 修正\n问候语\u202e条件 "}}
+        self.assertEqual(message(self.ctx, snapshot, parent).splitlines()[0], "返工：修正 问候语条件")
+
     def test_compile_only_rework_rejects_an_unassociated_edit_before_the_agent(self):
         worker = self.start_compile_only_rework()
         self.write("elsewhere.txt", b"unassociated change")

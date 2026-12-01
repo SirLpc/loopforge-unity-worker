@@ -52,10 +52,19 @@ def short_english_slug(requirement: str) -> str:
     return ""
 
 
-def _clean_title(value: str) -> str:
+def _clean_title(value: str, *, redact: Callable[[str], str] | None = None) -> str:
+    if redact is not None and (redact(value) != value or "[redacted]" in value):
+        return ""
     visible = "".join(char for char in value if char.isspace() or not category(char).startswith("C"))
-    title = " ".join(visible.split()).strip(" #`*_~>-\u3000")[:MAX_TASK_TITLE].rstrip()
+    title = " ".join(visible.split()).strip(" #`*_~>-\u3000")
+    if redact is not None and redact(title) != title:
+        return ""
+    title = title[:MAX_TASK_TITLE].rstrip()
     return title if any(char.isalnum() for char in title) else ""
+
+
+def clean_git_subject(value: object, *, redact: Callable[[str], str]) -> str:
+    return _clean_title(value, redact=redact) if isinstance(value, str) else ""
 
 
 def task_git_names(task_id: str, requirement: str, title: str, slug: str,
@@ -74,8 +83,9 @@ def task_git_names(task_id: str, requirement: str, title: str, slug: str,
     return title or "Unity 任务", f"{TASK_BRANCH_PREFIX}{slug}-{task_id.replace('-', '')}"
 
 
-def task_commit_message(task: dict, action: str, *, attempt: int | None = None) -> str | None:
-    title = task_git_metadata(task).get("git_title")
+def task_commit_message(task: dict, action: str, *, attempt: int | None = None,
+                        subject: str | None = None) -> str | None:
+    title = subject if subject is not None else task_git_metadata(task).get("git_title")
     if not title:
         return None
     message = f"{action}：{title}\n\nUnity-Task: {task['task_id']}"

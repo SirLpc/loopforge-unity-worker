@@ -32,10 +32,12 @@ class VisualAgent:
     def __init__(self):
         self.diagnostics = []
         self.naming_inputs = []
+        self.naming_response = {"git_title": "连续创作时保留 WorkWindow 创作面板",
+                                "git_slug": "keep-workwindow-creation-panel"}
 
     def name_lite_task(self, ctx, requirement):
         self.naming_inputs.append(requirement)
-        return {"git_title": "连续创作时保留 WorkWindow 创作面板", "git_slug": "keep-workwindow-creation-panel"}
+        return self.naming_response
 
     def design_lite(self, ctx, briefing):
         return {
@@ -66,8 +68,14 @@ class VisualAgent:
             self.diagnostics.append(json.loads(prompt.rsplit("\n\n", 1)[1])["previous_failure"])
         greeting = "new artwork greeting" if not attempt else f"revised artwork greeting {attempt}"
         (ctx.settings.project / "hello.txt").write_text(greeting + "\n", encoding="utf-8")
+        subjects = {
+            0: "更新美术说明中的问候语",
+            1: "补充美术说明的修订措辞",
+            2: "采用最终版美术问候语",
+        }
         return {"success": True, "summary": "Updated notes", "changed_files": ["hello.txt"],
-                "implementation_notes": [], "known_issues": [], "session_id": "implementation-lite"}
+                "implementation_notes": [], "known_issues": [], "session_id": "implementation-lite",
+                "git_subject": subjects.get(attempt)}
 
 
 class LiteWorkflowTests(unittest.TestCase):
@@ -123,6 +131,13 @@ class LiteWorkflowTests(unittest.TestCase):
 
     def task(self):
         return self.client.get(f"/api/v1/tasks/{self.task_id}").json()
+
+    def assert_commit_subject(self, repo, commit, subject, *, round_number=None):
+        message = git(repo, "show", "-s", "--format=%s%n%b", commit).splitlines()
+        expected = [subject, f"Unity-Task: {self.task_id}"]
+        if round_number is not None:
+            expected.append(f"Implementation-Round: {round_number}")
+        self.assertEqual(message, expected)
 
     def test_development_and_rework_can_change_test_assemblies_and_verify_the_final_scope(self):
         (self.project / "retired.txt").write_text("Original source notes\n")
@@ -185,6 +200,7 @@ class LiteWorkflowTests(unittest.TestCase):
             self.assertEqual(checked["verification"]["revision"], checked["revision"])
             first = checked["verification"]["checkout"]["commit_sha"]
             self.assertEqual(first, published)
+            self.assert_commit_subject(self.remote, first, "实现：更新美术说明中的问候语", round_number=1)
             self.assertEqual(git(self.project, "rev-parse", "HEAD"), first)
             self.assertEqual(git(self.project, "status", "--porcelain=v1"), "")
             review = self.stage("review", expected="failed")
@@ -309,7 +325,8 @@ class LiteWorkflowTests(unittest.TestCase):
         git(self.project, "push", "origin", "main")
         base = git(self.remote, "rev-parse", "main")
 
-        created = self.create()
+        self.agent.naming_response = {"git_title": "更新问候语美术说明", "git_slug": "update-artwork-greeting-notes"}
+        created = self.create(requirement="更新问候语美术说明")
         self.assertEqual(created.status_code, 202, created.text)
         self.task_id = created.json()["task_id"]
         self.assertEqual(self.action("plan", feedback="").status_code, 409)
@@ -320,12 +337,14 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertGreater(len(prepared["baseline"]["repaired_paths"]), 0)
         self.assertEqual(git(self.project, "rev-parse", prepared["prepared_commit"] + "^"), base)
         self.assertEqual(meta.read_bytes(), meta_contents)
+        self.assert_commit_subject(self.project, prepared["prepared_commit"], "基线：恢复 1 个 Unity .meta 文件")
         self.assertEqual(git(self.remote, "rev-parse", "main"), base)
 
         self.stage("plan", feedback="")
         plan = self.task()["planning"]
         documents = plan["documents"]
         plan_commit = documents["commit_sha"]
+        self.assert_commit_subject(self.project, plan_commit, "设计：更新问候语美术说明")
         self.assertEqual(git(self.project, "rev-parse", plan_commit + "^"), prepared["prepared_commit"])
         for name in ("spec", "plan"):
             record = documents[name]
@@ -336,6 +355,7 @@ class LiteWorkflowTests(unittest.TestCase):
         verified = self.task()
         source = verified["verification"]["checkout"]["commit_sha"]
         self.assertEqual(git(self.remote, "rev-parse", source + "^"), plan_commit)
+        self.assert_commit_subject(self.remote, source, "实现：更新美术说明中的问候语", round_number=1)
         self.assertEqual(git(self.remote, "show", f"{source}:hello.txt"), "new artwork greeting")
         review = self.stage("review", expected="failed")
         self.assertEqual(review["failure_kind"], "review_changes")
@@ -349,6 +369,10 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertIn("Item 14", self.agent.diagnostics[0]["review"]["issues"][-1]["description"])
         self.stage("run")
         self.stage("review")
+        first_rework = self.task()["verification"]["checkout"]["commit_sha"]
+        self.assertEqual(git(self.remote, "rev-parse", first_rework + "^"), source)
+        self.assertEqual(git(self.remote, "show", first_rework + ":hello.txt"), "revised artwork greeting 1")
+        self.assert_commit_subject(self.remote, first_rework, "返工：补充美术说明的修订措辞", round_number=2)
         self.stage("rework", workflow_run_id="run-lite", implementation_attempt=2,
                    feedback="Human approval: use the final artwork greeting.")
         self.assertEqual(self.agent.diagnostics[1]["feedback"], "Human approval: use the final artwork greeting.")
@@ -356,6 +380,10 @@ class LiteWorkflowTests(unittest.TestCase):
         self.stage("run")
         self.stage("review")
         self.assertEqual(self.task()["task_branch"], prepared["task_branch"])
+        last_rework = self.task()["verification"]["checkout"]["commit_sha"]
+        self.assertEqual(git(self.remote, "rev-parse", prepared["task_branch"]), last_rework)
+        self.assertEqual(git(self.remote, "rev-parse", last_rework + "^"), first_rework)
+        self.assert_commit_subject(self.remote, last_rework, "返工：采用最终版美术问候语", round_number=3)
 
         claims = {**claims_for(self.task()), "delivery_mode": "direct-merge"}
         self.assertEqual(self.action("workflow-deliver", approval=sign_approval(
@@ -365,6 +393,8 @@ class LiteWorkflowTests(unittest.TestCase):
         self.stage("release")
         self.assertFalse(self.task()["lease"])
         self.assertEqual(git(self.remote, "show", "main:hello.txt"), "revised artwork greeting 2")
+        self.assertEqual(git(self.remote, "rev-parse", "main^2"), last_rework)
+        self.assert_commit_subject(self.remote, "main", "合入：更新问候语美术说明")
 
     def test_workflow_id_cannot_target_a_different_project(self):
         self.assertEqual(self.create(workflow_id="other-feature-lite").status_code, 422)

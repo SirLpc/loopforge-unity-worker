@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import get_args
@@ -19,8 +19,8 @@ from codex_executor import (
 )
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
 from git_naming import (
-    LITE_GIT_NAMING_VERSION, legacy_task_branch, matches_task_branch, short_english_slug, task_commit_message,
-    task_git_metadata, task_git_names, valid_task_branch,
+    LITE_GIT_NAMING_VERSION, clean_git_subject, legacy_task_branch, matches_task_branch, short_english_slug,
+    task_commit_message, task_git_metadata, task_git_names, valid_task_branch,
 )
 from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
@@ -1043,8 +1043,10 @@ class DevelopmentWorker:
             snapshot = git.snapshot(ctx, task, check_meta=True)
             compiled = self.run_unity_for_revision(ctx, "compile", snapshot.tree)
             if repaired:
-                receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint", snapshot,
-                                                 "fix: restore Unity baseline metadata",
+                message = "fix: restore Unity baseline metadata"
+                if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+                    message = task_commit_message(task, "基线", subject=f"恢复 {len(repaired)} 个 Unity .meta 文件")
+                receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint", snapshot, message,
                                                  repaired_paths=repaired, compile=compiled)
         else:
             receipt = self.adopt_phase_commit(ctx, "baseline_checkpoint")
@@ -1117,7 +1119,10 @@ class DevelopmentWorker:
             snapshot = git.snapshot(ctx, task)
             if set(git.paths_between(ctx, task_checkout(task), snapshot.tree)) != set(paths.values()):
                 raise StageError("dirty_workspace", "The design commit must contain only this task's two documents")
-            receipt = self.adopt_phase_commit(ctx, "plan_checkpoint", snapshot, "docs: plan Unity feature")
+            message = "docs: plan Unity feature"
+            if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+                message = task_commit_message(task, "设计") or message
+            receipt = self.adopt_phase_commit(ctx, "plan_checkpoint", snapshot, message)
         else:
             receipt = self.adopt_phase_commit(ctx, "plan_checkpoint")
         commit = receipt["commit_sha"]
@@ -1144,13 +1149,22 @@ class DevelopmentWorker:
     def agent_implementation(self, ctx, diagnostics=None):
         git, task = ctx.workspace.git, ctx.task
         flexible = task.get("flexible_development")
-        git.checkout_is(ctx, task, task_checkout(task))
+        named = task.get("git_naming_version") == LITE_GIT_NAMING_VERSION
+        parent = task_checkout(task)
+        git.checkout_is(ctx, task, parent)
         ctx.save(**validation_reset(ctx.task), revision=None, agent_session_id=None)
         info = self.brief(ctx.task)
         if ctx.task.get("test_selection"):
             info["test_selection"] = ctx.task["test_selection"]
         if diagnostics:
             info["previous_failure"] = diagnostics
+        if named:
+            info["git_parent"] = parent
+            previous = task.get("implementation_result") or {}
+            summary = previous.get("git_summary") or {}
+            if diagnostics and (summary.get("parent"), summary.get("attempt")) == (
+                    parent, task["implementation_attempt"]):
+                info["previous_implementation_summary"] = (summary.get("subject") or previous.get("summary", ""))[:500]
         require_red = not flexible and task.get("workflow_mode") == "staged-feature" and (
             not task.get("workflow_id") or task.get("test_selection"))
         red = prepare_red(ctx, info, self.run_unity_for_revision) if require_red else None
@@ -1165,6 +1179,14 @@ class DevelopmentWorker:
                 result = {"success": True, "summary": "Added regression coverage to the verified behavior", **red["skills"]}
             else:
                 rules = IMPLEMENT_RULES
+                if named:
+                    rules += (
+                        "\nReturn git_subject as one concise Chinese line of up to 60 characters. "
+                        "Describe the actual changes for this entire round relative to git_parent, "
+                        "including any changes carried forward during a compile or test repair. "
+                        "Name the behavior or code affected. Omit stage prefixes, IDs and credentials. "
+                        "Return null if the change cannot be summarized."
+                    )
                 if red:
                     rules += "\nImplement the verified failing behavior. Preserve the tests prepared for the red step."
                 result = ctx.workspace.agent.execute(
@@ -1192,9 +1214,14 @@ class DevelopmentWorker:
         if not paths or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree")):
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
         selection_update = {"test_selection": selection} if flexible and selection is not None else {}
-        ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result={
-            **result, "changed_files": [entry["path"] for entry in snapshot.changes],
-        }, **selection_update)
+        implementation = {**result, "changed_files": [entry["path"] for entry in snapshot.changes]}
+        if named:
+            subject = clean_git_subject(implementation.pop("git_subject", None), redact=self.clean_output)
+            implementation["git_summary"] = {
+                "subject": subject, "parent": parent, "tree": snapshot.tree, "attempt": task["implementation_attempt"],
+            }
+        ctx.save(revision=snapshot.tree, changed_files=snapshot.changes, implementation_result=implementation,
+                 **selection_update)
         return ctx.task["implementation_result"]
 
     def stage_implement(self, ctx):
@@ -1245,6 +1272,31 @@ class DevelopmentWorker:
             ctx.save(compile_report=result)
         return result
 
+    def lite_checkpoint_message(self, ctx, snapshot, parent: str) -> str:
+        task, git = ctx.task, ctx.workspace.git
+        attempt = task["implementation_attempt"]
+        implementation = task.get("implementation_result") or {}
+        summary = implementation.get("git_summary") or {}
+        subject = ""
+        if (summary.get("parent"), summary.get("tree"), summary.get("attempt")) == (parent, snapshot.tree, attempt):
+            subject = clean_git_subject(summary.get("subject"), redact=self.clean_output)
+        if not subject:
+            paths = git.paths_between(ctx, parent, snapshot.tree)
+            names = []
+            for path in paths:
+                name = clean_git_subject(PurePosixPath(path).name, redact=self.clean_output)
+                if name and name not in names:
+                    names.append(name)
+                if len(names) == 2:
+                    break
+            if names and len(paths) <= 2:
+                subject = clean_git_subject("更新 " + " 和 ".join(names), redact=self.clean_output)
+            elif names:
+                subject = clean_git_subject(f"更新 {names[0]} 等 {len(paths)} 个文件", redact=self.clean_output)
+            if not subject:
+                subject = f"更新 {len(paths)} 个文件"
+        return task_commit_message(task, "返工" if attempt else "实现", attempt=attempt, subject=subject)
+
     def publish_compile_checkpoint(self, ctx, snapshot):
         task, git = ctx.task, ctx.workspace.git
         checkpoint = task.get("compile_checkpoint")
@@ -1254,8 +1306,11 @@ class DevelopmentWorker:
                 git.confirm_checkpoint(ctx, task, checkpoint)
                 ctx.save(compile_checkpoint={**checkpoint, "confirmed": True})
             parent = checkpoint["commit_sha"] if checkpoint else task_checkout(task)
-            message = (task_commit_message(task, "实现", attempt=attempt)
-                       or f"Unity task {task['task_id']} implementation round {attempt + 1}")
+            if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+                message = self.lite_checkpoint_message(ctx, snapshot, parent)
+            else:
+                message = (task_commit_message(task, "实现", attempt=attempt)
+                           or f"Unity task {task['task_id']} implementation round {attempt + 1}")
             commit = git.checkpoint_commit(ctx, snapshot, parent, message)
             checkpoint = {"commit_sha": commit, "revision": snapshot.tree, "parent": parent,
                           "implementation_attempt": attempt, "confirmed": False}

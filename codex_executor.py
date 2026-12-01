@@ -11,6 +11,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from git_naming import LITE_GIT_NAMING_VERSION
 from git_workspace import CACHES, OUTPUTS, SENSITIVE_DIRS, SECRET_SUFFIXES
 from planning import (
     CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, ClarificationResult, LitePlanResult, PlanResult, TestModes,
@@ -38,6 +39,17 @@ class ImplementationResult(StructuredOutput):
 
 class FlexibleImplementationResult(ImplementationResult):
     test_selection: TestModes | None
+
+
+class NamedLiteImplementationResult(FlexibleImplementationResult):
+    git_subject: str | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def allow_unavailable_git_subject(cls, value):
+        if isinstance(value, dict) and not isinstance(value.get("git_subject"), str):
+            return {**value, "git_subject": None}
+        return value
 
 
 class RedTestCase(StructuredOutput):
@@ -358,7 +370,13 @@ class CodexExecutor:
         if not superpowers:
             return self._execute(ctx, prompt, "implement", ImplementationResult)
         prompt, evidence = self.development_prompt(ctx, prompt)
-        model = FlexibleImplementationResult if getattr(ctx, "task", {}).get("flexible_development") else ImplementationResult
+        task = getattr(ctx, "task", {})
+        if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+            model = NamedLiteImplementationResult
+        elif task.get("flexible_development"):
+            model = FlexibleImplementationResult
+        else:
+            model = ImplementationResult
         return self._execute(ctx, prompt, "implement", model, skills=evidence)
 
     def prepare_tdd_tests(self, ctx, prompt):
