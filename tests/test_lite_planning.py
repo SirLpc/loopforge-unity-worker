@@ -200,6 +200,26 @@ class LiteCodexSkillsTests(unittest.TestCase):
         for path in files:
             self.assertIn(path.read_text(encoding="utf-8"), options["data"].decode())
 
+    def test_name_lite_task_uses_only_the_requirement_in_a_read_only_session(self):
+        self.output = {"git_title": "修复菜单焦点", "git_slug": "fix-menu-focus"}
+        self.ctx.run.side_effect = self.codex_result
+        name = getattr(self.agent, "name_lite_task", None)
+        self.assertTrue(callable(name), "a text-only naming session is available")
+        self.assertEqual(name(self.ctx, "修复菜单焦点"), self.output)
+
+        argv, label = self.ctx.run.call_args.args
+        options = self.ctx.run.call_args.kwargs
+        self.assertEqual(label, "codex-name-lite-task")
+        self.assertNotEqual(options["cwd"], self.checkout)
+        self.assertEqual(list(options["cwd"].iterdir()), [])
+        self.assertIn(f'{toml_string(options["cwd"])}="read"', " ".join(argv))
+        self.assertIn("permissions.unity_worker.network.enabled=false", " ".join(argv))
+        self.assertEqual(options["timeout"], 30)
+        self.assertIn("修复菜单焦点", options["data"].decode())
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_bytes())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), {"git_title", "git_slug"})
+
     def test_design_requires_the_installed_skills_before_launch(self):
         self.write_skill("brainstorming/SKILL.md")
         with self.assertRaises(StageError) as caught:

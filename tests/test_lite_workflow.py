@@ -31,6 +31,11 @@ WORKFLOW = "game-feature-lite"
 class VisualAgent:
     def __init__(self):
         self.diagnostics = []
+        self.naming_inputs = []
+
+    def name_lite_task(self, ctx, requirement):
+        self.naming_inputs.append(requirement)
+        return {"git_title": "连续创作时保留 WorkWindow 创作面板", "git_slug": "keep-workwindow-creation-panel"}
 
     def design_lite(self, ctx, briefing):
         return {
@@ -206,8 +211,54 @@ class LiteWorkflowTests(unittest.TestCase):
         self.stage("workflow-deliver", wait_seconds=180, approval=sign_approval(claims, self.key, time.time()))
         self.assertEqual(self.task()["delivery"]["verification"]["runs"][0]["scope"]["assembly"], "Feature.Tests1")
 
+    def test_lite_prepare_freezes_readable_branch_before_checkout(self):
+        requirement = "连续创作时保留 WorkWindow 创作面板"
+        self.task_id = self.create(requirement=requirement).json()["task_id"]
+
+        job = self.stage("prepare")
+
+        branch = "ai/task-keep-workwindow-creation-panel-" + self.task_id.replace("-", "")
+        self.assertEqual(job["stage_result"]["task_branch"], branch)
+        self.assertEqual(self.task()["task_branch"], branch)
+        self.assertEqual(git(self.project, "branch", "--show-current"), branch)
+        self.assertEqual(self.agent.naming_inputs, [requirement])
+
+    def test_lite_prepare_uses_readable_ascii_heading_without_model_call(self):
+        self.task_id = self.create(requirement="Fix menu focus").json()["task_id"]
+        self.stage("prepare")
+
+        self.assertEqual(self.task()["task_branch"], "ai/task-fix-menu-focus-" + self.task_id.replace("-", ""))
+        self.assertEqual(self.agent.naming_inputs, [])
+
+    def test_lite_prepare_preserves_legacy_task_branch(self):
+        new_task = DevelopmentWorker.new_task
+
+        def legacy_task(worker, task_id, payload, task_type):
+            return {**new_task(worker, task_id, payload, task_type), "git_naming_version": 1}
+
+        with patch.object(DevelopmentWorker, "new_task", legacy_task):
+            self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        self.stage("prepare")
+        self.assertEqual(self.task()["task_branch"], "ai/task-" + self.task_id.replace("-", ""))
+        self.assertEqual(self.agent.naming_inputs, [])
+
+    def test_lite_prepare_falls_back_when_the_model_is_unavailable(self):
+        self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        with patch.object(self.agent, "name_lite_task", side_effect=StageError("agent_failed", "Unavailable")):
+            self.stage("prepare")
+        self.assertEqual(self.task()["task_branch"], "ai/task-xiu-fu-zan-ting-cai-dan-" + self.task_id.replace("-", ""))
+
+    def test_lite_prepare_does_not_create_a_branch_if_naming_is_cancelled(self):
+        self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        with patch.object(self.agent, "name_lite_task", side_effect=StageError("cancelled", "Cancelled")):
+            job = self.stage("prepare", expected="cancelled")
+        self.assertEqual(job["failure_kind"], "cancelled")
+        self.assertIsNone(self.task()["task_branch"])
+        self.assertEqual(git(self.project, "branch", "--show-current"), "main")
+
     def test_prepare_retry_keeps_selected_base_after_hydration_failure(self):
-        created = self.create()
+        requirement = "连续创作时保留 WorkWindow 创作面板"
+        created = self.create(requirement=requirement)
         self.task_id = created.json()["task_id"]
         base = git(self.remote, "rev-parse", "main")
         with patch.object(GitWorkspace, "hydrate_checkout", side_effect=StageError("git_failed", "interrupted")):
@@ -221,6 +272,10 @@ class LiteWorkflowTests(unittest.TestCase):
         self.stage("prepare")
         self.assertEqual(self.task()["prepared_commit"], base)
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), base)
+        branch = "ai/task-keep-workwindow-creation-panel-" + self.task_id.replace("-", "")
+        self.assertEqual(self.task()["task_branch"], branch)
+        self.assertEqual(self.task()["prepare_assignment"]["task_branch"], branch)
+        self.assertEqual(self.agent.naming_inputs, [requirement])
 
     def test_design_retry_after_interrupted_worktree_document_write(self):
         self.task_id = self.create().json()["task_id"]

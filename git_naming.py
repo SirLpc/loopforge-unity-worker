@@ -5,6 +5,7 @@ from collections.abc import Callable
 from unicodedata import category, normalize
 
 
+LITE_GIT_NAMING_VERSION = 2
 TASK_BRANCH_PREFIX = "ai/task-"
 MAX_BRANCH_SLUG = 48
 MAX_TASK_TITLE = 60
@@ -26,12 +27,29 @@ def valid_task_branch(branch: object, task_id: object) -> bool:
             and len(name) <= MAX_BRANCH_SLUG and BRANCH_SLUG.fullmatch(name) is not None)
 
 
+def task_git_metadata(task: dict) -> dict:
+    if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+        metadata = task.get("git_naming")
+        return metadata if isinstance(metadata, dict) else {}
+    return task.get("clarification") or {}
+
+
 def matches_task_branch(task: dict) -> bool:
     task_id, branch = task.get("task_id"), task.get("task_branch")
     if not valid_task_branch(branch, task_id):
         return False
-    clarification = task.get("clarification") or {}
-    return branch == clarification.get("git_branch", legacy_task_branch(task_id))
+    legacy = legacy_task_branch(task_id)
+    metadata = task_git_metadata(task)
+    if task.get("git_naming_version") == LITE_GIT_NAMING_VERSION:
+        return branch != legacy and branch == metadata.get("git_branch")
+    return branch == metadata.get("git_branch", legacy)
+
+
+def short_english_slug(requirement: str) -> str:
+    heading = requirement.strip()
+    if len(heading) <= MAX_BRANCH_SLUG and re.fullmatch(r"[a-zA-Z0-9]+(?:[ -]+[a-zA-Z0-9]+)*", heading):
+        return re.sub(r"[ -]+", "-", heading.lower())
+    return ""
 
 
 def _clean_title(value: str) -> str:
@@ -57,7 +75,7 @@ def task_git_names(task_id: str, requirement: str, title: str, slug: str,
 
 
 def task_commit_message(task: dict, action: str, *, attempt: int | None = None) -> str | None:
-    title = (task.get("clarification") or {}).get("git_title")
+    title = task_git_metadata(task).get("git_title")
     if not title:
         return None
     message = f"{action}：{title}\n\nUnity-Task: {task['task_id']}"

@@ -18,7 +18,10 @@ from codex_executor import (
     STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
 )
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
-from git_naming import legacy_task_branch, task_commit_message, task_git_names, valid_task_branch
+from git_naming import (
+    LITE_GIT_NAMING_VERSION, legacy_task_branch, matches_task_branch, short_english_slug, task_commit_message,
+    task_git_metadata, task_git_names, valid_task_branch,
+)
 from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
 from process_runner import ProcessRunner, StageError
@@ -383,7 +386,7 @@ class DevelopmentWorker:
         if task.get("workflow_mode") == "staged-feature":
             task.update(implementation_attempt=0, verification=None, git_naming_version=1)
             if task.get("workflow_id"):
-                task["flexible_development"] = True
+                task.update(flexible_development=True, git_naming_version=LITE_GIT_NAMING_VERSION)
         return task
 
     @staticmethod
@@ -993,10 +996,42 @@ class DevelopmentWorker:
         git.adopt_checkpoint(ctx, {**ctx.task, "approved_revision": receipt["tree"]}, receipt["commit_sha"])
         return receipt
 
+    def lite_task_branch(self, ctx) -> str:
+        task = ctx.task
+        if task.get("git_naming_version") != LITE_GIT_NAMING_VERSION:
+            return legacy_task_branch(task["task_id"])
+        assignment = task.get("prepare_assignment")
+        if "git_naming" not in task and not assignment:
+            requirement = self.clean_output(task["requirement"])
+            slug = short_english_slug(requirement)
+            title = requirement.strip() if slug else ""
+            if not slug and (name_task := getattr(ctx.workspace.agent, "name_lite_task", None)):
+                try:
+                    result = name_task(ctx, requirement[:2000])
+                except StageError as error:
+                    if error.kind not in {"agent_failed", "unsupported", "timeout", "output_limit"}:
+                        raise
+                    result = None
+                except OSError:
+                    result = None
+                if isinstance(result, dict):
+                    if isinstance(result.get("git_title"), str):
+                        title = self.clean_output(result["git_title"])
+                    if isinstance(result.get("git_slug"), str):
+                        slug = self.clean_output(result["git_slug"])
+            ctx.check_cancelled()
+            title, branch = task_git_names(task["task_id"], requirement, title, slug, redact=self.clean_output)
+            ctx.save(git_naming={"git_title": title, "git_branch": branch})
+        branch = task_git_metadata(task).get("git_branch")
+        if not matches_task_branch({**task, "task_branch": branch}) or (
+                assignment and assignment.get("task_branch") != branch):
+            raise StageError("workspace_changed", "Recorded task branch does not match its prepare assignment")
+        return branch
+
     def prepare_lite(self, ctx):
         task, git = ctx.task, ctx.workspace.git
         if not task["base_commit"]:
-            branch = legacy_task_branch(task["task_id"])
+            branch = self.lite_task_branch(ctx)
             ctx.save(**git.prepare(ctx, branch, repair_baseline=True))
         if task.get("baseline"):
             assert_baseline(ctx)

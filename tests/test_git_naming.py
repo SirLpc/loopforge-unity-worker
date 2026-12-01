@@ -25,3 +25,15 @@ class GitNamingTests(unittest.TestCase):
         title, branch = git_naming.task_git_names(TASK_ID, "", "```\n修复\x00\u202e\t菜单 " + "字" * 80, "s" * 100)
         self.assertEqual(title, "修复 菜单 " + "字" * 54)
         self.assertEqual(branch, f"ai/task-{'s' * 48}-{SUFFIX}")
+
+    def test_lite_branch_requires_the_exact_persisted_ref_for_the_task(self):
+        branch = f"ai/task-fix-menu-focus-{SUFFIX}"
+        task = {"task_id": TASK_ID, "task_branch": branch, "git_naming_version": 2,
+                "git_naming": {"git_title": "修复菜单焦点", "git_branch": branch}}
+        self.assertTrue(git_naming.matches_task_branch(task))
+        for wrong in (f"ai/task-update-panel-{SUFFIX}", "ai/task-fix-menu-focus-" + "2" * 32,
+                      f"ai/task-{SUFFIX}"):
+            with self.subTest(branch=wrong):
+                self.assertFalse(git_naming.matches_task_branch({**task, "task_branch": wrong}))
+        self.assertFalse(git_naming.matches_task_branch({**task, "git_naming": {},
+                                                        "task_branch": f"ai/task-{SUFFIX}"}))

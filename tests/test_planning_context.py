@@ -201,6 +201,21 @@ class FeatureContextTests(unittest.TestCase):
         with patch.dict(self.bodies, {"doc-plan": b"different"}), self.assertRaises(ContextError):
             self.context()
 
+    def test_lite_readable_branch_is_bound_to_prepare_evidence(self):
+        from workflow_approval import verify_approval
+
+        self.use_lite_snapshot()
+        suffix = self.task_id.replace("-", "")
+        branch = f"ai/task-keep-workwindow-panel-{suffix}"
+        self.set_feature_evidence("prepare", task_branch=branch)
+        self.set_feature_checkout(branch)
+        claims = verify_approval(self.context()["approval"], self.key, 1001)
+        self.assertEqual(claims["commit_sha"], "d" * 40)
+
+        self.set_feature_checkout(f"ai/task-update-other-panel-{suffix}")
+        with self.assertRaises(ContextError):
+            self.context()
+
     def test_lite_design_receives_full_retry_reason(self):
         self.use_lite_snapshot()
         nodes = self.run["nodes"]
