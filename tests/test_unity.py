@@ -46,6 +46,45 @@ class UnityEvidenceTests(unittest.TestCase):
                 self.assertEqual(failure.exception.result["log"], log.name)
                 self.assertEqual(lock.exists(), remains)
 
+    def test_batch_splash_rewrite_preserves_other_edits_and_unverified_exits(self):
+        from git_workspace import GitWorkspace
+        from process_runner import StageError
+        from unity_executor import UnityExecutor
+
+        original = b"  m_ShowUnitySplashScreen: 0\r\n  m_ShowUnitySplashLogo: 1\r\n"
+        rewritten = b"  m_ShowUnitySplashScreen: 1\r\n  m_ShowUnitySplashLogo: 1\r\n"
+        unrelated = b"  m_ShowUnitySplashScreen: 1\r\n  m_ShowUnitySplashLogo: 0\r\n"
+        for failure, editor_output, expected in (
+            (None, unrelated, unrelated),
+            ("recovery_required", rewritten, rewritten),
+            ("cancelled", rewritten, original),
+        ):
+            with self.subTest(failure=failure), test_directory() as project:
+                (project / ".git").mkdir()
+                path = project / "ProjectSettings/ProjectSettings.asset"
+                path.parent.mkdir()
+                path.write_bytes(original)
+                cfg = SimpleNamespace(project=project, unity_exe="Unity.exe", unity_version="2022.3.62f3",
+                                      unity_timeout=5)
+                executor = UnityExecutor(cfg, git_workspace=GitWorkspace(cfg))
+
+                def run(*args, **kwargs):
+                    path.write_bytes(editor_output)
+                    if failure:
+                        raise StageError(failure, "Simulated process outcome")
+                    return SimpleNamespace(exit_code=0)
+
+                ctx = SimpleNamespace(artifact=lambda *args: project / "compile.log", run=run)
+                with patch.object(UnityExecutor, "validate"), patch("unity_executor.inspect_log",
+                       return_value=(None, cfg.unity_version, True, True)):
+                    if failure:
+                        with self.assertRaises(StageError) as error:
+                            executor.run(ctx, "compile")
+                        self.assertEqual(error.exception.kind, failure)
+                    else:
+                        executor.run(ctx, "compile")
+                self.assertEqual(path.read_bytes(), expected)
+
     def test_scoped_run_uses_literal_filters_and_checks_each_fixture(self):
         from process_runner import StageError
         from unity_executor import UnityExecutor

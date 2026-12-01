@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
@@ -654,6 +655,45 @@ class GitWorkspace:
             if preserve_mode:
                 temp.chmod(destination.stat().st_mode)
             temp.replace(destination)
+
+    @contextmanager
+    def preserve_splash_setting(self):
+        relative = (self.unity_prefix / "ProjectSettings/ProjectSettings.asset").as_posix()
+        path = self.root / relative
+
+        def read_settings():
+            try:
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve(strict=True) == path:
+                    return path.read_bytes()
+            except OSError:
+                pass
+            return b""
+
+        before = read_settings()
+        fields = list(re.finditer(rb"^  m_ShowUnitySplashScreen: ([01])(?=\r?$)", before, re.M))
+        if len(fields) != 1 or fields[0][1] != b"0":
+            yield
+            return
+
+        # Unity can serialize this preference during batch validation. Only
+        # restore the input when the entire file matches that one rewrite.
+        offset = fields[0].start(1)
+        expected = before[:offset] + b"1" + before[offset + 1:]
+        stopped = False
+        try:
+            yield
+            stopped = True
+        except StageError as error:
+            stopped = error.kind in {"cancelled", "timeout"}
+            raise
+        finally:
+            if stopped and read_settings() == expected:
+                assert_unity_closed(self.project)
+                try:
+                    self.write_worktree_file(relative, before, preserve_mode=True)
+                except OSError as error:
+                    raise StageError("unity_changed", "Could not restore the pre-validation splash setting") from error
 
     def uses_lfs(self, ctx, revision):
         code, _ = self.git(ctx, "grep", "-I", "-l", "-F", "filter=lfs", revision,

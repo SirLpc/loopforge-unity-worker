@@ -160,8 +160,9 @@ class DevelopmentWorker:
         for slot in slots.values():
             cfg = replace(slot.settings, sibling_checkouts=tuple(peer.settings.checkout for peer in slots.values()
                                                                   if peer.id != slot.id))
-            self.workspaces[slot.id] = SimpleNamespace(git=GitWorkspace(cfg),
-                                                        unity=UnityExecutor(cfg, permit=self.scheduler.unity_permit),
+            git = GitWorkspace(cfg)
+            unity = UnityExecutor(cfg, permit=self.scheduler.unity_permit, git_workspace=git)
+            self.workspaces[slot.id] = SimpleNamespace(git=git, unity=unity,
                                                         agent=agent or CodexExecutor(cfg), settings=cfg)
             if slot.id not in rejected:
                 self.check_cleanup_remnants(slot.id, cfg.project)

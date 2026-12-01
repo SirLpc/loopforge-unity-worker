@@ -243,9 +243,10 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
 
 
 class UnityExecutor:
-    def __init__(self, settings, *, permit=None):
+    def __init__(self, settings, *, permit=None, git_workspace=None):
         self.settings = settings
         self.permit = permit
+        self.git_workspace = git_workspace
 
     def validate(self):
         cfg = self.settings
@@ -286,9 +287,12 @@ class UnityExecutor:
             argv += ["-quit"]
         with self.permit(ctx) if self.permit else nullcontext():
             assert_unity_closed(cfg.project)
-            process = ctx.run(argv, mode, timeout=cfg.unity_timeout, env=system_env(), publish=True)
-            # ProcessRunner returns only after verifying that its process tree has stopped.
-            clear_exited_batch_lock(cfg.project)
+            preserve_settings = (self.git_workspace.preserve_splash_setting()
+                                 if self.git_workspace and mode != "startup_smoke" else nullcontext())
+            with preserve_settings:
+                process = ctx.run(argv, mode, timeout=cfg.unity_timeout, env=system_env(), publish=True)
+                # ProcessRunner returns only after verifying that its process tree has stopped.
+                clear_exited_batch_lock(cfg.project)
         if mode == "startup_smoke":
             if process.exit_code:
                 raise StageError("startup_failed", "Unity smoke failed", process.exit_code)

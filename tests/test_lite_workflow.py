@@ -239,6 +239,33 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.project, "branch", "--show-current"), branch)
         self.assertEqual(self.agent.naming_inputs, [requirement])
 
+    def test_prepare_returns_a_clean_slot_after_unity_reserializes_splash_setting(self):
+        settings = self.project / "ProjectSettings/ProjectSettings.asset"
+        baseline = b"%YAML 1.1\nPlayerSettings:\n  m_ShowUnitySplashScreen: 0\n  m_ShowUnitySplashLogo: 1\n"
+        settings.write_bytes(baseline)
+        git(self.project, "add", "ProjectSettings")
+        git(self.project, "commit", "-m", "Track Unity player settings")
+        git(self.project, "push", "origin", "main")
+        self.task_id = self.create().json()["task_id"]
+
+        run_fixture_tool = FixtureRunner.run
+
+        def run_with_splash_rewrite(runner, argv, cwd, prefix, **kwargs):
+            result = run_fixture_tool(runner, argv, cwd, prefix, **kwargs)
+            if argv[0] == sys.executable and "-batchmode" in argv:
+                settings.write_bytes(settings.read_bytes().replace(b"m_ShowUnitySplashScreen: 0",
+                                                                   b"m_ShowUnitySplashScreen: 1"))
+            return result
+
+        with patch.object(FixtureRunner, "run", run_with_splash_rewrite):
+            self.stage("prepare")
+
+        self.assertEqual(settings.read_bytes(), baseline)
+        self.stage("cancel")
+        release = self.stage("release", after_job=self.task()["job_id"])
+        self.assertTrue(release["stage_result"]["released"])
+        self.assertFalse(self.task()["lease"])
+
     def test_lite_prepare_uses_readable_ascii_heading_without_model_call(self):
         self.task_id = self.create(requirement="Fix menu focus").json()["task_id"]
         self.stage("prepare")
