@@ -15,7 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from git_naming import LITE_GIT_NAMING_VERSION
 from git_workspace import CACHES, OUTPUTS, SENSITIVE_DIRS, SECRET_SUFFIXES
 from planning import (
-    CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, ClarificationResult, LitePlanResult, PlanResult, TestModes,
+    BUG_LITE_DESIGN_RULES, CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, BugLitePlanResult,
+    ClarificationResult, LitePlanResult, PlanResult, TestModes, lite_plan_model,
 )
 from process_runner import StageError
 from unity_tdd import requires_red
@@ -370,10 +371,16 @@ class CodexExecutor:
         root = getattr(self.cfg, "superpowers_skills", None)
         if not root:
             raise StageError("skills_unavailable", "Configure Superpowers skills for staged design")
-        instructions, evidence = superpowers_instructions(root, LITE_DESIGN_SKILL_FILES)
-        prompt = "\n\n".join([LITE_DESIGN_RULES, instructions,
+        model = lite_plan_model(ctx.task)
+        files = LITE_DESIGN_SKILL_FILES
+        rules = [LITE_DESIGN_RULES]
+        if model is BugLitePlanResult:
+            rules.append(BUG_LITE_DESIGN_RULES)
+            files += ("systematic-debugging/SKILL.md",)
+        instructions, evidence = superpowers_instructions(root, files)
+        prompt = "\n\n".join([*rules, instructions,
                               "# Task and baseline data", json.dumps(briefing, ensure_ascii=False)])
-        return self._execute(ctx, prompt, "design-lite", LitePlanResult, skills={"superpowers": evidence})
+        return self._execute(ctx, prompt, "design-lite", model, skills={"superpowers": evidence})
 
     def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
         if review:

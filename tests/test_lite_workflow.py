@@ -27,6 +27,7 @@ from workflow_approval import sign_approval
 
 
 WORKFLOW = "game-feature-lite"
+BUG_LITE = {"workflow_id": "game-issue-fix-lite", "planning_profile": "issue-fix"}
 
 
 class VisualAgent:
@@ -205,7 +206,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(reworked["tdd_red"], checked["tdd_red"])
         self.assertEqual(reworked["test_report"]["playmode"]["runs"][0]["passed"], 1)
 
-    def prepare_fixture_correction(self, corrected="corrected greeting"):
+    def prepare_fixture_correction(self, corrected="corrected greeting", *, bug=False):
         tests = self.project / "Assets/TddTests"
         tests.mkdir(parents=True)
         (tests / "PlayTests.asmdef").write_text('{"name":"PlayTests","optionalUnityReferences":["TestAssemblies"]}')
@@ -234,7 +235,16 @@ class LiteWorkflowTests(unittest.TestCase):
                 (tests / "GreetingTest.cs").write_text(corrected + "\n")
             return {"success": True, "summary": "Update greeting"}
 
-        self.task_id = self.create().json()["task_id"]
+        request = BUG_LITE if bug else {}
+        if bug:
+            design["reproduction"] = {
+                "method": "test", "expected": "A new greeting plays", "actual": "The old greeting plays",
+                "steps": ["Play the greeting scene"], "hypothesis": "Playback selects the old string",
+                "evidence": "Current playback uses the original string",
+            }
+        admission = self.create(**request)
+        self.assertEqual(admission.status_code, 202, admission.text)
+        self.task_id = admission.json()["task_id"]
         self.stage("prepare")
         with patch.object(self.agent, "design_lite", return_value=design):
             self.stage("plan", feedback="")
@@ -244,6 +254,31 @@ class LiteWorkflowTests(unittest.TestCase):
         self.enterContext(patch.object(self.agent, "prepare_tdd_tests", create=True, side_effect=write_reproduction))
         self.enterContext(patch.object(self.agent, "execute", side_effect=implement_then_correct_fixture))
         return case
+
+    def test_bug_lite_revalidates_the_same_cases_after_fixture_correction(self):
+        case = self.prepare_fixture_correction(bug=True)
+        self.stage("run")
+        checked = self.task()
+        red = checked["tdd_red"]
+        self.assertEqual(red["runs"][0]["expected_failures"], [case])
+        self.assertEqual(red["previous_runs"][0]["expected_failures"], [case])
+        self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["passed"], 1)
+
+    def test_bug_lite_stops_after_three_verified_failed_repairs(self):
+        self.prepare_fixture_correction(bug=True)
+        attempts = []
+
+        def implement_wrong_greeting(ctx, prompt, **options):
+            attempts.append(len(attempts) + 1)
+            (self.project / "hello.txt").write_text(f"Wrong greeting {attempts[-1]}\n")
+            return {"success": True, "summary": "Attempted greeting repair"}
+
+        with patch.object(self.agent, "execute", side_effect=implement_wrong_greeting):
+            failure = self.stage("run", expected="failed")
+        self.assertEqual(failure["failure_kind"], "bug_investigation_required")
+        self.assertEqual(attempts, [1, 2, 3])
+        self.assertEqual(len(set(self.task()["bug_failed_candidates"])), 3)
+        self.assertEqual(self.action("run").status_code, 409)
 
     def test_lite_reverifies_a_corrected_fixture_before_publishing(self):
         from unity_executor import UnityExecutor

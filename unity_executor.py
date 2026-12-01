@@ -228,8 +228,18 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
         return {**counts, "expected_failures": sorted(matches), "failed_tests": failed_test_details(failed_cases)}
     if counts["failed"]:
         failed_cases = [case for case in cases if case.get("result") == "Failed"]
-        raise StageError("tests_failed", "Unity test cases failed",
-                         result={**counts, "failed_tests": failed_test_details(failed_cases)})
+        failure = {**counts, "failed_tests": failed_test_details(failed_cases)}
+        if required_passes:
+            required_names = set(required_passes)
+            failed_assertions = [case for case in failed_cases
+                                 if case.get("fullname") in required_names
+                                 and case.get("label") in (None, "", "Failure")
+                                 and case.get("site") in (None, "", "Test")]
+            failure["failed_required_tests"] = [
+                {"name": case.get("fullname"), "message": case.findtext("failure/message", "")[:4000]}
+                for case in failed_assertions
+            ]
+        raise StageError("tests_failed", "Unity test cases failed", result=failure)
     if not counts["passed"]:
         raise StageError("not_run", "No Unity tests passed or failed", result=counts)
     if outcome != "Passed" or counts["inconclusive"]:

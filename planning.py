@@ -1,11 +1,12 @@
 """Read-only source investigation and optional Unity baseline evidence."""
 
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES, task_checkout
+from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError
 from worker_config import validate_test_selection
 
@@ -80,6 +81,37 @@ class LitePlanResult(PlanModel):
         if isinstance(value, dict) and "test_before_implementation" not in value:
             return {**value, "test_before_implementation": False}
         return value
+
+
+class BugReproduction(PlanModel):
+    method: Literal["test", "manual"]
+    expected: ClarificationItem
+    actual: ClarificationItem
+    steps: list[ClarificationItem] = Field(min_length=1, max_length=20)
+    hypothesis: ClarificationItem
+    evidence: ClarificationItem
+
+
+class BugLitePlanResult(LitePlanResult):
+    reproduction: BugReproduction | None = None
+
+
+def lite_plan_model(task):
+    if lite_planning_profile(task.get("workflow_project_id"), task.get("workflow_id")) == "issue-fix":
+        return BugLitePlanResult
+    return LitePlanResult
+
+
+BUG_LITE_DESIGN_RULES = """Investigate this existing defect with systematic-debugging before planning
+a production change. Compare the working path and trace one causal hypothesis. In reproduction,
+record the observed and expected behavior, exact steps and environment, the hypothesis, and the
+observations that support it. Clearly mark assumptions and unverified runtime behavior. Specify the
+assertion and diagnostic values needed to test the hypothesis before editing production code.
+Use method test and set test_before_implementation true when a Unity fixture can exercise the
+original defect. Use method manual for a reproducible visual or hardware observation that cannot
+be automated, supply the manual reason and before/after retest steps, and set the flag false.
+If the evidence cannot support a testable hypothesis or a repeatable check, return the critical
+questions and set reproduction to null. Plan one minimal repair after its cause is confirmed."""
 
 
 CLARIFICATION_RULES = """Clarify this Unity requirement using the assigned read-only checkout.
@@ -284,12 +316,20 @@ def investigate_lite(ctx):
         if not isinstance(raw, dict):
             raise ValueError("Expected a structured design")
         evidence = {key: value for key, value in raw.items() if key == "superpowers"}
-        value = LitePlanResult.model_validate({key: value for key, value in raw.items() if key not in evidence})
+        value = lite_plan_model(task).model_validate({key: value for key, value in raw.items() if key not in evidence})
         if value.questions:
             raise StageError("planning_input_required", "The design needs more information to define acceptance criteria",
                              result={"questions": value.questions, **evidence})
         if not all((value.requirement_summary, value.spec, value.plan, value.acceptance_criteria, value.source_evidence)):
             raise ValueError("The design lacks required documents, acceptance criteria or source evidence")
+        if isinstance(value, BugLitePlanResult):
+            reproduction = value.reproduction
+            if reproduction is None:
+                raise ValueError("A defect plan requires reproduction evidence")
+            if (reproduction.method == "test") != value.test_before_implementation:
+                raise ValueError("Automated reproduction requires the test-first step")
+            if reproduction.method == "manual" and (not value.manual_reason or not value.manual_validation):
+                raise ValueError("Manual reproduction requires retest steps and a reason")
         final_scopes = selection(value.test_selection)
         if value.test_before_implementation and (not final_scopes or final_scopes.keys() - ctx.settings.test_modes):
             raise StageError("plan_evidence_invalid", "Unity tests before implementation require an enabled fixture scope")

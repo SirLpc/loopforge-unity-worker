@@ -34,6 +34,12 @@ def response(excerpt="old"):
     }
 
 
+BUG_SCOPE = {"workflow_project_id": "garden", "workflow_id": "garden-issue-fix-lite"}
+BUG_REPRODUCTION = {"method": "test", "expected": "Current greeting is played", "actual": "Old greeting is played",
+                    "steps": ["Open the greeting scene and play it."], "hypothesis": "Playback reads stale data.",
+                    "evidence": "The recorded playback displays the initial greeting."}
+
+
 class LitePlanningTests(unittest.TestCase):
     def setUp(self):
         root = self.enterContext(test_directory())
@@ -73,6 +79,29 @@ class LitePlanningTests(unittest.TestCase):
         self.assertEqual(result["spec"], "# Greeting design\n\nPreserve the existing greeting location.")
         self.assertEqual(result["plan"], "# Greeting plan\n\n- [ ] Verify the new greeting on playback.")
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+
+    def test_bug_lite_plan_requires_red_for_automated_reproduction(self):
+        self.ctx.task.update(BUG_SCOPE)
+        for changes in ({}, {"reproduction": BUG_REPRODUCTION},
+                        {"reproduction": {**BUG_REPRODUCTION, "method": "manual"}}):
+            self.agent.design_lite.return_value = {**response(), **changes}
+            with self.subTest(changes=changes):
+                with self.assertRaises(StageError) as caught:
+                    planning.investigate_lite(self.ctx)
+                self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+
+        manual = {**BUG_REPRODUCTION, "method": "manual"}
+        self.agent.design_lite.return_value = {
+            **response(), "reproduction": manual, "manual_validation": "Replay the scene; inspect the first frame.",
+            "manual_reason": "Observing the device output requires the target hardware.",
+        }
+        result = planning.investigate_lite(self.ctx)
+        self.assertEqual(result["reproduction"], manual)
+        self.assertFalse(result["test_before_implementation"])
+        self.agent.design_lite.return_value = {**response(), "questions": ["Which playback device was used?"]}
+        with self.assertRaises(StageError) as caught:
+            planning.investigate_lite(self.ctx)
+        self.assertEqual(caught.exception.kind, "planning_input_required")
 
     def test_plan_rejects_a_citation_that_does_not_match_source(self):
         self.agent.design_lite.return_value = response("made-up evidence")
@@ -219,6 +248,19 @@ class LiteCodexSkillsTests(unittest.TestCase):
             path.relative_to(self.skills).as_posix(): sha256(path.read_bytes()).hexdigest() for path in files}})
         for path in files:
             self.assertIn(path.read_text(encoding="utf-8"), options["data"].decode())
+
+    def test_bug_lite_plan_loads_debugging_and_requires_a_reproduction_method(self):
+        for name in ("brainstorming/SKILL.md", "writing-plans/SKILL.md"):
+            self.write_skill(name)
+        debugging = self.write_skill("systematic-debugging/SKILL.md")
+        self.ctx.task.update(BUG_SCOPE)
+        self.output = {**response(), "reproduction": BUG_REPRODUCTION, "test_before_implementation": True}
+        self.ctx.run.side_effect = self.codex_result
+
+        result = self.agent.design_lite(self.ctx, {"requirement": "Fix the old greeting"})
+        self.assertEqual(result["reproduction"], BUG_REPRODUCTION)
+        self.assertEqual(result["superpowers"]["files"]["systematic-debugging/SKILL.md"],
+                         sha256(debugging.read_bytes()).hexdigest())
 
     def test_name_lite_task_uses_only_the_requirement_in_a_read_only_session(self):
         self.output = {"git_title": "修复菜单焦点", "git_slug": "fix-menu-focus"}

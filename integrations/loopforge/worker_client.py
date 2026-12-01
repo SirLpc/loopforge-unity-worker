@@ -203,6 +203,7 @@ def planning_artifact(task):
     return {
         **assignment, **{key: result[key] for key in ("plan_digest", "plan", "requirement_summary",
                                                       "acceptance_criteria", "test_selection", "source_evidence", "baseline")},
+        **({"reproduction": result["reproduction"]} if "reproduction" in result else {}),
         "request_id": operation_id(assignment["task_id"], "plan-revision", digest),
         "artifact_reference": handoff(task, {})["artifact_reference"],
     }

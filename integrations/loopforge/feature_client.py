@@ -272,8 +272,13 @@ class FeatureStage:
                 save_bytes(Path(name + ".md"), raw)
             plan.update(documents=documents, manual_validation=planning["manual_validation"],
                         prepared_commit=self.task["prepared_commit"])
-        return plan, {"需求": plan["requirement_summary"], "方案": plan["plan"], "验收标准": plan["acceptance_criteria"],
-                      "源码依据": plan["source_evidence"], "基线检查": plan["baseline"], "测试范围": plan["test_selection"]}
+        report = {"需求": plan["requirement_summary"], "方案": plan["plan"], "验收标准": plan["acceptance_criteria"],
+                  "源码依据": plan["source_evidence"], "基线检查": plan["baseline"], "测试范围": plan["test_selection"]}
+        if self.profile == "issue-fix":
+            require(isinstance(plan.get("reproduction"), dict), "The Bug plan has no reproduction evidence")
+            report["缺陷复现"] = plan["reproduction"]
+            report["源提交与准备提交"] = [plan["base_commit"], plan["prepared_commit"]]
+        return plan, report
 
     def implement(self):
         plan = self.source

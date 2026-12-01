@@ -1236,6 +1236,8 @@ class DevelopmentWorker:
             briefing["manual_validation"] = task["planning"]["manual_validation"]
             briefing["manual_reason"] = task["planning"]["manual_reason"]
             briefing["spec"] = task["planning"]["spec"]
+            if reproduction := task["planning"].get("reproduction"):
+                briefing["reproduction"] = reproduction
         return briefing
 
     def agent_implementation(self, ctx, diagnostics=None):
@@ -1282,6 +1284,10 @@ class DevelopmentWorker:
                 result = {"success": True, "summary": "Added regression coverage to the verified behavior", **red["skills"]}
             else:
                 rules = IMPLEMENT_RULES
+                if info.get("reproduction"):
+                    rules += ("\nUse systematic-debugging evidence to confirm the cause before changing production code. "
+                              "After a failed repair, compare the new diagnostics with the original reproduction and "
+                              "test one revised hypothesis before attempting the next minimal repair.")
                 if named:
                     rules += (
                         "\nReturn git_subject as one concise Chinese line of up to 60 characters. "
@@ -1535,6 +1541,25 @@ class DevelopmentWorker:
         self.assert_same_revision(ctx, revision, unity=True)
         return result
 
+    def record_bug_reproduction_failure(self, ctx, revision, error):
+        planning = ctx.task.get("planning") or {}
+        if error.kind != "tests_failed" or (planning.get("reproduction") or {}).get("method") != "test":
+            return
+        proof = ctx.task["tdd_red"]
+        expected = {case["name"]: case["expected_message"] for case in proof["cases"] if case["expected_message"]}
+        if not any(name in expected and expected[name] in failed["message"]
+                   for failed in error.result.get("failed_required_tests", ()) if (name := failed["name"])):
+            return
+        candidates = ctx.task.get("bug_failed_candidates", [])
+        if revision not in candidates and any(not in_test_directories(path, proof) for path in
+                                              ctx.workspace.git.paths_between(ctx, proof["test_tree"], revision)):
+            candidates = [*candidates, revision]
+            ctx.save(bug_failed_candidates=candidates)
+        if len(candidates) >= 3:
+            raise StageError("bug_investigation_required", "Three verified repairs still reproduce the defect. "
+                             "Review the original cause and the failed candidates before continuing.",
+                             result={"candidate_trees": candidates, **error.result}) from error
+
     def stage_test(self, ctx):
         compile_report = ctx.task["compile_report"]
         revision = compile_report["revision"]
@@ -1577,6 +1602,7 @@ class DevelopmentWorker:
                         report["runs"].append({"status": error.kind, "scope": scope, **error.result})
                         report["status"] = error.kind
                         ctx.save(test_report=reports)
+                        self.record_bug_reproduction_failure(ctx, revision, error)
                         raise
                     report["runs"].append({"status": "passed", "scope": scope, **result})
                     ctx.save(test_report=reports)
