@@ -225,6 +225,34 @@ class PlanningTests(unittest.TestCase):
         self.assertTrue(next_task["lease"])
         self.assertEqual(next_task["slot_id"], old_task["slot_id"])
 
+    def test_cancelled_runs_release_their_slot_and_leave_the_queue(self):
+        previous = self.create(workflow_mode="staged-feature", workflow_project_id="game", workflow_run_id="run-1")
+        cancelled = self.create(workflow_mode="staged-feature", workflow_project_id="game", workflow_run_id="run-2")
+        pending = self.create(workflow_mode="staged-feature", workflow_project_id="game", workflow_run_id="run-3")
+        self.assertEqual(self.wait(self.action(previous, "clarify"))["status"], "succeeded")
+        cancelled_job = self.action(cancelled, "clarify", queue_wait_seconds=30)
+        pending_job = self.action(pending, "clarify", queue_wait_seconds=30)
+        self.assertEqual(cancelled_job.json()["status"], "queued")
+        self.assertEqual(pending_job.json()["status"], "queued")
+
+        def platform_call(path):
+            run_id = path.split("/")[3]
+            status = {"run-1": "cancelled", "run-2": "cancelled", "run-3": "running"}[run_id]
+            self.assertEqual(path, f"/api/runs/{run_id}/wait?timeoutSec=0")
+            return {"runId": run_id, "projectId": "game", "status": status, "terminal": status == "cancelled"}
+
+        self.reconcile(platform_call)
+        self.assertEqual(self.task(previous)["status"], "cancelled")
+        self.assertTrue(self.task(previous)["lease"])
+        self.assertEqual(self.wait(cancelled_job)["status"], "cancelled")
+        self.assertIsNone(self.task(cancelled)["slot_id"])
+
+        self.reconcile(platform_call)
+        self.assertEqual(self.wait(pending_job)["status"], "succeeded")
+        self.assertFalse(self.task(previous)["lease"])
+        self.assertTrue(self.task(pending)["lease"])
+        self.assertEqual(self.task(pending)["slot_id"], self.task(previous)["slot_id"])
+
     def test_deleted_run_waits_for_its_running_job_to_stop_before_release(self):
         task_id = self.create(workflow_mode="staged-feature", workflow_project_id="game")
         started = threading.Event()
@@ -261,6 +289,12 @@ class PlanningTests(unittest.TestCase):
         for lookup in (
             lambda path: self.run_missing(path, b"404 page not found"),
             lambda path: {"runId": "run-123", "projectId": "game", "status": "waiting", "terminal": False, "timedOut": False},
+            lambda path: {"runId": "run-123", "projectId": "game", "status": "failed", "terminal": True},
+            lambda path: {"runId": "run-123", "projectId": "game", "status": "running", "terminal": False,
+                          "cancelRequested": True},
+            lambda path: {"runId": "run-123", "projectId": "game", "status": "cancelled", "terminal": False},
+            lambda path: {"runId": "run-123", "projectId": "other", "status": "cancelled", "terminal": True},
+            lambda path: {"runId": "run-other", "projectId": "game", "status": "cancelled", "terminal": True},
         ):
             self.reconcile(lookup)
             self.assertEqual(self.task(task_id)["job_id"], current)

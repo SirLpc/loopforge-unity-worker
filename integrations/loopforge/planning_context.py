@@ -394,17 +394,20 @@ def service_client(base_url, secret):
     return call
 
 
-def run_was_deleted(platform_call, run_id):
+def run_cleanup_reason(platform_call, run_id, project_id):
     # The wait endpoint distinguishes a missing row from a storage failure.
     # The detail endpoint can return 404 when it fails to load related data.
     try:
-        platform_call(f"/api/runs/{run_id}/wait?timeoutSec=0")
+        run = platform_call(f"/api/runs/{run_id}/wait?timeoutSec=0")
     except HTTPError as error:
         if error.code != 404:
             raise
         with error:
-            return json.loads(error.read(256)) == {"error": "run not found"}
-    return False
+            return "deleted" if json.loads(error.read(256)) == {"error": "run not found"} else None
+    if (isinstance(run, dict) and run.get("runId") == run_id and run.get("projectId") == project_id
+            and run.get("status") == "cancelled" and run.get("terminal") is True):
+        return "cancelled"
+    return None
 
 
 def reject_failed_feature_check(platform_call, worker_call, project_id, listed_task):
@@ -493,11 +496,12 @@ def reconcile_worker_tasks(platform_call, worker_call, project_id):
         else:
             action = "cancel"
         try:
-            if run_was_deleted(platform_call, run_id):
+            reason = run_cleanup_reason(platform_call, run_id, project_id)
+            if reason:
                 task_id, job_id = str(UUID(task["task_id"])), str(UUID(task["job_id"]))
-                request_id = str(uuid5(NAMESPACE_URL, f"unity-worker:deleted-run:{task_id}:{job_id}:{action}"))
+                request_id = str(uuid5(NAMESPACE_URL, f"unity-worker:{reason}-run:{task_id}:{job_id}:{action}"))
                 worker_call(f"/api/v1/tasks/{task_id}/{action}?after_job={job_id}", {"request_id": request_id})
-                logger.info("Requested Worker %s for task %s after deletion of %s", action, task_id, run_id)
+                logger.info("Requested Worker %s for task %s after %s was %s", action, task_id, run_id, reason)
             elif (task["job_action"] == "review" and task["job_status"] == task["status"] == "failed"
                   and task["lease"] and not task["cancel_requested"]):
                 reject_failed_feature_check(platform_call, worker_call, project_id, task)
@@ -601,7 +605,7 @@ def main():
     parser.add_argument("--approval-key-file", type=Path, help="Protected staged delivery signing key")
     parser.add_argument("--runner-workspaces", type=Path, required=True)
     parser.add_argument("--worker-url", help="Worker URL reachable from the Runner host")
-    parser.add_argument("--worker-token-file", type=Path, help="Protected Worker token for review rework and deleted run cleanup")
+    parser.add_argument("--worker-token-file", type=Path, help="Protected Worker token for review rework and cleanup of deleted or cancelled runs")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.project_id):
         parser.error("Provide the LoopForge project ID")
