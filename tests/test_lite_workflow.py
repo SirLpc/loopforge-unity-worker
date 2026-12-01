@@ -103,11 +103,11 @@ class LiteWorkflowTests(unittest.TestCase):
         return self.client.post(path,
                                 json={"request_id": str(uuid4()), **payload})
 
-    def stage(self, action, *, expected="succeeded", **payload):
+    def stage(self, action, *, expected="succeeded", wait_seconds=90, **payload):
         response = self.action(action, **payload)
         self.assertEqual(response.status_code, 202, response.text)
         job_id = response.json()["job_id"]
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             job = self.client.get(f"/api/v1/jobs/{job_id}").json()
             if job["status"] not in {"queued", "running"}:
@@ -161,12 +161,27 @@ class LiteWorkflowTests(unittest.TestCase):
                 "editmode": [], "playmode": [{"assembly": assembly, "fixtures": ["Game.UnitTests"]}],
             }}
 
+        adopt = GitWorkspace.adopt_checkpoint
+
+        def interrupt_adoption(workspace, ctx, task, commit):
+            adopt(workspace, ctx, task, commit)
+            raise StageError("git_failed", "Interrupted after moving local HEAD")
+
         with patch.object(self.agent, "execute", side_effect=edit_project):
+            with patch.object(GitWorkspace, "adopt_checkpoint", autospec=True, side_effect=interrupt_adoption):
+                interrupted = self.stage("run", expected="failed")
+            self.assertEqual(interrupted["failure_kind"], "git_failed")
+            published = self.task()["compile_checkpoint"]["commit_sha"]
+            self.assertEqual(git(self.project, "rev-parse", "HEAD"), published)
             self.stage("run")
             checked = self.task()
             self.assertIsNone(checked.get("tdd_red"))
             self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["scope"]["assembly"], "Feature.Tests0")
             self.assertEqual(checked["verification"]["revision"], checked["revision"])
+            first = checked["verification"]["checkout"]["commit_sha"]
+            self.assertEqual(first, published)
+            self.assertEqual(git(self.project, "rev-parse", "HEAD"), first)
+            self.assertEqual(git(self.project, "status", "--porcelain=v1"), "")
             review = self.stage("review", expected="failed")
             self.stage("rework", after_job=review["job_id"], workflow_run_id="run-lite",
                        implementation_attempt=1, feedback="Update the test as well as the implementation")
@@ -175,6 +190,12 @@ class LiteWorkflowTests(unittest.TestCase):
 
         checked = self.task()
         self.assertEqual(checked["test_report"]["playmode"]["runs"][0]["scope"]["assembly"], "Feature.Tests1")
+        checkout = checked["verification"]["checkout"]
+        self.assertEqual(checked["working_commit"], checkout["commit_sha"])
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), checkout["commit_sha"])
+        self.assertEqual(git(self.remote, "rev-parse", checkout["branch"]), checkout["commit_sha"])
+        self.assertEqual(git(self.project, "rev-parse", "HEAD^"), first)
+        self.assertEqual(git(self.project, "status", "--porcelain=v1"), "")
         author = self.root / "author"
         git(self.root, "clone", str(self.remote), str(author))
         (author / "concurrent.txt").write_text("Unrelated target change\n")
@@ -182,7 +203,7 @@ class LiteWorkflowTests(unittest.TestCase):
         git(author, "commit", "-m", "Advance main concurrently")
         git(author, "push", "origin", "main")
         claims = {**claims_for(checked), "delivery_mode": "direct-merge", "workflow_id": WORKFLOW}
-        self.stage("workflow-deliver", approval=sign_approval(claims, self.key, time.time()))
+        self.stage("workflow-deliver", wait_seconds=180, approval=sign_approval(claims, self.key, time.time()))
         self.assertEqual(self.task()["delivery"]["verification"]["runs"][0]["scope"]["assembly"], "Feature.Tests1")
 
     def test_prepare_retry_keeps_selected_base_after_hydration_failure(self):

@@ -1242,6 +1242,13 @@ class DevelopmentWorker:
             raise StageError("push_conflict", "Remote task branch does not point to the compiled commit")
         return checkout["commit_sha"]
 
+    def adopt_test_checkpoint(self, ctx, checkout):
+        commit = self.verified_checkout(ctx, checkout)
+        task = ctx.task
+        ctx.workspace.git.adopt_checkpoint(ctx, {**task, "approved_revision": task["revision"]}, commit)
+        if task_checkout(task) != commit:
+            ctx.save(working_commit=commit)
+
     def assert_same_revision(self, ctx, revision, *, unity=False):
         if ctx.workspace.git.snapshot(ctx, ctx.task).tree != revision:
             kind = "unity_changed" if unity else "workspace_changed"
@@ -1266,9 +1273,14 @@ class DevelopmentWorker:
         return result
 
     def stage_test(self, ctx):
-        revision = ctx.task["compile_report"]["revision"]
+        compile_report = ctx.task["compile_report"]
+        revision = compile_report["revision"]
         staged_feature = ctx.task.get("workflow_mode") == "staged-feature"
         lite = bool(ctx.task.get("workflow_id"))
+        if lite and (checkout := compile_report.get("checkout")):
+            # Test results and the remote receipt may survive an interrupted local adoption.
+            self.adopt_test_checkpoint(ctx, checkout)
+            return ctx.task["test_report"]
         self.assert_same_revision(ctx, revision)
         selection = ctx.task.get("test_selection")
         if staged_feature and not lite and not selection:
@@ -1324,8 +1336,10 @@ class DevelopmentWorker:
                 if snapshot.tree != revision:
                     raise StageError("workspace_changed", "The verified implementation changed before publication")
                 checkout = self.publish_compile_checkpoint(ctx, snapshot)
-                ctx.save(compile_report={**ctx.task["compile_report"], "checkout": checkout})
-            self.verified_checkout(ctx, ctx.task["compile_report"]["checkout"])
+                ctx.save(compile_report={**compile_report, "checkout": checkout})
+                self.adopt_test_checkpoint(ctx, checkout)
+            else:
+                self.verified_checkout(ctx, compile_report["checkout"])
         return reports
 
     def stage_review(self, ctx):
