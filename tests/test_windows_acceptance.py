@@ -1,11 +1,13 @@
 import os
+import sys
+from contextlib import chdir
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import test_directory
 from test_workspace import git
-from windows_unity_acceptance import direct_merge_acceptance, fixture_transport
+from windows_unity_acceptance import direct_merge_acceptance, fixture_transport, main
 
 
 class FixtureReady(Exception):
@@ -13,6 +15,20 @@ class FixtureReady(Exception):
 
 
 class MergeAcceptanceRemoteTests(unittest.TestCase):
+    def test_issue_fix_lite_cli_uses_the_real_fixture_and_bug_profile(self):
+        with test_directory() as root, chdir(root):
+            editor = root / "Unity.exe"
+            ocr = root / "ocr.exe"
+            editor.touch()
+            ocr.touch()
+            argv = ["acceptance", str(editor), "--direct-merge", "--issue-fix-lite", "--ocr-exe", str(ocr)]
+            with (patch.object(sys, "argv", argv),
+                  patch("windows_unity_acceptance.unity_product_version", return_value="2022.3.62f3"),
+                  patch("windows_unity_acceptance.UnityExecutor.run", return_value={"exit_code": 0}),
+                  patch("windows_unity_acceptance.direct_merge_acceptance") as accept):
+                self.assertEqual(main(), 0)
+            self.assertEqual(accept.call_args.kwargs, {"lite": True, "bug": True})
+
     def setup_traffic(self, root, rewrite=None):
         project, remote, other = root / "project", root / "origin.git", root / "other.git"
         project.mkdir()

@@ -25,11 +25,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compile-only", action="store_true")
     mode.add_argument("--direct-merge", action="store_true")
-    parser.add_argument("--feature-lite", action="store_true")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--feature-lite", action="store_true")
+    layout.add_argument("--issue-fix-lite", action="store_true")
     parser.add_argument("--ocr-exe", type=Path)
     args = parser.parse_args()
-    if args.feature_lite and (not args.direct_merge or not args.ocr_exe):
-        parser.error("--feature-lite requires --direct-merge and the installed --ocr-exe")
+    lite = args.feature_lite or args.issue_fix_lite
+    if lite and (not args.direct_merge or not args.ocr_exe):
+        parser.error("The Lite modes require --direct-merge and the installed --ocr-exe")
     exe = str(args.unity_exe.resolve(strict=True))
     version = unity_product_version(exe)
     if not version:
@@ -64,11 +67,11 @@ def main():
             encoding="utf-8",
         )
     if args.direct_merge:
-        prepare_merge_sources(project, lite=args.feature_lite)
+        prepare_merge_sources(project, lite=lite and not args.issue_fix_lite)
     settings = SimpleNamespace(project=project, unity_exe=exe, unity_version=version, unity_timeout=args.timeout)
     runner = ProcessRunner()
     ctx = SimpleNamespace(artifact=lambda label, suffix, kind: logs / f"{label}-{uuid4().hex[:8]}{suffix}",
-                          run=lambda argv, label, publish, **kw: runner.run(argv, project, logs / uuid4().hex, **kw))
+                          run=lambda argv, label, publish, cwd, **kw: runner.run(argv, cwd, logs / uuid4().hex, **kw))
     unity = UnityExecutor(settings)
     print(f"Disposable project and logs: {root}", flush=True)
     try:
@@ -78,7 +81,7 @@ def main():
             for mode in MODES:
                 scope = {"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}
                 print("baseline", unity.run(ctx, mode.lower(), scope=scope), flush=True)
-            direct_merge_acceptance(root, settings, args.ocr_exe, lite=args.feature_lite)
+            direct_merge_acceptance(root, settings, args.ocr_exe, lite=lite, bug=args.issue_fix_lite)
             return 0
         if not args.compile_only:
             for mode in ("editmode", "playmode"):
@@ -144,11 +147,20 @@ class MergeFixtureAgent:
 
     def design_lite(self, ctx, briefing):
         plan = self.plan(ctx, briefing)
-        return {**{key: plan[key] for key in ("requirement_summary", "acceptance_criteria",
-                                             "source_evidence", "test_selection")},
-                "spec": "# Feature value\n\nShow the new feature value in both modes.",
-                "plan": "# Implementation\n\nChange the Feature constant and run the two selected fixtures.",
-                "manual_validation": "", "manual_reason": "", "questions": []}
+        result = {**{key: plan[key] for key in ("requirement_summary", "acceptance_criteria",
+                                               "source_evidence", "test_selection")},
+                  "spec": "# Feature value\n\nShow the new feature value in both modes.",
+                  "plan": "# Implementation\n\nChange the Feature constant and run the two selected fixtures.",
+                  "manual_validation": "", "manual_reason": "", "questions": []}
+        if ctx.task.get("planning_profile") == "issue-fix":
+            result.update(test_before_implementation=True, reproduction={
+                "method": "test", "expected": "Both selectors return the new value.",
+                "actual": "The game uses the previous value.",
+                "steps": ["Read AcceptanceSample.Feature using each installed Unity test fixture."],
+                "hypothesis": "The Feature constant was left at the previous value.",
+                "evidence": "The prepared C# source contains the stale constant.",
+            })
+        return result
 
     def prepare_tdd_tests(self, ctx, prompt):
         value = int(ctx.task["requirement"].split()[-1])
@@ -188,7 +200,7 @@ class MergeFixtureAgent:
             check(script.read_text() == sample(value - 1, value - 1), "Unexpected starting feature or target")
             script.write_text(sample(value, value - 1), encoding="utf-8")
             session = "implementation"
-            if ctx.task.get("flexible_development"):
+            if ctx.task.get("flexible_development") and ctx.task.get("planning_profile") != "issue-fix":
                 for mode in MODES:
                     assembly = project / f"Assets/{mode}/{mode}.asmdef"
                     definition = json.loads(assembly.read_text())
@@ -225,7 +237,7 @@ def fixture_transport(checkout, remote, *args):
     return git(checkout, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", *args)
 
 
-def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False):
+def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False, bug=False):
     from fastapi.testclient import TestClient
     from test_workspace import git
     from worker import create_app
@@ -253,11 +265,11 @@ def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False):
     pool = PoolSettings("acceptance", identity, (slot,), direct_merge=True)
     app = create_app(ServiceSettings(pool.id, slot.id, {pool.id: pool}), agent=MergeFixtureAgent())
     with TestClient(app, headers={"Authorization": f"Bearer {settings.token}"}) as client:
-        for value in (1, 2):
-            merge_case(client, settings, remote, author, value, lite=lite)
+        for value in ((1,) if bug else (1, 2)):
+            merge_case(client, settings, remote, author, value, lite=lite, bug=bug)
 
 
-def merge_case(client, settings, remote, author, value, *, lite=False):
+def merge_case(client, settings, remote, author, value, *, lite=False, bug=False):
     from artifacts import task_directory
     from test_workflow_approval import claims_for
     from test_workspace import git
@@ -268,10 +280,12 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
         check(response.status_code == 202, f"{path}: {response.status_code} {response.text}")
         return response.json()
 
+    workflow_id = "Acceptance-issue-fix-lite" if bug else "Acceptance-feature-lite"
+    requirement = f"Repair the stale feature value. Expected {value}" if bug else f"Set the feature value to {value}"
     task_id = post("/api/v1/planning-tasks", workflow_run_id="run-" + uuid4().hex, workflow_mode="staged-feature",
-                   workflow_project_id="Acceptance", planning_profile="feature", pool_id="acceptance",
-                   requirement=f"Set the feature value to {value}", publish_checkpoints=True,
-                   delivery_mode="direct-merge", **({"workflow_id": "Acceptance-feature-lite"} if lite else {}))["task_id"]
+                   workflow_project_id="Acceptance", planning_profile="issue-fix" if bug else "feature",
+                   pool_id="acceptance", requirement=requirement, publish_checkpoints=True,
+                   delivery_mode="direct-merge", **({"workflow_id": workflow_id} if lite else {}))["task_id"]
     path = f"/api/v1/tasks/{task_id}"
     directory = task_directory(settings.logs, task_id)
 
@@ -310,7 +324,8 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
     checked = task()
     check(checked["verification"]["test_job_id"] == developed["job_id"] and not checked["review_result"],
           "Development must publish test evidence before independent review")
-    if lite:
+    red_evidence = {}
+    if lite and not bug:
         check(not checked.get("tdd_red"), "Flexible development must verify the final tests")
     else:
         for report in checked["tdd_red"]["runs"]:
@@ -318,6 +333,7 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
             red = read_test_results(directory / report["test_results"], report["scope"],
                                     expected_failures={f"{mode}Test.Runs": "Expected the new feature value"})
             check(red["failed"] == 1, "The fixture expected one verified red assertion")
+            red_evidence[mode] = {"xml": str(directory / report["test_results"]), **red}
     for mode in MODES:
         green = checked["test_report"][mode.lower()]["runs"][0]
         result = read_test_results(directory / green["test_results"], green["scope"], required_passes=[f"{mode}Test.Runs"])
@@ -326,7 +342,7 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
     approved = task()
     claims = claims_for(approved)
     if lite:
-        claims["workflow_id"] = "Acceptance-feature-lite"
+        claims["workflow_id"] = workflow_id
     source = claims["commit_sha"]
     fixture_transport(author, remote, "pull", "--ff-only", "origin", "main")
     (author / SCRIPT).write_text(sample(value - 1, value), encoding="utf-8")
@@ -351,6 +367,8 @@ def merge_case(client, settings, remote, author, value, *, lite=False):
           "Candidate does not have the expected parents")
     evidence = {"task": task_id, "job": job["job_id"], "source": source, "base": base, "candidate": candidate,
                 "target": target, "conflicts": journal["conflict_paths"]}
+    if bug:
+        evidence.update(workflow_id=workflow_id, reproduction=red_evidence)
     if value == 1:
         receipt = current["delivery"]
         checks = receipt["verification"]
