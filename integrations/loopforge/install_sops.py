@@ -556,7 +556,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
     if issue_fix_lite:
         if api("GET", source_path) != config or api("GET", route, missing=True) != live:
             raise RuntimeError("The source or Bug lite definition changed after preview")
-        if live and live["status"] == "published" and workflow_content(live) == workflow_content(value):
+        if (live and live["status"] == "published" and live.get("publishedRevision") == live["revision"]
+                and workflow_content(live) == workflow_content(value)):
             return {**report, "mode": "published", "revision": live["revision"]}
     # LoopForge checks the revision in the PUT body and reports a stale write as HTTP 409.
     saved = api("PUT", "/api/workflows", value)

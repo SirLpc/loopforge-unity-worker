@@ -206,7 +206,8 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(reworked["tdd_red"], checked["tdd_red"])
         self.assertEqual(reworked["test_report"]["playmode"]["runs"][0]["passed"], 1)
 
-    def prepare_fixture_correction(self, corrected="corrected greeting", *, bug=False):
+    def prepare_fixture_correction(self, corrected="corrected greeting", *, bug=False, plan_status="succeeded",
+                                   fixture="Game.UnitTests"):
         tests = self.project / "Assets/TddTests"
         tests.mkdir(parents=True)
         (tests / "PlayTests.asmdef").write_text('{"name":"PlayTests","optionalUnityReferences":["TestAssemblies"]}')
@@ -215,7 +216,7 @@ class LiteWorkflowTests(unittest.TestCase):
         git(self.project, "add", "Assets")
         git(self.project, "commit", "-m", "Declare the PlayMode test assembly")
         git(self.project, "push", "origin", "main")
-        scope = {"assembly": "PlayTests", "fixtures": ["Game.UnitTests"]}
+        scope = {"assembly": "PlayTests", "fixtures": [fixture]}
         case = "Game.UnitTests.Runs"
         selection = {"playmode": [scope]}
         design = {**self.agent.design_lite(None, None), "test_before_implementation": True,
@@ -247,13 +248,20 @@ class LiteWorkflowTests(unittest.TestCase):
         self.task_id = admission.json()["task_id"]
         self.stage("prepare")
         with patch.object(self.agent, "design_lite", return_value=design):
-            self.stage("plan", feedback="")
+            plan_job = self.stage("plan", feedback="", expected=plan_status)
+        if plan_status != "succeeded":
+            return plan_job
         planned = self.task()
         self.stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
                    plan_digest=planned["planning"]["plan_digest"])
         self.enterContext(patch.object(self.agent, "prepare_tdd_tests", create=True, side_effect=write_reproduction))
         self.enterContext(patch.object(self.agent, "execute", side_effect=implement_then_correct_fixture))
         return case
+
+    def test_bug_lite_plan_rejects_an_unrunnable_fixture(self):
+        job = self.prepare_fixture_correction(bug=True, plan_status="failed", fixture="Game.MissingFixture")
+        self.assertEqual(job["failure_kind"], "plan_evidence_invalid")
+        self.assertTrue(self.task()["lease"])
 
     def test_bug_lite_revalidates_the_same_cases_after_fixture_correction(self):
         case = self.prepare_fixture_correction(bug=True)
@@ -799,7 +807,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", "main^2"), last_rework)
         self.assert_commit_subject(self.remote, "main", "合入：更新问候语美术说明")
 
-    def test_manual_bug_changed_merge_tree_never_reaches_push(self):
+    def prepare_manual_bug(self):
         admission = self.create(**BUG_LITE)
         self.assertEqual(admission.status_code, 202, admission.text)
         self.task_id = admission.json()["task_id"]
@@ -821,6 +829,21 @@ class LiteWorkflowTests(unittest.TestCase):
         }):
             self.stage("review")
 
+    def test_manual_bug_stops_after_three_reviewed_candidates_reproduce_the_defect(self):
+        self.prepare_manual_bug()
+        for attempt in (1, 2, 3):
+            outcome = "failed" if attempt == 3 else "succeeded"
+            job = self.stage("rework", expected=outcome, workflow_run_id="run-lite",
+                             implementation_attempt=attempt, feedback="复测场景：旧设备显示问候语\n复测结果：仍复现")
+            if attempt != 3:
+                self.stage("run")
+                self.stage("review")
+        self.assertEqual(job["failure_kind"], "bug_investigation_required")
+        self.assertEqual(len(set(self.task()["bug_failed_candidates"])), 3)
+        self.assertTrue(self.task()["lease"])
+
+    def test_manual_bug_changed_merge_tree_never_reaches_push(self):
+        self.prepare_manual_bug()
         author = self.root / "author"
         git(self.root, "clone", "--branch", "main", str(self.remote), str(author))
         (author / "concurrent.txt").write_text("A newer main tree\n")

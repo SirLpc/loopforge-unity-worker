@@ -93,7 +93,7 @@ class BugReproduction(PlanModel):
 
 
 class BugLitePlanResult(LitePlanResult):
-    reproduction: BugReproduction | None = None
+    reproduction: BugReproduction | None
 
 
 def lite_plan_model(task):
@@ -244,7 +244,7 @@ def clarify_requirements(ctx):
     return value.model_dump()
 
 
-def record_baseline(ctx, compile_requested, test_scopes):
+def record_baseline(ctx, compile_requested, test_scopes, *, commit=None):
     checks = [("compile", None)] if compile_requested else []
     checks.extend((mode, scope) for mode, scopes in test_scopes.items() for scope in scopes)
     results = []
@@ -255,7 +255,7 @@ def record_baseline(ctx, compile_requested, test_scopes):
             if error.kind not in {"tests_failed", "compile_failed"}:
                 raise
             result = {"status": error.kind, **error.result}
-        assert_baseline(ctx)
+        assert_baseline(ctx, commit=commit)
         results.append({"mode": mode, "scope": scope, **result})
     return results
 
@@ -348,4 +348,15 @@ def investigate_lite(ctx):
                 raise
             raise StageError("plan_evidence_invalid", str(error)) from error
     result = value.model_dump(exclude={"questions"})
+    if isinstance(value, BugLitePlanResult) and value.test_before_implementation:
+        try:
+            result["reproduction_baseline"] = record_baseline(ctx, False, final_scopes, commit=commit)
+        except StageError as error:
+            if error.kind not in {"not_run", "test_execution_failed"}:
+                raise
+            raise StageError("plan_evidence_invalid", "The approved Unity fixtures could not run on the prepared baseline.",
+                             result={"test_selection": final_scopes, **error.result}) from error
+        if failed := next((check for check in result["reproduction_baseline"] if check["status"] == "compile_failed"), None):
+            raise StageError("compile_failed", "The prepared Unity baseline could not compile for fixture validation.",
+                             result=failed)
     return {**result, "test_selection": final_scopes, "baseline": baseline, **evidence}

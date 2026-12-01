@@ -277,6 +277,8 @@ class FeatureStage:
         if self.profile == "issue-fix":
             require(isinstance(plan.get("reproduction"), dict), "The Bug plan has no reproduction evidence")
             report["缺陷复现"] = plan["reproduction"]
+            if "reproduction_baseline" in plan:
+                report["基线夹具验证"] = plan["reproduction_baseline"]
             report["源提交与准备提交"] = [plan["base_commit"], plan["prepared_commit"]]
         return plan, report
 
@@ -355,7 +357,12 @@ class FeatureStage:
             if reason := self.task["planning"].get("manual_reason"):
                 sections["采用人工验收的原因"] = reason
             if (self.task["planning"].get("reproduction") or {}).get("method") == "manual":
-                sections["人工复测记录"] = "在当前审批的补充上下文中填写复测场景和实际结果。"
+                sections["人工复测记录"] = (
+                    "审批时在补充上下文中填写两行  \n"
+                    "复测场景：实际验证的场景与条件  \n"
+                    "复测结果：通过  \n"
+                    "原缺陷仍复现时，使用同样格式退回，并将结果填写为「仍复现」。"
+                )
         write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
                               "独立评审": result}, filename="test-report.md")
         return {**fields, "review_result": result}, {"独立评审": result}

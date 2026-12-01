@@ -329,11 +329,14 @@ class InstallSopsTests(unittest.TestCase):
             writes.append((method, path))
             if method == "PUT" and path == "/api/workflows":
                 self.assertEqual(value["id"], "garden-issue-fix-lite")
-                live["/api/workflows/garden-issue-fix-lite"] = {**value, "createdAt": "now", "revision": 1}
+                live["/api/workflows/garden-issue-fix-lite"] = {
+                    **value, "createdAt": "now", "revision": value["revision"] + 1,
+                }
                 return deepcopy(live["/api/workflows/garden-issue-fix-lite"])
             if method == "POST" and path == "/api/workflows/garden-issue-fix-lite/publish":
                 stored = live["/api/workflows/garden-issue-fix-lite"]
-                stored.update(status="published", revision=2, publishedRevision=2)
+                stored.update(status="published", revision=stored["revision"] + 1,
+                              publishedRevision=stored["revision"] + 1)
                 return deepcopy(stored)
             self.fail((method, path))
 
@@ -373,6 +376,18 @@ class InstallSopsTests(unittest.TestCase):
         install()
         self.assertEqual(install(publish=True, expected_revision=2)["revision"], 2)
         self.assertEqual(len(writes), 2)
+
+    def test_issue_fix_lite_completes_a_pending_publication(self):
+        install, live, writes, source = self.add_issue_fix_lite_fixture()
+        install()
+        install(publish=True, expected_revision=0)
+        existing = live["/api/workflows/garden-issue-fix-lite"]
+        existing.update(revision=2, publishedRevision=1)
+        install()
+        result = install(publish=True, expected_revision=2)
+        self.assertGreater(result["revision"], existing["revision"])
+        self.assertEqual(live["/api/workflows/garden-issue-fix-lite"]["publishedRevision"], result["revision"])
+        self.assertEqual(sum(method == "POST" for method, _ in writes), 2)
 
     def test_issue_fix_lite_rejects_stale_source_or_incompatible_worker(self):
         install, live, writes, source = self.add_issue_fix_lite_fixture()

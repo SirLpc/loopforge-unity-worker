@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import UUID, NAMESPACE_URL, uuid5
 
 from git_naming import legacy_task_branch, valid_task_branch
-from integrations.loopforge.worker_client import lite_planning_profile
+from integrations.loopforge.worker_client import lite_planning_profile, manual_retest_result
 
 
 PLANNING_PROFILES = ("feature", "ui", "issue-fix")
@@ -317,8 +317,10 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         if upstream == "accept":
             if raw != HUMAN_APPROVAL and not raw.startswith(HUMAN_APPROVAL + b"\n"):
                 raise ContextError("Current decision is not an approval by a human gate")
-            if manual_retest and not raw.partition("\n人工补充上下文：\n".encode())[2].strip():
-                raise ContextError("The current approval requires a manual retest note")
+            if manual_retest:
+                note = raw.partition("\n人工补充上下文：\n".encode())[2].decode("utf-8")
+                if manual_retest_result(note) != "通过":
+                    raise ContextError("The current approval requires the manual retest scenario and a passing result")
             claims = {k: v for k, v in binding.items() if k != "workflow_project_id"}
             claims.update(project_id=project_id, accept_attempt=prior["attempt"], test_job_id=test_job_id,
                           approval_artifact_id=meta["id"], approval_digest=meta["sha256"],

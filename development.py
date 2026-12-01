@@ -24,7 +24,7 @@ from git_naming import (
 )
 from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
-from integrations.loopforge.worker_client import lite_planning_profile
+from integrations.loopforge.worker_client import lite_planning_profile, manual_retest_result
 from process_runner import ProcessRunner, StageError
 from planning import assert_baseline, clarify_requirements, investigate, investigate_lite, validate_lite_test_selection
 from pull_requests import HostedPullRequests
@@ -1239,6 +1239,8 @@ class DevelopmentWorker:
             briefing["spec"] = task["planning"]["spec"]
             if reproduction := task["planning"].get("reproduction"):
                 briefing["reproduction"] = reproduction
+                if baseline_tests := task["planning"].get("reproduction_baseline"):
+                    briefing["reproduction_baseline"] = baseline_tests
         return briefing
 
     def agent_implementation(self, ctx, diagnostics=None):
@@ -1414,6 +1416,10 @@ class DevelopmentWorker:
             return implementation
         if ctx.job["action"] == "rework":
             task = ctx.task
+            if (not is_review_rework(task)
+                    and (task["planning"].get("reproduction") or {}).get("method") == "manual"
+                    and manual_retest_result(task["rework_feedback"]) == "仍复现"):
+                self.record_failed_bug_candidate(ctx, task["rework_base_tree"], {"manual_feedback": task["rework_feedback"]})
             if task.get("workflow_id") and (task.get("flexible_development") or not task.get("test_selection")):
                 current = ctx.workspace.git.snapshot(ctx, task).tree
                 if task.get("implementation_result"):
@@ -1551,15 +1557,19 @@ class DevelopmentWorker:
         if not any(name in expected and expected[name] in failed["message"]
                    for failed in error.result.get("failed_required_tests", ()) if (name := failed["name"])):
             return
+        if any(not in_test_directories(path, proof) for path in
+               ctx.workspace.git.paths_between(ctx, proof["test_tree"], revision)):
+            self.record_failed_bug_candidate(ctx, revision, error.result)
+
+    def record_failed_bug_candidate(self, ctx, revision, evidence):
         candidates = ctx.task.get("bug_failed_candidates", [])
-        if revision not in candidates and any(not in_test_directories(path, proof) for path in
-                                              ctx.workspace.git.paths_between(ctx, proof["test_tree"], revision)):
+        if revision not in candidates:
             candidates = [*candidates, revision]
             ctx.save(bug_failed_candidates=candidates)
         if len(candidates) >= 3:
             raise StageError("bug_investigation_required", "Three verified repairs still reproduce the defect. "
                              "Review the original cause and the failed candidates before continuing.",
-                             result={"candidate_trees": candidates, **error.result}) from error
+                             result={"candidate_trees": candidates, **evidence})
 
     def stage_test(self, ctx):
         compile_report = ctx.task["compile_report"]

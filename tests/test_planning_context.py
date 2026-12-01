@@ -273,9 +273,16 @@ class FeatureContextTests(unittest.TestCase):
         with self.assertRaisesRegex(ContextError, "manual retest"):
             self.context()
         approval = next(meta for meta in self.run["artifacts"] if meta["nodeId"] == "accept")
-        note = "\n人工批准继续\n\n人工补充上下文：\n重生场景复测，HUD 按预期恢复。\n".encode()
-        self.bodies[approval["id"]] = self.relay.HUMAN_APPROVAL + note
-        approval["sha256"] = sha256(self.bodies[approval["id"]]).hexdigest()
+        def record(text):
+            note = ("\n人工批准继续\n\n人工补充上下文：\n" + text + "\n").encode()
+            self.bodies[approval["id"]] = self.relay.HUMAN_APPROVAL + note
+            approval["sha256"] = sha256(self.bodies[approval["id"]]).hexdigest()
+
+        for text in ("稍后再测", "复测结果：通过", "复测场景：重生\n复测结果：仍复现"):
+            record(text)
+            with self.subTest(text=text), self.assertRaisesRegex(ContextError, "manual retest"):
+                self.context()
+        record("复测场景：重生后检查 HUD\n复测结果：通过")
         self.assertEqual(self.context()["approval"]["claims"]["approval_digest"], approval["sha256"])
         approval["attempt"] -= 1
         with self.assertRaises(ContextError):

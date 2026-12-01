@@ -29,6 +29,19 @@ def lite_planning_profile(project_id: str | None, workflow_id: str | None) -> st
     return None
 
 
+def manual_retest_result(note: str) -> str | None:
+    fields = {}
+    for line in note.splitlines():
+        label, separator, value = line.strip().replace(":", "：", 1).partition("：")
+        if separator and label in ("复测场景", "复测结果"):
+            if label in fields:
+                return None
+            fields[label] = value.strip()
+    if fields.get("复测场景") and fields.get("复测结果") in ("通过", "仍复现"):
+        return fields["复测结果"]
+    return None
+
+
 class ClientError(Exception):
     pass
 
@@ -203,7 +216,7 @@ def planning_artifact(task):
     return {
         **assignment, **{key: result[key] for key in ("plan_digest", "plan", "requirement_summary",
                                                       "acceptance_criteria", "test_selection", "source_evidence", "baseline")},
-        **({"reproduction": result["reproduction"]} if "reproduction" in result else {}),
+        **{key: result[key] for key in ("reproduction", "reproduction_baseline") if key in result},
         "request_id": operation_id(assignment["task_id"], "plan-revision", digest),
         "artifact_reference": handoff(task, {})["artifact_reference"],
     }

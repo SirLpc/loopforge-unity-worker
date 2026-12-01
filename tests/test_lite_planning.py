@@ -98,7 +98,9 @@ class LitePlanningTests(unittest.TestCase):
         result = planning.investigate_lite(self.ctx)
         self.assertEqual(result["reproduction"], manual)
         self.assertFalse(result["test_before_implementation"])
-        self.agent.design_lite.return_value = {**response(), "questions": ["Which playback device was used?"]}
+        self.agent.design_lite.return_value = {
+            **response(), "reproduction": None, "questions": ["Which playback device was used?"],
+        }
         with self.assertRaises(StageError) as caught:
             planning.investigate_lite(self.ctx)
         self.assertEqual(caught.exception.kind, "planning_input_required")
@@ -259,6 +261,10 @@ class LiteCodexSkillsTests(unittest.TestCase):
 
         result = self.agent.design_lite(self.ctx, {"requirement": "Fix the old greeting"})
         self.assertEqual(result["reproduction"], BUG_REPRODUCTION)
+        argv, _ = self.ctx.run.call_args.args
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertNotIn("default", schema["properties"]["reproduction"])
         self.assertEqual(result["superpowers"]["files"]["systematic-debugging/SKILL.md"],
                          sha256(debugging.read_bytes()).hexdigest())
 
