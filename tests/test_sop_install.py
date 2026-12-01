@@ -304,6 +304,92 @@ class InstallSopsTests(unittest.TestCase):
                 self.assertEqual([(book["id"], book["bindings"][0]["workflowId"]) for book in selected],
                                  [("feature-lite", "garden-feature-lite")])
 
+    def add_issue_fix_lite_fixture(self):
+        from copy import deepcopy
+
+        target = install_sops.Target("garden", "custom-sandbox", "https://worker.example.test")
+        source = install_sops.staged_feature_workflow(target, "worker", "context", "game",
+                                                      direct_merge=True, lite=True)
+        source.update(status="published", revision=6, publishedRevision=6)
+        source["nodes"][0].update(name="准备与基线检查", maxAttempts=5)
+        live = {
+            "/api/projects/garden": {"id": "garden", "workflowId": "garden-feature-lite"},
+            "/api/workflows/garden-feature-lite": source,
+            "/api/workflows/garden-issue-fix-lite": None,
+            "/api/projects/garden/credentials": {"credentials": [
+                {"id": "worker", "kind": "custom", "variables": ["UNITY_WORKER_URL", "UNITY_WORKER_TOKEN"]},
+                {"id": "context", "kind": "custom", "variables": ["UNITY_PLANNING_CONTEXT_TOKEN"]},
+            ]},
+        }
+        writes = []
+
+        def api(method, path, value=None, *, missing=False):
+            if method == "GET":
+                return deepcopy(live[path])
+            writes.append((method, path))
+            if method == "PUT" and path == "/api/workflows":
+                self.assertEqual(value["id"], "garden-issue-fix-lite")
+                live["/api/workflows/garden-issue-fix-lite"] = {**value, "createdAt": "now", "revision": 1}
+                return deepcopy(live["/api/workflows/garden-issue-fix-lite"])
+            if method == "POST" and path == "/api/workflows/garden-issue-fix-lite/publish":
+                stored = live["/api/workflows/garden-issue-fix-lite"]
+                stored.update(status="published", revision=2, publishedRevision=2)
+                return deepcopy(stored)
+            self.fail((method, path))
+
+        pool = self.settings["pools"]["game"]
+        pool.update(direct_merge=True, remote_identity="a" * 64)
+        self.responses["/api/v1/pools"]["pools"][0].update(direct_merge=True, base_branch="main",
+                                                         remote_identity="a" * 64)
+        self.responses["/api/v1/workers"]["workers"][0]["capabilities"] = [
+            "staged-feature-tdd", "staged-feature-checkpoints", "staged-feature-direct-merge", "staged-feature-lite",
+            "staged-issue-fix-lite",
+        ]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = {"direct_merge": True, "worker_api": self.probe, "settings": self.settings, "issue_fix_lite": True}
+
+        def install(**flags):
+            return install_sops.install_staged_feature(target, api, "game", root, **options, **flags)
+
+        return install, live, writes, source
+
+    def test_issue_fix_lite_preview_and_publish_use_current_feature_lite_as_source(self):
+        install, live, writes, source = self.add_issue_fix_lite_fixture()
+        preview = install()
+        self.assertEqual(writes, [])
+        candidate = json.loads(Path(preview["preview"]).read_text())
+        self.assertEqual(candidate["source_revision"], 6)
+        published = install(publish=True, expected_revision=0)
+        self.assertEqual(published["revision"], 2)
+        bug = live["/api/workflows/garden-issue-fix-lite"]
+        self.assertEqual((bug["name"], bug["sopLane"]), ("Unity 缺陷修复简化版", "repair"))
+        self.assertEqual([n["id"] for n in bug["nodes"]], [n["id"] for n in source["nodes"]])
+        self.assertEqual([n["name"] for n in bug["nodes"]], [n["name"] for n in source["nodes"]])
+        self.assertEqual(bug["edges"], source["edges"])
+        self.assertEqual(bug["nodes"][0]["maxAttempts"], 5)
+        self.assertEqual(bug["nodes"][4], source["nodes"][4])
+        self.assertEqual(bug["projectCredentialIds"], source["projectCredentialIds"])
+        self.assertEqual(live["/api/projects/garden"]["workflowId"], "garden-feature-lite")
+        install()
+        self.assertEqual(install(publish=True, expected_revision=2)["revision"], 2)
+        self.assertEqual(len(writes), 2)
+
+    def test_issue_fix_lite_rejects_stale_source_or_incompatible_worker(self):
+        install, live, writes, source = self.add_issue_fix_lite_fixture()
+        caps = self.responses["/api/v1/workers"]["workers"][0]["capabilities"]
+        caps.remove("staged-issue-fix-lite")
+        with self.assertRaisesRegex(RuntimeError, "staged-issue-fix-lite"):
+            install()
+        caps.append("staged-issue-fix-lite")
+        install()
+        source.update(revision=7, publishedRevision=7)
+        with self.assertRaisesRegex(RuntimeError, "preview"):
+            install(publish=True, expected_revision=0)
+        live["/api/workflows/garden-issue-fix-lite"] = {**source, "id": "garden-issue-fix-lite"}
+        with self.assertRaisesRegex(RuntimeError, "already in use"):
+            install()
+        self.assertEqual(writes, [])
+
     def test_lite_default_preserves_the_legacy_implicit_binding_id(self):
         target = install_sops.Target("garden", "sandbox", "https://worker.example.test")
         workflow = install_sops.staged_feature_workflow(target, "worker", "context", "garden", direct_merge=True, lite=True)

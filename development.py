@@ -383,6 +383,7 @@ class DevelopmentWorker:
                         and all((configured.superpowers_skills / name).is_file()
                                 for name in (*LITE_DESIGN_SKILL_FILES, *LITE_DEVELOPMENT_SKILL_FILES))):
                     capabilities.append("staged-feature-lite")
+                    capabilities.append("staged-issue-fix-lite")
         return {"worker_id": self.cfg.worker_id, "status": status, "task_id": current.get("task_id"),
                 "current_stage": current.get("current_stage"), **({"capabilities": capabilities} if capabilities else {})}
 

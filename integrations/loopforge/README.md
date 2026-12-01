@@ -103,6 +103,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Staged feature preview failed' }
 
 收到 HTTP 409 后重新预览并核对并发改动。平台的发布端点缺少 revision 条件，安装器会在发布前重新读取已保存的定义，并核对发布返回的内容。若发布结果与已保存定义不匹配，检查该 SOP 当前画布和版本历史，再决定是否恢复。
 
+### 缺陷修复简化版
+
+在同一项目使用安装器的 `--issue-fix-lite` 选项，从当前发布的功能简化版生成六步 Bug SOP。先用 `--preflight` 核对 Worker 的 `staged-issue-fix-lite` 能力。使用相同配置、池和输出目录预览，再加 `--publish --expected-revision` 并传入预览返回的目标版本。预览包含母版版本，发布时会核对两者。
+
+用隔离工程验证真实红绿结果、独立审查和审批后合入。正式启用时，在现有 Requirement Bot 的缺陷交接中显式选择该项目已发布的 Bug SOP。验收报告会列出需要人工复测的步骤。审批说明记录实际复测结果，候选内容变化时在合并节点等待人工处理。
+
+回退入口时恢复角色的上一版提示。已启动的任务按其工作流快照和租约接续。
+
 ## 生成 Script 节点内容
 
 在服务源代码目录用 python3 integrations/loopforge/worker_client.py render <命令> [参数] 生成节点正文，将输出完整复制进 SOP 的 Script 节点，语言选 Python。每个节点使用同一客户端实现。LoopForge 将 Python 节点正文交给 python3 -c，stdout 出现在节点输出。JSON 文件由节点产物定义收集。根目录执行，工作流运行目录按节点依赖挂载上游产物。 [脚本执行源码](https://github.com/Tencent/LoopForge/blob/main/internal/engine/node_execute.go) [产物挂载源码](https://github.com/Tencent/LoopForge/blob/main/internal/engine/artifacts.go)

@@ -1,6 +1,7 @@
 
 """Install the project-local Unity SOPs through the supported LoopForge API."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -16,9 +17,10 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, HTTPRedirectHandler, Request, build_opener
 
 from integrations.loopforge.planning_context import DIRECT_MERGE_CONSENT, feature_order
-from integrations.loopforge.worker_client import save_json
+from integrations.loopforge.worker_client import BUG_LITE_SUFFIX, save_json
 from worker_config import FEATURE_TOTAL_REWORK_LIMIT
 TAG = "unity-worker-formal"
+BUG_LITE_TAG = "unity-worker-issue-fix-lite"
 WINDOWS_PLANNING_TAG = "unity-worker-windows-planning"
 STARTERS = (
     ("feature", "Unity 功能交付", "generic-backend-delivery", "backend"),
@@ -400,6 +402,35 @@ def staged_feature_workflow(target, worker_credential, context_credential, pool_
     return definition(target, f"{target.project_id}-{key}", title, lane, nodes, (worker_credential, context_credential))
 
 
+def issue_fix_lite_workflow(target, source, pool_id):
+    if (source.get("id") != target.project_id + "-feature-lite"
+            or source.get("status") != "published"
+            or source.get("publishedRevision", source["revision"]) != source["revision"]
+            or not feature_order(source, target.project_id)):
+        raise RuntimeError("The source must be the published six-node feature lite workflow")
+    nodes = []
+    for node in source["nodes"]:
+        if node["type"] == "approval":
+            nodes.append(dict(node))
+            continue
+        try:
+            *prefix, script = shlex.split(node["script"])
+            args = ast.literal_eval(script.splitlines()[0].removeprefix("SOP_ARGS = "))
+            if (prefix != ["exec", "/usr/bin/python3", "-I", "-c"] or not isinstance(args, list)
+                    or not all(isinstance(arg, str) for arg in args)
+                    or args[0] != "feature-" + node["id"] or args.count("--pool") != 1
+                    or args[args.index("--pool") + 1] != pool_id):
+                raise ValueError("Unexpected script command or pool")
+        except (IndexError, KeyError, SyntaxError, TypeError, ValueError) as error:
+            raise RuntimeError("Incompatible source script for node " + node["id"]) from error
+        refreshed = script_node(node["id"], node["name"], render(*args))
+        nodes.append({**node, "script": refreshed["script"], "scriptLanguage": refreshed["scriptLanguage"]})
+    return {"id": target.project_id + "-" + BUG_LITE_SUFFIX, "projectId": target.project_id,
+            "name": "Unity 缺陷修复简化版", "sopLane": "repair", "status": "draft",
+            "sandboxProfileId": target.sandbox_profile, "tags": [TAG, BUG_LITE_TAG],
+            "projectCredentialIds": source["projectCredentialIds"], "nodes": nodes, "edges": source["edges"]}
+
+
 def staged_credential_ids(api, project_path, workflow):
     refs = workflow.get("projectCredentialIds", [])
     items = {entry["id"]: entry for entry in api("GET", project_path + "/credentials")["credentials"]}
@@ -427,21 +458,34 @@ def workflow_content(workflow, *, publishing=False):
 
 
 def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, expected_revision=None,
-                           direct_merge=False, worker_api=None, settings=None, lite=False):
+                           direct_merge=False, worker_api=None, settings=None, lite=False, issue_fix_lite=False):
+    if issue_fix_lite:
+        lite = direct_merge = True
     if direct_merge and publish and (type(expected_revision) is not int or expected_revision < (0 if lite else 1)):
         raise ValueError("Publishing direct merge requires --expected-revision from preview")
     if direct_merge and (worker_api is None or settings is None):
         raise ValueError("Direct merge requires the Worker API and selected pool config")
     source_id = target.project_id + "-feature"
     identifier = source_id + "-lite" if lite else source_id
+    if issue_fix_lite:
+        source_id += "-lite"
+        identifier = target.project_id + "-" + BUG_LITE_SUFFIX
     project_path = "/api/projects/" + target.project_id
     project = api("GET", project_path)
     if project.get("id") != target.project_id:
         raise RuntimeError("LoopForge project does not match --project-id")
     route = "/api/workflows/" + identifier
     live = api("GET", route, missing=True) if lite else api("GET", route)
-    config = live if live is not None else api("GET", "/api/workflows/" + source_id)
-    expected_id = identifier if live is not None else source_id
+    source_path = "/api/workflows/" + source_id
+    if issue_fix_lite and live is not None and (
+        live.get("id") != identifier or live.get("projectId") != target.project_id
+        or BUG_LITE_TAG not in live.get("tags", []) or live.get("generic")
+        or live.get("sopLane") != "repair" or not feature_order(live, target.project_id)
+    ):
+        raise RuntimeError("Bug lite workflow ID is already in use")
+    use_live = live is not None and not issue_fix_lite
+    config = live if use_live else api("GET", source_path)
+    expected_id = identifier if use_live else source_id
     if (config.get("id") != expected_id or config.get("projectId") != target.project_id
             or config.get("generic") or TAG not in config.get("tags", [])
             or config.get("status") not in ("draft", "published")
@@ -453,7 +497,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
         raise RuntimeError(f"Feature workflow revision changed: expected {expected_revision}, found {revision}")
     worker, context = staged_credential_ids(api, project_path, config)
     live_target = Target(target.project_id, config["sandboxProfileId"], target.worker_url)
-    graph = staged_feature_workflow(live_target, worker, context, pool_id, direct_merge=direct_merge, lite=lite)
+    graph = (issue_fix_lite_workflow(live_target, config, pool_id) if issue_fix_lite else
+             staged_feature_workflow(live_target, worker, context, pool_id, direct_merge=direct_merge, lite=lite))
     if direct_merge and not lite:
         existing = {n["id"]: n for n in live["nodes"]}
         for node in graph["nodes"]:
@@ -465,6 +510,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
                         node[key] = old[key]
     if live is None:
         value = {**graph, "revision": 0, "version": 1, "description": ""}
+    elif issue_fix_lite:
+        value = {**live, **{key: item for key, item in graph.items() if key != "status"}}
     else:
         value = {**live, "nodes": graph["nodes"], "edges": graph["edges"]}
     preview = output_dir / f"{identifier}-staged-preview.json"
@@ -477,6 +524,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
                      "worker_id": os.environ.get("UNITY_WORKER_ID", settings.get("worker_id", "worker-01")),
                      "pool": pool_id, **direct_merge_target(settings, pool),
                      "config_sha256": hashlib.sha256(encoded).hexdigest(), "workflow": value}
+        if issue_fix_lite:
+            candidate["source_revision"] = config["revision"]
     if publish and (direct_merge or preview.exists()):
         try:
             reviewed = json.loads(preview.read_text(encoding="utf-8"))
@@ -489,7 +538,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
             if json.dumps(reviewed, sort_keys=True) != json.dumps(candidate, sort_keys=True):
                 raise RuntimeError("The direct merge preview differs from the current workflow or selected pool config")
     if worker_api is not None:
-        health = preflight_worker(worker_api, settings, pool_id, staged_feature=True, direct_merge=direct_merge, lite=lite)
+        health = preflight_worker(worker_api, settings, pool_id, staged_feature=True, direct_merge=direct_merge,
+                                  lite=lite, issue_fix_lite=issue_fix_lite)
         save_json(output_dir / "worker-preflight.json", health)
     # Keep the exact input revision for recovery, even on repeated deployments.
     backup = output_dir / f"{identifier}-before.json"
@@ -503,6 +553,11 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
         save_json(preview, candidate)
         return {**report, "mode": "preview", "preview": str(preview)}
 
+    if issue_fix_lite:
+        if api("GET", source_path) != config or api("GET", route, missing=True) != live:
+            raise RuntimeError("The source or Bug lite definition changed after preview")
+        if live and live["status"] == "published" and workflow_content(live) == workflow_content(value):
+            return {**report, "mode": "published", "revision": live["revision"]}
     # LoopForge checks the revision in the PUT body and reports a stale write as HTTP 409.
     saved = api("PUT", "/api/workflows", value)
     if live is None and "createdAt" in saved:
@@ -510,7 +565,7 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
     if (saved.get("revision") not in (revision, revision + 1)
             or workflow_content(saved) != workflow_content(value)):
         raise RuntimeError(f"The saved feature workflow does not match the requested graph: {identifier}")
-    if api("GET", route) != saved:
+    if api("GET", route) != saved or (issue_fix_lite and api("GET", source_path) != config):
         raise RuntimeError(f"Feature workflow changed before publishing: {identifier}")
     # Publish has no revision precondition. Detect an intervening edit through its response.
     published = api("POST", route + "/publish", {})
@@ -519,6 +574,8 @@ def install_staged_feature(target, api, pool_id, output_dir, *, publish=False, e
             or published.get("publishedRevision", published.get("revision")) != published.get("revision")
             or workflow_content(published, publishing=True) != workflow_content(saved, publishing=True)):
         raise RuntimeError(f"The published feature workflow does not match the saved graph: {identifier}")
+    if issue_fix_lite and api("GET", route) != published:
+        raise RuntimeError("The current Bug lite definition differs from the published response")
     return {**report, "mode": "published", "revision": published["revision"]}
 
 
@@ -608,7 +665,7 @@ def direct_merge_target(settings, pool):
     return {"base_branch": branch, "remote_identity": identity}
 
 
-def preflight_worker(api, settings, pool_id, *, staged_feature=False, direct_merge=False, lite=False):
+def preflight_worker(api, settings, pool_id, *, staged_feature=False, direct_merge=False, lite=False, issue_fix_lite=False):
     if direct_merge:
         if not pool_id:
             raise ValueError("Direct merge requires a named pool")
@@ -619,6 +676,8 @@ def preflight_worker(api, settings, pool_id, *, staged_feature=False, direct_mer
     if len(workers) != 1 or workers[0]["worker_id"] != worker_id:
         raise RuntimeError(f"Worker endpoint does not match configured worker {worker_id}")
     worker = workers[0]
+    if issue_fix_lite and "staged-issue-fix-lite" not in worker.get("capabilities", []):
+        raise RuntimeError("Worker does not advertise the staged-issue-fix-lite capability")
     if lite and "staged-feature-lite" not in worker.get("capabilities", []):
         raise RuntimeError("Worker does not advertise the staged-feature-lite capability")
     if direct_merge and "staged-feature-direct-merge" not in worker.get("capabilities", []):
@@ -696,6 +755,7 @@ def main(argv=None):
     parser.add_argument("--pool", help="Use a named pool instead of the default pool")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--feature-lite", action="store_true", help="Preview or publish the separate six-step feature SOP")
+    layout.add_argument("--issue-fix-lite", action="store_true", help="Preview or publish the six-step Bug SOP")
     layout.add_argument("--staged-feature", action="store_true",
                         help="Preview or publish only the existing project feature SOP")
     layout.add_argument("--windows-planning", action="store_true",
@@ -707,6 +767,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.set_default and not args.feature_lite:
         parser.error("--set-default requires --feature-lite")
+    if args.issue_fix_lite:
+        args.feature_lite = True
     if args.feature_lite:
         args.direct_merge = True
     if args.direct_merge and not (args.staged_feature or args.feature_lite):
@@ -741,7 +803,8 @@ def main(argv=None):
     probe_url = endpoint(args.probe_url) if args.probe_url else worker_url
     if args.preflight:
         result = preflight_worker(call_factory(worker_token, probe_url), settings, pool_id,
-                                  staged_feature=args.staged_feature, direct_merge=args.direct_merge, lite=args.feature_lite)
+                                  staged_feature=args.staged_feature, direct_merge=args.direct_merge,
+                                  lite=args.feature_lite, issue_fix_lite=args.issue_fix_lite)
         save_json(args.output_dir / "worker-preflight.json", result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return
@@ -752,7 +815,8 @@ def main(argv=None):
         api = call_factory(require_env("UNITY_FORMAL_STUDIO_TOKEN"), endpoint(args.api_url))
         result = install_staged_feature(target, api, pool_id, args.output_dir, publish=args.publish,
                                         expected_revision=args.expected_revision, direct_merge=args.direct_merge,
-                                        worker_api=worker_api, settings=settings, lite=args.feature_lite)
+                                        worker_api=worker_api, settings=settings, lite=args.feature_lite,
+                                        issue_fix_lite=args.issue_fix_lite)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return
 
