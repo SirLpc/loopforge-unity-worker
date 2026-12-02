@@ -7,7 +7,6 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -18,7 +17,7 @@ from git_workspace import GitWorkspace
 from process_runner import StageError
 from support import test_directory
 from test_mvp import TOKEN
-from test_workflow import FixtureRunner
+from test_workflow import APPROVER, FixtureRunner
 from test_workflow_approval import claims_for
 from test_workspace import git, repository
 from worker import create_app
@@ -93,7 +92,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, env))
         self.enterContext(patch("unity_executor.unity_product_version", return_value="2022.3.62f3"))
         settings = replace(Settings.load(), expected_remote_identity=identity, workflow_approval_key=self.key,
-                           ocr_exe=sys.executable, test_assemblies={"playmode": ("PlayTests",)})
+                           ocr_exe=sys.executable, approval_token=APPROVER, test_assemblies={"playmode": ("PlayTests",)})
         slot = SlotSettings("slot", "game", True, settings)
         pool = PoolSettings("game", identity, (slot,), direct_merge=True)
         self.agent = VisualAgent()
@@ -111,12 +110,12 @@ class LiteWorkflowTests(unittest.TestCase):
                 "requirement": "Update the greeting artwork notes", **extra}
         return self.client.post("/api/v1/planning-tasks", json=body)
 
-    def action(self, action, *, after_job=None, **payload):
+    def action(self, action, *, after_job=None, operator=False, **payload):
         path = f"/api/v1/tasks/{self.task_id}/{action}"
         if after_job:
             path += f"?after_job={after_job}"
-        return self.client.post(path,
-                                json={"request_id": str(uuid4()), **payload})
+        headers = {"Authorization": f"Bearer {APPROVER}"} if operator else None
+        return self.client.post(path, headers=headers, json={"request_id": str(uuid4()), **payload})
 
     def stage(self, action, *, expected="succeeded", wait_seconds=90, **payload):
         response = self.action(action, **payload)
@@ -288,7 +287,11 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(len(set(self.task()["bug_failed_candidates"])), 3)
         self.assertEqual(self.action("run").status_code, 409)
 
-    def test_lite_reverifies_a_corrected_fixture_before_publishing(self):
+    def corrected_red(self, unity, options):
+        test = unity.settings.project / "Assets/TddTests/GreetingTest.cs"
+        return options.get("expected_failures") and test.read_text().strip() == "corrected greeting"
+
+    def test_lite_reverifies_a_corrected_fixture_in_the_resident_project(self):
         from unity_executor import UnityExecutor
 
         asset = Path("Assets/Derived.anim")
@@ -301,26 +304,35 @@ class LiteWorkflowTests(unittest.TestCase):
         git(self.project, "push", "origin", "main")
         case = self.prepare_fixture_correction()
         run = UnityExecutor.run
-        isolated_results = []
+        red_results = []
+        red_projects = []
+        worktree_counts = []
 
         def simulate_first_import(unity, ctx, mode, **options):
             result = run(unity, ctx, mode, **options)
-            if unity.settings.project != self.project and options.get("expected_failures"):
-                imported = unity.settings.project / asset
+            if self.corrected_red(unity, options):
+                project = unity.settings.project
+                imported = project / asset
                 self.assertEqual(imported.read_text(), "frozen animation\n")
-                if not isolated_results:
+                self.assertEqual((project / "hello.txt").read_text().strip(), "old")
+                if not red_results:
                     imported.write_text("reimported animation\n")
-                isolated_results.append(result["test_results"])
+                red_projects.append(project)
+                worktree_counts.append(len(git(self.project, "worktree", "list").splitlines()))
+                red_results.append(result["test_results"])
             return result
 
         with patch.object(UnityExecutor, "run", simulate_first_import):
             job = self.stage("run")
-        self.assertEqual(len(isolated_results), 2)
+        self.assertEqual(red_projects, [self.project, self.project])
+        self.assertEqual(worktree_counts, [1, 1])
+        self.assertEqual((self.project / "Library/cache").read_text(), "keep")
+        self.assertEqual((self.project / asset).read_text(), "frozen animation\n")
         checked = self.task()
         red = checked["tdd_red"]
         self.assertEqual(red["runs"][0]["expected_failures"], [case])
-        self.assertEqual(red["runs"][0]["import_warmup"]["test_results"], isolated_results[0])
-        self.assertEqual(red["runs"][0]["test_results"], isolated_results[1])
+        self.assertEqual(red["runs"][0]["import_warmup"]["test_results"], red_results[0])
+        self.assertEqual(red["runs"][0]["test_results"], red_results[1])
         self.assertEqual(git(self.project, "show", f"{red['test_tree']}:hello.txt"), "old")
         self.assertEqual(git(self.project, "show", f"{red['test_tree']}:Assets/TddTests/GreetingTest.cs"),
                          "corrected greeting")
@@ -378,22 +390,74 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(recovered["verification"]["test_job_id"], green["job_id"])
         self.assertEqual(git(self.project, "status", "--porcelain"), "")
 
-    def test_lite_retains_isolated_checkout_until_process_recovery_is_confirmed(self):
+    def test_red_cancellation_restores_the_uncommitted_candidate(self):
+        from unity_executor import UnityExecutor
+
+        retired = self.project / "retired.txt"
+        retired.write_text("retired\n")
+        (self.project / ".gitattributes").write_text("hello.txt text eol=lf\n")
+        git(self.project, "add", "retired.txt", ".gitattributes")
+        git(self.project, "commit", "-m", "Track the original file and its line ending policy")
+        git(self.project, "push", "origin", "main")
         self.prepare_fixture_correction()
-        scratch_home = self.root / "editor-temp"
-        scratch_home.mkdir()
-        with (patch.object(DevelopmentWorker, "validate_isolated_red",
-                           side_effect=StageError("recovery_required", "Could not verify that the process tree stopped")),
-              patch("git_workspace.gettempdir", return_value=str(scratch_home)),
-              patch("git_workspace.disk_usage", side_effect=lambda path: SimpleNamespace(free=int(path == scratch_home)))):
+        run = UnityExecutor.run
+        candidate = self.project / "hello.txt"
+        added = self.project / "added.txt"
+        raw_candidate = b"corrected greeting\r\n"
+        execute = self.agent.execute.side_effect
+
+        def keep_candidate_line_endings(ctx, prompt, **options):
+            result = execute(ctx, prompt, **options)
+            if "previous_failure" in json.loads(prompt.rsplit("\n\n", 1)[1]):
+                candidate.write_bytes(raw_candidate)
+                added.write_text("candidate-only\n")
+                retired.unlink()
+            return result
+
+        def stop_red(unity, ctx, mode, **options):
+            if self.corrected_red(unity, options):
+                self.assertEqual(unity.settings.project, self.project)
+                self.assertTrue(retired.is_file())
+                self.assertFalse(added.exists())
+                ctx.cancel.set()
+                raise StageError("cancelled", "Cancellation requested")
+            return run(unity, ctx, mode, **options)
+
+        with (patch.object(UnityExecutor, "run", stop_red),
+              patch.object(self.agent, "execute", side_effect=keep_candidate_line_endings)):
+            self.stage("run", expected="cancelled")
+        self.assertEqual(candidate.read_bytes(), raw_candidate)
+        self.assertEqual(added.read_text(), "candidate-only\n")
+        self.assertFalse(retired.exists())
+        self.assertEqual((self.project / "Library/cache").read_text(), "keep")
+        self.assertFalse(self.task().get("red_candidate_restore"))
+        self.assertFalse(self.task().get("verification"))
+
+    def test_red_candidate_is_restored_after_process_recovery(self):
+        from unity_executor import UnityExecutor
+
+        self.prepare_fixture_correction()
+        run = UnityExecutor.run
+
+        def unknown_process_exit(unity, ctx, mode, **options):
+            if self.corrected_red(unity, options):
+                raise StageError("recovery_required", "Could not verify that the process tree stopped")
+            return run(unity, ctx, mode, **options)
+
+        with patch.object(UnityExecutor, "run", unknown_process_exit):
             job = self.stage("run", expected="recovery_required")
         self.assertEqual(job["failure_kind"], "recovery_required")
         checked = self.task()
-        self.assertEqual(Path(checked["red_test_home"]), scratch_home)
-        root = scratch_home / checked["red_test_scratch"] / "repo"
-        self.assertTrue(root.is_dir())
+        self.assertTrue(checked["lease"])
+        self.assertTrue(checked.get("red_candidate_restore"))
         self.assertIsNone(checked["verification"])
-        self.assertEqual((self.project / "hello.txt").read_text(), "corrected greeting\n")
+        self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
+
+        self.stage("recover", operator=True, confirmed_stopped=True, note="Editor stopped")
+        self.assertEqual((self.project / "hello.txt").read_text().strip(), "corrected greeting")
+        self.assertFalse(self.task().get("red_candidate_restore"))
+        self.assertEqual((self.project / "Library/cache").read_text(), "keep")
+        self.stage("run")
 
     def test_lite_keeps_the_original_proof_if_the_revised_fixture_does_not_fail_on_base(self):
         self.prepare_fixture_correction(corrected="old")

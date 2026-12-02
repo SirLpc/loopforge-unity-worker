@@ -869,6 +869,7 @@ class DevelopmentWorker:
             elif action == "merge":
                 result = self.stage_direct_merge(ctx)
             elif action in {"release", "recover"}:
+                workspace.git.restore_red_candidate(ctx)
                 assert_unity_closed(ctx.settings.project)
                 workspace.git.cleanup_red_test_checkout(ctx)
                 if task.get("delivery_mode") == "direct-merge" and task.get("approval"):
@@ -1375,28 +1376,29 @@ class DevelopmentWorker:
         else:
             ctx.save(red_revalidation_tree=candidate)
         try:
-            return revalidate_red(ctx, candidate, self.validate_isolated_red)
+            return revalidate_red(ctx, candidate, self.validate_resident_red)
         except StageError as error:
             if error.kind not in {"tdd_red_failed", "compile_failed", "not_run", "tests_failed"}:
                 raise
             raise StageError("tdd_red_revalidation_failed", f"Revised tests did not reproduce the approved failure: {error}",
                              error.exit_code, error.result) from error
 
-    def validate_isolated_red(self, ctx, checkout, mode, tree, **kwargs):
-        unity = UnityExecutor(checkout.cfg, permit=ctx.workspace.unity.permit, git_workspace=checkout)
+    def validate_resident_red(self, ctx, mode, tree, **kwargs):
+        git = ctx.workspace.git
         warmup = None
         for attempt in range(2):
-            checkout.assert_clean(ctx)
-            report = unity.run(ctx, mode, **kwargs)
-            if checkout.text(ctx, "rev-parse", "HEAD^{tree}") != tree:
-                raise StageError("unity_changed", "The isolated red test checkout changed during validation")
-            if attempt == 0 and checkout.restore_isolated_import_outputs(ctx, tree):
-                warmup = {key: report[key] for key in ("log", "test_results")}
-                continue
-            checkout.assert_clean(ctx)
-            if warmup:
-                report["import_warmup"] = warmup
-            return report
+            report = ctx.workspace.unity.run(ctx, mode, **kwargs)
+            actual = git.snapshot(ctx, ctx.task).tree
+            if actual == tree:
+                if warmup:
+                    report["import_warmup"] = warmup
+                return report
+            paths = git.paths_between(ctx, tree, actual)
+            if attempt or not git.red_import_paths(ctx, tree, actual, paths):
+                raise StageError("unity_changed", "The resident red test checkout changed during validation")
+            git.restore_tree_paths(ctx, actual, tree, paths)
+            self.assert_same_revision(ctx, tree)
+            warmup = {key: report[key] for key in ("log", "test_results")}
 
     def stage_fix(self, ctx):
         resume_review = ctx.job["action"] == "rework" and ctx.task.get("resume_red_revalidation")

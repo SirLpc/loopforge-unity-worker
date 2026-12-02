@@ -75,21 +75,18 @@ def revalidate_red(ctx, candidate, validate):
         raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED, result={"test_paths": paths})
     tree = git.replace_test_sources(ctx, proof["test_tree"], candidate, paths)
     if set(git.paths_between(ctx, proof["test_tree"], tree)) != set(paths):
-        raise StageError("tdd_scope_invalid", "The isolated red tree differs outside the revised test sources")
+        raise StageError("tdd_scope_invalid", "The red test tree differs outside the revised test sources")
 
     cases = [case for case in proof["cases"] if case["expected_message"] is not None]
     groups = approved_cases(cases, ctx.task["test_selection"])
     if not groups:
         raise StageError("tdd_red_failed", "Red revalidation requires approved failing cases")
     runs = []
-    with git.red_test_checkout(ctx, tree) as checkout:
+    with git.red_test_checkout(ctx, candidate, tree):
         for (mode, assembly), (fixtures, failures) in groups.items():
             scope = {"assembly": assembly, "fixtures": sorted(fixtures)}
-            report = validate(ctx, checkout, mode, tree, scope=scope, expected_failures=failures)
+            report = validate(ctx, mode, tree, scope=scope, expected_failures=failures)
             runs.append({"scope": scope, **report})
-    # The resident checkout stayed leased while the isolated editor ran.
-    if git.snapshot(ctx, ctx.task).tree != candidate:
-        raise StageError("workspace_changed", "Candidate changed during red revalidation")
     return {**proof, "test_tree": tree, "red_tree": tree, "runs": runs,
             "previous_test_tree": proof["test_tree"], "previous_runs": proof["runs"]}
 

@@ -5,11 +5,11 @@ import os
 import re
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
-from shutil import disk_usage
-from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from shutil import copy2, copyfile, copymode, rmtree
+from tempfile import TemporaryDirectory
 from threading import Event
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -109,10 +109,11 @@ class GitWorkspace:
         self.ignored_cache_paths = tuple(PurePosixPath(path.lower())
                                          for path in getattr(settings, "ignored_cache_paths", ()))
 
-    def git(self, ctx, *args, allowed=(0,), data=None, index=None, limit=8_000_000, read=None, reflog_action=None):
+    def git(self, ctx, *args, allowed=(0,), data=None, index=None, limit=8_000_000, read=None, reflog_action=None,
+            lfs_smudge=False):
         env = {
             **system_env(), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
-            "GIT_LFS_SKIP_SMUDGE": "1", "GIT_LITERAL_PATHSPECS": "0",
+            "GIT_LFS_SKIP_SMUDGE": "0" if lfs_smudge else "1", "GIT_LITERAL_PATHSPECS": "0",
         }
         if index:
             env["GIT_INDEX_FILE"] = str(index)
@@ -990,9 +991,10 @@ class GitWorkspace:
                     if not folder_meta.is_file() or not GUID.search(folder_meta.read_bytes()):
                         raise StageError("asset_metadata", f"Missing or invalid folder meta for {path}")
 
-    def paths_between(self, ctx, before, after):
+    def paths_between(self, ctx, before, after, *, diff_filter=None):
+        options = (f"--diff-filter={diff_filter}",) if diff_filter else ()
         raw = self.git(ctx, "diff-tree", "--name-only", "--no-renames", "--no-commit-id",
-                       "-r", "-z", before, after)[1]
+                       "-r", "-z", *options, before, after)[1]
         return raw.decode("utf-8").split("\0")[:-1]
 
     def replace_test_sources(self, ctx, original, candidate, paths):
@@ -1014,68 +1016,150 @@ class GitWorkspace:
             index.unlink(missing_ok=True)
             index.with_suffix(".lock").unlink(missing_ok=True)
 
-    @contextmanager
-    def red_test_checkout(self, ctx, tree):
-        commit = self.text(ctx, *UTF8_COMMIT, "commit-tree", tree, "-p", task_checkout(ctx.task),
-                           "--no-gpg-sign", "-m", "Verify revised Unity red tests")
-        self.validate_unity_revision(ctx, commit)
-        lfs = self.validate_lfs_filters(ctx, commit)
-        if not self.cfg.init_submodules:
-            def contains_gitlinks(listing):
-                with listing.open("rb") as rows:
-                    return any(row.startswith(b"160000 ") for row in rows)
+    def restore_tree_paths(self, ctx, previous, tree, paths, *, lfs_smudge=False, originals=None):
+        originals = originals or {}
+        affected = set(paths) | originals.keys()
+        if not affected:
+            return
+        for path in affected:
+            self.check_path(path)
+        removed = affected.intersection(self.paths_between(ctx, previous, tree, diff_filter="D"))
+        checkout = sorted(affected - removed - originals.keys())
 
-            _, has_modules = self.git(ctx, "ls-tree", "-r", commit, limit=None, read=contains_gitlinks)
-            if has_modules:
-                raise StageError("unsupported", "Isolated red tests require submodule initialization for this project")
-        homes = (ctx.settings.logs, Path(gettempdir()).resolve())
-        home = max(homes, key=lambda path: disk_usage(path).free)
-        scratch = Path(mkdtemp(prefix="red-", dir=home)).resolve()
-        root = scratch / "repo"
-        project = root / self.unity_prefix
-        ctx.save(red_test_scratch=scratch.name, red_test_home=str(scratch.parent))
-        safe_to_cleanup = True
+        # Materialize only the affected files on the checkout volume. A
+        # process interruption leaves each project path at a known revision.
+        with TemporaryDirectory(prefix="unity-worker-switch-", dir=self.root / ".git",
+                                ignore_cleanup_errors=True) as scratch:
+            staging = Path(scratch) / "files"
+            if checkout:
+                index = Path(scratch) / "index"
+                self.git(ctx, "read-tree", tree, index=index)
+                data = ("\0".join(checkout) + "\0").encode("utf-8")
+                self.git(ctx, "-c", "core.longpaths=true", "checkout-index", "-z", "--stdin",
+                         f"--prefix={staging.as_posix()}/", data=data, index=index, lfs_smudge=lfs_smudge)
+            for path, original in originals.items():
+                target = staging / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(original, target)
+                copymode(original, target)
+            for path in sorted(removed):
+                local = self.root / path
+                local.unlink(missing_ok=True)
+                for parent in local.parents:
+                    if parent in (self.project, self.root):
+                        break
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+            for path in sorted(affected - removed):
+                local = self.root / path
+                local.parent.mkdir(parents=True, exist_ok=True)
+                (staging / path).replace(local)
+
+    def red_import_paths(self, ctx, tree, imported, paths):
+        if not paths or any(not PurePosixPath(path).is_relative_to(self.asset_prefix)
+                            or PurePosixPath(path).suffix.lower() not in {".anim", ".asset", ".prefab"}
+                            for path in paths):
+            return []
+        raw = self.git(ctx, "--literal-pathspecs", "diff-tree", "--name-only", "-r", "--diff-filter=M",
+                       "--no-renames", "--no-commit-id", "-z", tree, imported, "--", *paths)[1]
+        if set(raw.decode("utf-8").split("\0")[:-1]) != set(paths):
+            return []
+        data = ("\0".join(paths) + "\0").encode("utf-8")
+        _, attributes = self.git(ctx, "check-attr", "-z", "--stdin", "filter", data=data)
+        return paths if all(value in {b"unspecified", b"unset"} for value in attributes.split(b"\0")[2::3]) else []
+
+    @contextmanager
+    def red_test_checkout(self, ctx, candidate, tree):
+        if ctx.task.get("red_candidate_restore"):
+            raise StageError("recovery_required", "Restore the previous red test candidate first")
+        if self.snapshot(ctx, ctx.task).tree != candidate:
+            raise StageError("workspace_changed", "Candidate changed before red revalidation")
+        self.validate_unity_revision(ctx, tree)
+        if (self.root / ".gitmodules").is_file():
+            self.assert_submodules_current(ctx)
+        lfs = self.validate_lfs_filters(ctx, tree)
+        paths = self.paths_between(ctx, candidate, tree)
+        for path in paths:
+            self.check_path(path)
+
+        backup = safe_child(ctx.directory, f"red-candidate-{uuid4().hex}")
+        backup.mkdir()
+        originals = {}
         try:
-            self.git(ctx, "-c", "core.longpaths=true", "worktree", "add", "--detach", "--", str(root), commit)
-            checkout = GitWorkspace(replace(self.cfg, git_root=root, project=project))
-            checkout.hydrate_checkout(ctx, lfs=lfs, lfs_remote=self.cfg.git_remote)
+            for number, path in enumerate(paths):
+                local = self.root / path
+                if local.is_file():
+                    filename = str(number)
+                    copy2(local, backup / filename)
+                    originals[path] = filename
+            ref = f"refs/unity-worker/{backup.name}"
+            pins = f"update {ref}/candidate {candidate}\nupdate {ref}/red {tree}\n"
+            self.git(ctx, "update-ref", "--stdin", data=pins.encode("ascii"))
+        except Exception:
+            rmtree(backup, ignore_errors=True)
+            raise
+        ctx.save(red_candidate_restore={"candidate": candidate, "red": tree, "backup": backup.name, "files": originals})
+
+        restore = True
+        testing = False
+        try:
+            self.restore_tree_paths(ctx, candidate, tree, paths, lfs_smudge=lfs)
             if lfs:
-                checkout.git(ctx, "lfs", "checkout")
-                _, entries = checkout.git(ctx, "lfs", "ls-files", "--json", "--include=", "--exclude=", limit=None,
-                                          read=lambda listing: json.loads(listing.read_bytes())["files"])
+                _, entries = self.git(ctx, "lfs", "ls-files", "--json", "--include=", "--exclude=", tree,
+                                      limit=None, read=lambda output: json.loads(output.read_bytes())["files"] or [])
                 if any(not entry["checkout"] for entry in entries):
-                    raise StageError("workspace_changed", "Git LFS assets are missing in the isolated red checkout")
-            yield checkout
+                    raise StageError("workspace_changed", "Git LFS assets are missing from the red test tree")
+            if self.snapshot(ctx, ctx.task).tree != tree:
+                raise StageError("workspace_changed", "Resident checkout does not match the red test tree")
+            testing = True
+            yield
         except StageError as error:
-            safe_to_cleanup = error.kind != "recovery_required"
-            if error.kind == "cancelled":
-                clear_exited_batch_lock(project)
+            restore = error.kind not in {"workspace_in_use", "recovery_required"}
+            if error.kind == "workspace_in_use":
+                raise StageError("recovery_required", "Confirm Unity stopped before restoring the red test candidate") from error
             raise
         finally:
-            if safe_to_cleanup:
-                self.cleanup_red_test_checkout(ctx)
+            if restore:
+                self.restore_red_candidate(ctx, allow_import_outputs=testing)
 
-    def restore_isolated_import_outputs(self, ctx, tree):
-        rows = self.status(ctx)
-        if not rows or not (self.root / ".git").is_file():
-            return False
-        for status, path in rows:
-            asset = PurePosixPath(path)
-            if (status != " M" or not asset.is_relative_to(self.asset_prefix)
-                    or asset.suffix.lower() not in {".anim", ".asset", ".prefab"}):
-                return False
-        assert_unity_closed(self.project)
-        # The first cold import is discarded. Reset the derived sources and
-        # retain only this isolated editor's Library for a clean second run.
-        paths = ("\0".join(path for _, path in rows) + "\0").encode("utf-8")
-        _, attributes = self.git(ctx, "check-attr", "-z", "--stdin", "filter", data=paths)
-        if any(value not in {b"unspecified", b"unset"} for value in attributes.split(b"\0")[2::3]):
-            return False
-        self.git(ctx, "--literal-pathspecs", "restore", f"--source={tree}", "--worktree",
-                 "--pathspec-from-file=-", "--pathspec-file-nul", data=paths)
-        return True
+    def restore_red_candidate(self, ctx, *, allow_import_outputs=False):
+        saved = ctx.task.get("red_candidate_restore")
+        if not saved:
+            return
+        candidate, tree = saved["candidate"], saved["red"]
+        cancel, ctx.cancel = ctx.cancel, Event()
+        try:
+            clear_exited_batch_lock(self.project)
+            actual = self.snapshot(ctx, ctx.task).tree
+            drift = set(self.paths_between(ctx, actual, candidate))
+            unknown = sorted(drift.intersection(self.paths_between(ctx, actual, tree)))
+            if unknown and not (allow_import_outputs and self.red_import_paths(ctx, tree, actual, unknown)):
+                raise StageError("workspace_changed", "The project contains changes outside the red and candidate revisions",
+                                 result={"conflicting_paths": unknown})
+
+            backup = safe_child(ctx.directory, saved["backup"])
+            # The raw backup preserves the candidate's original bytes and mode
+            # even when Git applies line ending or LFS filters.
+            originals = {path: safe_child(backup, filename) for path, filename in saved["files"].items()}
+            self.restore_tree_paths(ctx, actual, candidate, sorted(drift), originals=originals)
+            if self.snapshot(ctx, ctx.task).tree != candidate:
+                raise StageError("workspace_changed", "The checkout differs from the saved candidate")
+            ref = f"refs/unity-worker/{backup.name}"
+            pins = f"delete {ref}/candidate\ndelete {ref}/red\n"
+            self.git(ctx, "update-ref", "--stdin", data=pins.encode("ascii"))
+            ctx.save(red_candidate_restore=None)
+            rmtree(backup, ignore_errors=True)
+        except Exception as error:
+            details = error.result if isinstance(error, StageError) else {}
+            raise StageError("recovery_required", "Could not restore the resident Unity candidate",
+                             result={"candidate": candidate, "red_tree": tree, "backup": saved["backup"], **details}) from error
+        finally:
+            ctx.cancel = cancel
 
     def cleanup_red_test_checkout(self, ctx):
+        # A job admitted by an older Worker may still own a detached checkout.
         name = ctx.task.get("red_test_scratch")
         if not name:
             return

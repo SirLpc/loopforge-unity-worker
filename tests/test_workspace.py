@@ -236,6 +236,73 @@ class WorkspaceTests(unittest.TestCase):
             workspace.prepare(ctx, "ai/task-123")
             self.assertTrue(git(project, "submodule", "status"))
 
+    def test_resident_red_recovery_preserves_an_unrecognized_edit(self):
+        from process_runner import StageError
+
+        with test_directory() as root:
+            workspace, ctx, _, project = self.workspace(root)
+            ctx.task = {"base_commit": git(project, "rev-parse", "HEAD"), "task_branch": "main"}
+            ctx.save = lambda **changes: ctx.task.update(changes)
+            ctx.cancel = threading.Event()
+            red = git(project, "rev-parse", "HEAD^{tree}")
+            source = project / "hello.txt"
+            source.write_text("candidate\n")
+            candidate = workspace.snapshot(ctx, ctx.task).tree
+
+            with self.assertRaisesRegex(StageError, "Process still active"):
+                with workspace.red_test_checkout(ctx, candidate, red):
+                    self.assertEqual(source.read_text(), "old\n")
+                    raise StageError("recovery_required", "Process still active")
+            source.write_text("operator edit\n")
+            with self.assertRaises(StageError) as conflict:
+                workspace.restore_red_candidate(ctx)
+            self.assertEqual(conflict.exception.kind, "recovery_required")
+            self.assertEqual(conflict.exception.result["conflicting_paths"], ["hello.txt"])
+            self.assertEqual(source.read_text(), "operator edit\n")
+            self.assertTrue(ctx.task.get("red_candidate_restore"))
+
+            source.write_text("old\n")
+            workspace.restore_red_candidate(ctx)
+            self.assertEqual(source.read_text(), "candidate\n")
+            self.assertFalse(ctx.task.get("red_candidate_restore"))
+
+    @unittest.skipUnless(subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0, "Git LFS")
+    def test_resident_red_requires_unchanged_lfs_assets_to_be_hydrated(self):
+        from process_runner import StageError
+
+        with test_directory() as root:
+            workspace, ctx, _, project = self.workspace(root)
+            git(project, "lfs", "install", "--local", "--skip-repo")
+            git(project, "lfs", "track", "*.bin")
+            original = b"original image data"
+            changed = b"updated image data"
+            unchanged = project / "unchanged.bin"
+            edited = project / "edited.bin"
+            unchanged.write_bytes(original)
+            edited.write_bytes(original)
+            git(project, "add", ".gitattributes", "unchanged.bin", "edited.bin")
+            git(project, "commit", "-m", "Track LFS assets")
+            ctx.task = {"base_commit": git(project, "rev-parse", "HEAD"), "task_branch": "main"}
+            ctx.save = lambda **changes: ctx.task.update(changes)
+            ctx.cancel = threading.Event()
+            red = git(project, "rev-parse", "HEAD^{tree}")
+            edited.write_bytes(changed)
+            candidate = workspace.snapshot(ctx, ctx.task).tree
+
+            unchanged.write_bytes((git(project, "show", "HEAD:unchanged.bin") + "\n").encode("ascii"))
+            with self.assertRaisesRegex(StageError, "Git LFS assets are missing"):
+                with workspace.red_test_checkout(ctx, candidate, red):
+                    self.fail("The unchanged LFS pointer is not a hydrated asset")
+            self.assertEqual(edited.read_bytes(), changed)
+            self.assertFalse(ctx.task.get("red_candidate_restore"))
+
+            git(project, "lfs", "checkout", "unchanged.bin")
+            with workspace.red_test_checkout(ctx, candidate, red):
+                self.assertEqual(edited.read_bytes(), original)
+                self.assertEqual(unchanged.read_bytes(), original)
+            self.assertEqual(edited.read_bytes(), changed)
+            self.assertFalse(ctx.task.get("red_candidate_restore"))
+
     @unittest.skipUnless(subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0, "Git LFS")
     def test_prepares_lfs_checkout_in_place(self):
         with test_directory() as root:
