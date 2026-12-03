@@ -17,7 +17,9 @@ from codex_executor import (
     FLEXIBLE_REVIEW_RULES, IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
     STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
 )
-from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
+from direct_merge import (
+    DirectMergeGit, can_abandon_merge, interrupted_historical_merge, land_approved, recover_merge_checkout,
+)
 from git_naming import (
     LITE_GIT_NAMING_VERSION, clean_git_subject, legacy_task_branch, matches_task_branch, short_english_slug,
     task_commit_message, task_git_metadata, task_git_names,
@@ -257,6 +259,10 @@ class DevelopmentWorker:
             if action == "release":
                 if status == "recovery_required" and self.store.recovery_after(db, task["task_id"], job_id):
                     confirmed = True
+            elif confirmed and action == "recover" and status == "succeeded" and task.get("delivery"):
+                # A historical merge can have its only successful delivery receipt in the operator recovery job.
+                if self.store.job(db, job_id)["stage_result"].get("delivery") == task["delivery"]:
+                    return True
             elif action != "recover":
                 return confirmed and action in {"commit", "pr", "merge"} and status == "succeeded"
         return False
@@ -518,9 +524,11 @@ class DevelopmentWorker:
         elif active_job:
             raise RequestConflict("The task already has an active job")
         elif task.get("delivery_mode") == "direct-merge" and task.get("approval"):
-            if action == "release" and task["lease"] and not self.store.has_task_permit(db, task["task_id"]):
-                if can_abandon_merge(task) or (task.get("delivery") and stage == "delivered"
-                        and (status == "completed" or self.recovered_delivery_release(db, task))):
+            if task["lease"] and not self.store.has_task_permit(db, task["task_id"]):
+                if action == "recover" and status == "failed" and interrupted_historical_merge(task):
+                    return
+                if action == "release" and (can_abandon_merge(task) or (task.get("delivery") and stage == "delivered"
+                        and (status == "completed" or self.recovered_delivery_release(db, task)))):
                     return
             raise RequestConflict("Resolve the direct delivery and restore the task checkout before release")
         elif action == "prepare":
@@ -796,19 +804,21 @@ class DevelopmentWorker:
             elif action == "merge":
                 result = self.stage_direct_merge(ctx)
             elif action in {"release", "recover"}:
+                result = {"released": True} if action == "release" else {"recovered": True, "operator_note": payload["note"]}
                 workspace.git.restore_red_candidate(ctx)
                 assert_unity_closed(ctx.settings.project)
                 workspace.git.cleanup_red_test_checkout(ctx)
                 if task.get("delivery_mode") == "direct-merge" and task.get("approval"):
                     outcome = job.get("abandonment_outcome")
-                    recover_merge_checkout(ctx, released=action == "release" or outcome is not None,
-                                           abandonment_status=outcome["status"] if outcome else None)
+                    receipt = recover_merge_checkout(ctx, released=action == "release" or outcome is not None,
+                                                     abandonment_status=outcome["status"] if outcome else None)
+                    if receipt:
+                        result["delivery"] = receipt
                 elif task["task_type"] == "development":
                     if action == "release":
                         ctx.workspace.git.clean(ctx)
                     else:
                         ctx.workspace.git.validate(ctx)
-                result = {"released": True} if action == "release" else {"recovered": True, "operator_note": payload["note"]}
             else:
                 result = self.run_stage(ctx, action)
         except StageError as exc:
@@ -891,7 +901,11 @@ class DevelopmentWorker:
             if action == "recover" and not error:
                 self.store.clear_recovered_permits(db, task["task_id"])
                 task["recovery"] = result
-                if "abandonment_outcome" in job:
+                if receipt := result.get("delivery"):
+                    task.update(delivery=receipt, pushed=True, commit_sha=receipt["source_sha"],
+                                status="completed", current_stage="delivered", finished_at=timestamp,
+                                stage_result=receipt, error_message=None, failure_kind=None, exit_code=0)
+                elif "abandonment_outcome" in job:
                     task.update(job["abandonment_outcome"])
                 else:
                     task.update(status="failed", failure_kind="recovered", finished_at=timestamp)

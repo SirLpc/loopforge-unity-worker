@@ -558,6 +558,117 @@ class WorkflowDeliveryTests(WorkflowFixture):
             git(self.project, "switch", task["task_branch"])
             self.assertEqual(self.stage(client, task["task_id"], "release")["status"], "succeeded")
 
+    def historical_merge_interruption(self, fault):
+        from direct_merge import DirectMergeGit
+        from task_store import signature
+
+        with self.direct_client() as client:
+            task = self.direct_task(client)
+            worker = client.app.state.worker
+            save, push = worker.save, DirectMergeGit.push
+
+            def interrupt_transport(transport, ctx, record, candidate, *, before_transport):
+                if fault == "missing_proof":
+                    before_transport()
+                else:
+                    push(transport, ctx, record, candidate, before_transport=before_transport)
+                raise StageError("recovery_required", "Stopped before acknowledgement")
+
+            def interrupt_receipt(job, **changes):
+                if "delivery" in changes:
+                    raise OSError("Stopped before saving receipt")
+                return save(job, **changes)
+
+            if fault == "missing_receipt":
+                with patch.object(worker, "save", side_effect=interrupt_receipt):
+                    original = self.merge_job(client, task)
+                self.assertEqual(original["status"], "failed", original)
+            else:
+                with patch.object(DirectMergeGit, "push", interrupt_transport):
+                    original = self.merge_job(client, task)
+                self.assertEqual(original["status"], "recovery_required", original)
+                if fault == "missing_ack":
+                    self.recover(client, task["task_id"])
+
+            # Store the pre-Lite identity in the task, frozen approval, journal and original operation.
+            with worker.store.connect(write=True) as db:
+                stored = worker.store.task(db, task["task_id"])
+                stored.pop("workflow_id")
+                claims = stored["approval"]["claims"]
+                claims["workflow_id"] = stored["workflow_project_id"] + "-feature"
+                stored["merge_journal"]["approval"] = claims
+                worker.store.save_task(db, stored)
+                job = worker.store.job(db, original["job_id"])
+                job["signature"] = signature({"workflow_approval": claims})
+                worker.store.save_job(db, job)
+            return stored, original
+
+    def check_historical_landed_recovery(self, fault):
+        task, original = self.historical_merge_interruption(fault)
+        task_id = task["task_id"]
+        with self.direct_client() as client, patch("direct_merge.DirectMergeGit.push") as push:
+            candidate = task["merge_journal"]["merge_sha"]
+            self.assertEqual(git(self.remote, "rev-parse", "main"), candidate)
+            proof = self.direct_proof(task)
+            self.assertEqual(self.deliver(client, task, proof).status_code, 409)
+            release = client.post(f"/api/v1/tasks/{task_id}/release", json={"request_id": str(uuid4())})
+            self.assertEqual(release.status_code, 409)
+            operator_request = {"request_id": str(uuid4()), "confirmed_stopped": True, "note": "Process exited"}
+            self.assertEqual(client.post(f"/api/v1/tasks/{task_id}/recover", json=operator_request).status_code, 403)
+            if fault == "missing_receipt":
+                unexpected = self.project / "unexpected.meta"
+                unexpected.touch()
+                response = client.post(f"/api/v1/tasks/{task_id}/recover", json=operator_request,
+                                       headers={"Authorization": f"Bearer {APPROVER}"})
+                self.assertEqual(response.status_code, 202, response.text)
+                rejected = self.wait(client, response.json()["job_id"])
+                self.assertEqual(rejected["status"], "failed", rejected)
+                self.assertFalse(self.task(client, task_id).get("delivery"))
+                self.assertTrue(unexpected.is_file())
+                unexpected.unlink()
+            self.recover(client, task_id)
+            current = self.task(client, task_id)
+            self.assertEqual((current["status"], current["current_stage"]), ("completed", "delivered"))
+            self.assertEqual(current["delivery"], current["merge_journal"]["receipt"])
+            self.assertEqual(current["delivery"]["merge_sha"], candidate)
+            self.assertEqual(current["commit_sha"], task["verification"]["checkout"]["commit_sha"])
+            self.assertTrue(current["pushed"])
+            self.assertEqual(git(self.project, "branch", "--show-current"), task["task_branch"])
+            self.assertEqual(git(self.project, "rev-parse", "HEAD"), current["commit_sha"])
+            if fault == "missing_ack":
+                worker = client.app.state.worker
+                with patch.object(worker, "finish", side_effect=lambda job, *_: worker.store.recover_interrupted(job["job_id"])):
+                    self.assertEqual(self.stage(client, task_id, "release")["status"], "recovery_required")
+                self.recover(client, task_id)
+            self.assertEqual(self.stage(client, task_id, "release")["status"], "succeeded")
+            self.assertFalse(self.task(client, task_id)["lease"])
+            self.assertEqual(client.get("/api/v1/jobs/" + original["job_id"]).json(), original)
+            push.assert_not_called()
+
+    def test_historical_landed_merge_reopens_after_lost_ack_and_prior_recovery(self):
+        self.check_historical_landed_recovery("missing_ack")
+
+    def test_historical_landed_merge_reopens_after_lost_delivery_receipt(self):
+        self.check_historical_landed_recovery("missing_receipt")
+
+    def test_historical_landed_merge_requires_remote_proof_before_release(self):
+        task, _ = self.historical_merge_interruption("missing_proof")
+        task_id = task["task_id"]
+        with self.direct_client() as client, patch("direct_merge.DirectMergeGit.push") as push:
+            response = client.post(f"/api/v1/tasks/{task_id}/recover", headers={"Authorization": f"Bearer {APPROVER}"},
+                                   json={"request_id": str(uuid4()), "confirmed_stopped": True, "note": "Process exited"})
+            self.assertEqual(response.status_code, 202, response.text)
+            job = self.wait(client, response.json()["job_id"])
+            self.assertEqual(job.get("failure_kind"), "push_ambiguous", job)
+            current = self.task(client, task_id)
+            self.assertEqual(current["merge_journal"], task["merge_journal"])
+            self.assertFalse(current.get("delivery"))
+            self.assertTrue(current["lease"])
+            self.assertEqual(git(self.remote, "rev-parse", "main"), task["base_commit"])
+            self.assertEqual(client.post(f"/api/v1/tasks/{task_id}/release",
+                                         json={"request_id": str(uuid4())}).status_code, 409)
+            push.assert_not_called()
+
     def test_direct_delivery_recovers_the_exact_unrecorded_clean_merge(self):
         with self.direct_client() as client:
             task = self.direct_task(client)

@@ -484,6 +484,10 @@ def _save_journal(ctx, journal, **changes):
 
 
 def _approved_evidence(task, claims):
+    DirectMergeGit._require_sha(claims.get("commit_sha"))
+    DirectMergeGit._require_sha(claims.get("revision"))
+    if claims.get("delivery_mode") != "direct-merge" or claims["revision"] != task.get("approved_revision"):
+        raise StageError("workspace_changed", "The task has no matching direct merge approval")
     evidence = task.get("verification") or {}
     if (evidence.get("revision") != claims["revision"] or evidence.get("test_job_id") != claims["test_job_id"]
             or evidence.get("checkout") != {"branch": task["task_branch"], "commit_sha": claims["commit_sha"]}):
@@ -515,6 +519,13 @@ def can_abandon_merge(task, *, terminal_status=None):
     return (status in {"failed", "cancelled"} and not task.get("delivery") and not task.get("pushed")
             and (journal is None or (journal.get("status") in {"building", "verified", "abandoned"}
                                      and not journal.get("push_acknowledged") and not journal.get("receipt"))))
+
+
+def interrupted_historical_merge(task):
+    return (task.get("workflow_mode") == "staged-feature" and not task.get("workflow_id")
+            and task.get("planning_profile") == "feature" and task.get("delivery_mode") == "direct-merge"
+            and task.get("current_stage") == "merge"
+            and (task.get("merge_journal") or {}).get("status") in {"in_flight", "confirmed"})
 
 
 def recover_merge_checkout(ctx, *, released=False, abandonment_status=None):
@@ -559,6 +570,13 @@ def recover_merge_checkout(ctx, *, released=False, abandonment_status=None):
         git._assert_checkout_contents(ctx, source)
         if not released and abandonment_status and journal["status"] != "abandoned":
             _save_journal(ctx, journal, status="abandoned")
+    elif interrupted_historical_merge(task):
+        evidence = _approved_evidence(task, claims)
+        target = git.read_target(ctx, task)
+        receipt = _landed_receipt(ctx, git, journal, target, evidence)
+        if not receipt:
+            raise StageError("push_ambiguous", "The target does not contain the recorded candidate or approved source")
+        return receipt
     elif unsaved_resolution:
         git.adopt_resolution(ctx, task, journal)
     elif journal["status"] == "confirmed" or journal.get("rebuild_target"):
@@ -635,16 +653,44 @@ def _confirmed(ctx, git, journal, target, landed, verification, paths):
     return receipt
 
 
+def _landed_receipt(ctx, git, journal, target, evidence):
+    """Record a delivery only when the remote history proves it has already landed."""
+    task, source = ctx.task, journal["source_sha"]
+    base, status = journal["base_sha"], journal["status"]
+    if status == "confirmed":
+        receipt = journal["receipt"]
+        if not git.contains(ctx, receipt["merge_sha"], target):
+            raise StageError("merge_target_rewritten", "The target lost the confirmed merge")
+        return _confirmed(ctx, git, journal, target, receipt["merge_sha"], receipt["verification"],
+                          receipt["conflict_paths"])
+
+    if status in {"verified", "in_flight"}:
+        candidate = _candidate_from(journal)
+        git._assert_candidate_identity(ctx, candidate)
+        if git.contains(ctx, candidate.commit_sha, target):
+            if status == "verified":
+                # Another writer landed this pin before our transport. Its approval must still be current.
+                git.assert_remote_source(ctx, task, source)
+            return _confirmed(ctx, git, journal, target, candidate.commit_sha,
+                              journal["verification"], candidate.conflict_paths)
+        if journal.get("push_acknowledged"):
+            raise StageError("push_ambiguous", "The target no longer contains the acknowledged merge")
+
+    if not git.contains(ctx, base, target):
+        raise StageError("merge_target_rewritten", "The target history changed after merge preparation")
+    git.assert_remote_source(ctx, task, source)
+    if git.contains(ctx, source, target):
+        return _confirmed(ctx, git, journal, target, source, evidence, ())
+
+    return None
+
+
 def land_approved(ctx, *, solve, verify) -> dict:
     """Land the task authorized by the Worker, or reconcile a prior transport attempt."""
     task, workspace = ctx.task, ctx.workspace.git
     git = DirectMergeGit(workspace)
     claims = (task.get("approval") or {}).get("claims") or {}
     source = claims.get("commit_sha")
-    git._require_sha(source)
-    git._require_sha(claims.get("revision"))
-    if claims.get("delivery_mode") != "direct-merge" or claims["revision"] != task.get("approved_revision"):
-        raise StageError("workspace_changed", "The task has no matching direct merge approval")
     evidence = _approved_evidence(task, claims)
     binding = {"approval": claims, "source_sha": source, "target_branch": workspace.cfg.base_branch,
                "task_branch": task["task_branch"], "remote_identity": task["remote_identity"]}
@@ -673,30 +719,8 @@ def land_approved(ctx, *, solve, verify) -> dict:
         if journal.get("conflict_paths") and not journal.get("merge_sha"):
             candidate = git.adopt_resolution(ctx, task, journal)
             journal = _save_journal(ctx, journal, merge_sha=candidate.commit_sha, tree_sha=candidate.tree_sha)
-        if status == "confirmed":
-            receipt = journal["receipt"]
-            if not git.contains(ctx, receipt["merge_sha"], target):
-                raise StageError("merge_target_rewritten", "The target lost the confirmed merge")
-            return _confirmed(ctx, git, journal, target, receipt["merge_sha"], receipt["verification"],
-                              receipt["conflict_paths"])
-
-        if status in {"verified", "in_flight"}:
-            candidate = _candidate_from(journal)
-            git._assert_candidate_identity(ctx, candidate)
-            if git.contains(ctx, candidate.commit_sha, target):
-                if status == "verified":
-                    # Another writer landed this pin before our transport. Its approval must still be current.
-                    git.assert_remote_source(ctx, task, source)
-                return _confirmed(ctx, git, journal, target, candidate.commit_sha,
-                                  journal["verification"], candidate.conflict_paths)
-            if journal.get("push_acknowledged"):
-                raise StageError("push_ambiguous", "The target no longer contains the acknowledged merge")
-
-        if not git.contains(ctx, base, target):
-            raise StageError("merge_target_rewritten", "The target history changed after merge preparation")
-        git.assert_remote_source(ctx, task, source)
-        if git.contains(ctx, source, target):
-            return _confirmed(ctx, git, journal, target, source, evidence, ())
+        if receipt := _landed_receipt(ctx, git, journal, target, evidence):
+            return receipt
 
         pending = journal.get("rebuild_target")
         if (pending and target != pending) or (target != base and journal["rebuilds"]):
@@ -711,6 +735,8 @@ def land_approved(ctx, *, solve, verify) -> dict:
 
         if status == "building":
             candidate, journal = _verify_for_push(ctx, git, journal, evidence, solve, verify)
+        else:
+            candidate = _candidate_from(journal)
 
         try:
             git.push(ctx, task, candidate, before_transport=mark_in_flight)
