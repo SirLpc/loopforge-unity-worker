@@ -16,8 +16,8 @@ base_branch = 'main'
 git_timeout = 600
 init_submodules = false
 
-# Use the native executable, e.g. the vendor codex.exe from the npm installation.
-# Leave the two entries commented out to deploy startup smoke without Codex.
+# For Unity Lite SOPs, configure the native Codex executable and its login.
+# Use the vendor codex.exe from the npm installation when applicable.
 # codex_exe = 'D:\UnityWorkers\tools\codex\codex.exe'
 # All pools and slots of this Worker reuse this one login.
 # codex_home = 'D:\UnityWorkers\codex-home'
@@ -31,7 +31,7 @@ test_modes = ['editmode', 'playmode']
 max_diff_bytes = 2000000
 
 # Set UNITY_WORKER_TOKEN and a different UNITY_WORKER_APPROVAL_TOKEN in the service environment.
-# Optional PR/MR creation uses UNITY_PR_PROVIDER, UNITY_PR_API_URL, UNITY_PR_REPOSITORY and UNITY_PR_TOKEN.
+# Supply the relay's shared signing key as UNITY_WORKER_WORKFLOW_APPROVAL_KEY for Lite delivery.
 
 # Optional per-mode assembly allowlist. When present, development requests require test_selection.
 # Service-level keys for pool mode. Place these before TOML tables.
@@ -51,6 +51,7 @@ max_diff_bytes = 2000000
 # git_remote = "origin"
 # base_branch = "main"
 # remote_identity = "<SHA-256 of fetch URL, NUL, then push URL>"
+# direct_merge = true
 #
 # [[pools.game.slots]]
 # id = "worker-01"
