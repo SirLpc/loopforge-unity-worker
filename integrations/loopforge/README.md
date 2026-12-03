@@ -2,6 +2,8 @@
 
 在同一项目发布「Unity 功能开发简化版」和「Unity 缺陷修复简化版」。两者使用同一个 Windows Worker 命名池和六节点画布。项目默认入口选功能简化版，Requirement Bot 的缺陷交接显式选缺陷简化版。
 
+[跨机器部署手册](../../docs/LOOPFORGE-DEPLOYMENT.md)包含完整安装顺序、Bot 配置和部署验收步骤。
+
 ## 项目、池和签名中继
 
 1. 在 LoopForge 项目中创建两条已启用的自定义凭据。一条包含变量 `UNITY_WORKER_URL` 和 `UNITY_WORKER_TOKEN`，URL 须能从 Runner 容器访问，Token 使用普通 Worker Token。另一条只包含 `UNITY_PLANNING_CONTEXT_TOKEN`，与中继的上下文 Token 相同。上下文 Token 使用独立的至少 32 字符随机值。安装器只读取凭据元数据，并将凭据 ID 绑定到两个 SOP。
