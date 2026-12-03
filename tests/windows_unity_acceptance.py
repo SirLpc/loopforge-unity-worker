@@ -24,15 +24,18 @@ def main():
     parser.add_argument("--timeout", type=int, default=240)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compile-only", action="store_true")
-    mode.add_argument("--direct-merge", action="store_true")
+    mode.add_argument("--direct-merge", action="store_true",
+                      help="run merge acceptance with one Lite mode and --ocr-exe")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--feature-lite", action="store_true")
     layout.add_argument("--issue-fix-lite", action="store_true")
     parser.add_argument("--ocr-exe", type=Path)
     args = parser.parse_args()
     lite = args.feature_lite or args.issue_fix_lite
-    if lite and (not args.direct_merge or not args.ocr_exe):
-        parser.error("The Lite modes require --direct-merge and the installed --ocr-exe")
+    if args.direct_merge and (not lite or args.ocr_exe is None):
+        parser.error("--direct-merge requires one of --feature-lite or --issue-fix-lite, and --ocr-exe")
+    if lite and not args.direct_merge:
+        parser.error("The Lite modes require --direct-merge")
     exe = str(args.unity_exe.resolve(strict=True))
     version = unity_product_version(exe)
     if not version:
@@ -67,7 +70,7 @@ def main():
             encoding="utf-8",
         )
     if args.direct_merge:
-        prepare_merge_sources(project, lite=lite and not args.issue_fix_lite)
+        prepare_merge_sources(project, feature=args.feature_lite)
     settings = SimpleNamespace(project=project, unity_exe=exe, unity_version=version, unity_timeout=args.timeout)
     runner = ProcessRunner()
     ctx = SimpleNamespace(artifact=lambda label, suffix, kind: logs / f"{label}-{uuid4().hex[:8]}{suffix}",
@@ -81,7 +84,7 @@ def main():
             for mode in MODES:
                 scope = {"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}
                 print("baseline", unity.run(ctx, mode.lower(), scope=scope), flush=True)
-            direct_merge_acceptance(root, settings, args.ocr_exe, lite=lite, bug=args.issue_fix_lite)
+            direct_merge_acceptance(root, settings, args.ocr_exe, lite=True, bug=args.issue_fix_lite)
             return 0
         if not args.compile_only:
             for mode in ("editmode", "playmode"):
@@ -107,13 +110,13 @@ def sample(feature, target):
     return f"public static class AcceptanceSample {{ public const int Feature = {feature}, Target = {target}; }}\n"
 
 
-def prepare_merge_sources(project, *, lite=False):
+def prepare_merge_sources(project, *, feature):
     (project / "Assets/AcceptanceSample.cs").unlink()
     runtime = project / "Assets/Runtime"
     runtime.mkdir()
     (runtime / "Acceptance.Runtime.asmdef").write_text('{"name":"Acceptance.Runtime"}', encoding="utf-8")
     (project / SCRIPT).write_text(sample(0, 0), encoding="utf-8")
-    if lite:
+    if feature:
         support = project / "Assets/Support"
         support.mkdir()
         (support / "Acceptance.Support.asmdef").write_text('{"name":"Acceptance.Support"}', encoding="utf-8")
@@ -133,25 +136,18 @@ def prepare_merge_sources(project, *, lite=False):
 
 
 class MergeFixtureAgent:
-    def clarify(self, ctx, briefing):
-        return {"goal": briefing["requirement"], "audience": ["Fixture maintainers"], "scope": [SCRIPT],
-                "acceptance_criteria": ["Both test modes check the feature value"], "open_questions": []}
-
-    def plan(self, ctx, briefing):
-        return {"requirement_summary": briefing["requirement"], "plan": "Increment Feature and update its tests.",
-                "acceptance_criteria": ["Both test modes check the feature value"],
-                "source_evidence": [{"path": SCRIPT, "line": 1, "excerpt": (ctx.settings.project / SCRIPT).read_text().strip()}],
-                "baseline_compile": False, "baseline_tests": {"editmode": [], "playmode": []},
-                "test_selection": {mode.lower(): [{"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}]
-                                   for mode in MODES}}
-
     def design_lite(self, ctx, briefing):
-        plan = self.plan(ctx, briefing)
-        result = {**{key: plan[key] for key in ("requirement_summary", "acceptance_criteria",
-                                               "source_evidence", "test_selection")},
-                  "spec": "# Feature value\n\nShow the new feature value in both modes.",
-                  "plan": "# Implementation\n\nChange the Feature constant and run the two selected fixtures.",
-                  "manual_validation": "", "manual_reason": "", "questions": []}
+        result = {
+            "requirement_summary": briefing["requirement"],
+            "acceptance_criteria": ["Both test modes check the feature value"],
+            "source_evidence": [{"path": SCRIPT, "line": 1,
+                                 "excerpt": (ctx.settings.project / SCRIPT).read_text().strip()}],
+            "test_selection": {mode.lower(): [{"assembly": f"Acceptance.{mode}", "fixtures": [f"{mode}Test"]}]
+                               for mode in MODES},
+            "spec": "# Feature value\n\nShow the new feature value in both modes.",
+            "plan": "# Implementation\n\nChange the Feature constant and run the two selected fixtures.",
+            "manual_validation": "", "manual_reason": "", "questions": [],
+        }
         if ctx.task.get("planning_profile") == "issue-fix":
             result.update(test_before_implementation=True, reproduction={
                 "method": "test", "expected": "Both selectors return the new value.",
@@ -237,12 +233,13 @@ def fixture_transport(checkout, remote, *args):
     return git(checkout, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", *args)
 
 
-def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False, bug=False):
+def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=True, bug=False):
     from fastapi.testclient import TestClient
     from test_workspace import git
     from worker import create_app
     from worker_config import PoolSettings, ServiceSettings, Settings, SlotSettings
 
+    check(lite, "Direct merge acceptance requires a Lite workflow")
     project, remote, author = unity.project, root / "origin.git", root / "target-author"
     (project / ".gitignore").write_text("/Library/\n/Logs/\n/Temp/\n/Obj/\n/UserSettings/\n", encoding="utf-8")
     git(root, "init", "--bare", "--initial-branch=main", str(remote))
@@ -266,10 +263,10 @@ def direct_merge_acceptance(root, unity, ocr_exe=None, *, lite=False, bug=False)
     app = create_app(ServiceSettings(pool.id, slot.id, {pool.id: pool}), agent=MergeFixtureAgent())
     with TestClient(app, headers={"Authorization": f"Bearer {settings.token}"}) as client:
         for value in ((1,) if bug else (1, 2)):
-            merge_case(client, settings, remote, author, value, lite=lite, bug=bug)
+            merge_case(client, settings, remote, author, value, bug=bug)
 
 
-def merge_case(client, settings, remote, author, value, *, lite=False, bug=False):
+def merge_case(client, settings, remote, author, value, *, bug):
     from artifacts import task_directory
     from test_workflow_approval import claims_for
     from test_workspace import git
@@ -285,7 +282,7 @@ def merge_case(client, settings, remote, author, value, *, lite=False, bug=False
     task_id = post("/api/v1/planning-tasks", workflow_run_id="run-" + uuid4().hex, workflow_mode="staged-feature",
                    workflow_project_id="Acceptance", planning_profile="issue-fix" if bug else "feature",
                    pool_id="acceptance", requirement=requirement, publish_checkpoints=True,
-                   delivery_mode="direct-merge", **({"workflow_id": workflow_id} if lite else {}))["task_id"]
+                   delivery_mode="direct-merge", workflow_id=workflow_id)["task_id"]
     path = f"/api/v1/tasks/{task_id}"
     directory = task_directory(settings.logs, task_id)
 
@@ -309,15 +306,14 @@ def merge_case(client, settings, remote, author, value, *, lite=False, bug=False
             time.sleep(1)
         raise TimeoutError(f"{action} job {job_id} exceeded its acceptance deadline")
 
-    stage("prepare" if lite else "clarify")
+    stage("prepare")
     stage("plan")
     planned = task()
-    if lite:
-        check(planned["baseline"]["compile"]["exit_code"] == 0, "Lite prepare did not compile the baseline")
-        docs = planned["planning"]["documents"]
-        for name in ("spec", "plan"):
-            check(hashlib.sha256(planned["planning"][name].encode()).hexdigest() == docs[name]["sha256"],
-                  "Lite documents do not agree with the commit evidence")
+    check(planned["baseline"]["compile"]["exit_code"] == 0, "Lite prepare did not compile the baseline")
+    docs = planned["planning"]["documents"]
+    for name in ("spec", "plan"):
+        check(hashlib.sha256(planned["planning"][name].encode()).hexdigest() == docs[name]["sha256"],
+              "Lite documents do not agree with the commit evidence")
     stage("accept-plan", slot_id=planned["slot_id"], base_commit=planned["base_commit"],
           plan_digest=planned["planning"]["plan_digest"])
     developed = stage("run")
@@ -325,7 +321,7 @@ def merge_case(client, settings, remote, author, value, *, lite=False, bug=False
     check(checked["verification"]["test_job_id"] == developed["job_id"] and not checked["review_result"],
           "Development must publish test evidence before independent review")
     red_evidence = {}
-    if lite and not bug:
+    if not bug:
         check(not checked.get("tdd_red"), "Flexible development must verify the final tests")
     else:
         for report in checked["tdd_red"]["runs"]:
@@ -341,8 +337,7 @@ def merge_case(client, settings, remote, author, value, *, lite=False, bug=False
     stage("review")
     approved = task()
     claims = claims_for(approved)
-    if lite:
-        claims["workflow_id"] = workflow_id
+    check(claims["workflow_id"] == workflow_id, "Approval claims must bind the selected Lite workflow")
     source = claims["commit_sha"]
     fixture_transport(author, remote, "pull", "--ff-only", "origin", "main")
     (author / SCRIPT).write_text(sample(value - 1, value), encoding="utf-8")
