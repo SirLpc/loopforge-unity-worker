@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from development import DevelopmentWorker
 from support import test_directory
 from test_workspace import git, repository
-from test_workflow import APPROVER, TOKEN, FixtureRunner
+from test_workflow import APPROVER, TOKEN, FixtureRunner, lite_request
 from worker import create_app
 from worker_config import load_service_settings
 
@@ -35,11 +35,11 @@ class PoolTests(unittest.TestCase):
             "worker_id": "fixture", "logs": str(logs), "unity_exe": sys.executable, "unity_version": "2022.3.62f3",
             "default_pool": "game", "legacy_slot": "worker-01",
             "pools": {
-                "game": {"remote_identity": sha256("\0".join(origins).encode()).hexdigest(), "slots": [
+                "game": {"direct_merge": True, "remote_identity": sha256("\0".join(origins).encode()).hexdigest(), "slots": [
                     {"id": f"worker-0{index}", "git_root": str(repo), "project": str(repo)}
                     for index, repo in enumerate((self.first, self.second), 1)
                 ]},
-                "tools": {"remote_identity": sha256("\0".join(alternate).encode()).hexdigest(), "slots": [
+                "tools": {"direct_merge": True, "remote_identity": sha256("\0".join(alternate).encode()).hexdigest(), "slots": [
                     {"id": "tools-01", "git_root": str(other), "project": str(other)},
                 ]},
             },
@@ -52,8 +52,7 @@ class PoolTests(unittest.TestCase):
         return TestClient(create_app(self.config, **kwargs), headers={"Authorization": f"Bearer {TOKEN}"})
 
     def create(self, client, *, request_id=None, **extra):
-        response = client.post("/api/v1/tasks", json={"request_id": request_id or str(uuid4()),
-                               "requirement": "Update greeting", "plan": "Edit hello.txt", "acceptance_criteria": ["Updated"], **extra})
+        response = client.post("/api/v1/planning-tasks", json=lite_request(request_id=request_id or str(uuid4()), **extra))
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()["task_id"]
 
@@ -81,6 +80,65 @@ class PoolTests(unittest.TestCase):
 
     def wait(self, client, job):
         return self.until(lambda: self.job(client, job["job_id"]), lambda value: value["status"] not in {"queued", "running"})
+
+    def test_retired_leased_job_requires_operator_recovery_before_release(self):
+        worker = DevelopmentWorker(self.config)
+        task_id = str(uuid4())
+        historical = worker.new_task(task_id, {"workflow_mode": "staged-feature", "workflow_project_id": "game",
+                                               "planning_profile": "feature", "workflow_run_id": "run-historical"},
+                                     "development")
+        job = worker.new_job(task_id, str(uuid4()), "compile", {})
+        historical.update(job_id=job["job_id"], status="compiling", current_stage="compile",
+                          slot_id="worker-01", lease=True, task_branch="ai/task-" + task_id.replace("-", ""))
+        with worker.store.connect(write=True) as db:
+            worker.store.save_task(db, historical)
+            worker.store.save_job(db, job)
+            self.assertTrue(worker.store.take_unity_permit(db, job["job_id"], 1))
+        worker.close()
+        with self.client() as client:
+            restored = self.task(client, task_id)
+            for key in ("task_id", "slot_id", "lease", "task_branch"):
+                self.assertEqual(restored[key], historical[key])
+            self.assertEqual(self.job(client, job["job_id"])["status"], "recovery_required")
+            for action in ("run", "release"):
+                self.assertEqual(client.post(f"/api/v1/tasks/{task_id}/{action}",
+                                             json={"request_id": str(uuid4())}).status_code, 409)
+            recovery = {"confirmed_stopped": True, "note": "Fixture editor exited"}
+            self.assertEqual(client.post(f"/api/v1/tasks/{task_id}/recover",
+                                         json={"request_id": str(uuid4()), **recovery}).status_code, 403)
+            self.assertEqual(self.wait(client, self.action(client, task_id, "recover", operator=True, **recovery))["status"],
+                             "succeeded")
+            self.assertEqual(self.wait(client, self.action(client, task_id, "release"))["status"], "succeeded")
+            self.assertFalse(self.task(client, task_id)["lease"])
+            with worker.store.connect() as db:
+                self.assertFalse(worker.store.has_task_permit(db, task_id))
+
+    def test_dispatch_retires_old_queue_before_assigning_lite(self):
+        first = self.config.pools["game"].slots[0]
+        pool = replace(self.config.pools["game"], slots=(first,))
+        self.config = replace(self.config, pools={**self.config.pools, "game": pool})
+        worker = DevelopmentWorker(self.config)
+        records = []
+        with worker.store.connect(write=True) as db:
+            for identity in ({}, {"workflow_project_id": "game", "workflow_id": "game-feature-lite",
+                                  "workflow_mode": "staged-feature", "planning_profile": "feature"}):
+                task_id = str(uuid4())
+                job = worker.new_job(task_id, str(uuid4()), "prepare", {})
+                task = worker.new_task(task_id, identity, "development")
+                job.update(status="queued", started_at=None, queue_deadline_at="2099-12-31T00:00:00+00:00")
+                task.update(status="queued", job_id=job["job_id"])
+                worker.store.save_task(db, task)
+                worker.store.save_job(db, job)
+                records.append((task_id, job["job_id"]))
+        worker.close()
+        (old_task, old_job), (lite_task, lite_job) = records
+        with patch.object(DevelopmentWorker, "stage_prepare", return_value={}), self.client() as client:
+            retired = self.wait(client, {"job_id": old_job})
+            self.assertEqual((retired["status"], retired.get("failure_kind")), ("cancelled", "workflow_retired"))
+            self.assertFalse(self.task(client, old_task)["lease"])
+            self.assertIsNone(self.task(client, old_task)["slot_id"])
+            self.assertEqual(self.wait(client, {"job_id": lite_job})["status"], "succeeded")
+            self.assertEqual(self.task(client, lite_task)["slot_id"], first.id)
 
     def test_two_slots_run_and_third_starts_in_fifo_order(self):
         started = {"worker-01": threading.Event(), "worker-02": threading.Event()}
@@ -186,6 +244,14 @@ class PoolTests(unittest.TestCase):
                 release.set()
             self.assertEqual(self.wait(client, old)["status"], "succeeded")
 
+    def freeze_pool_test_plan(self, client, task_id):
+        # These pool tests resume after the planning stages, with synthetic stage executors.
+        store = client.app.state.worker.store
+        with store.connect(write=True) as db:
+            task = store.task(db, task_id)
+            task.update(approved_plan_digest="fixture", current_stage="plan_accepted")
+            store.save_task(db, task)
+
     def prepared_tasks(self, client):
         tasks = [self.create(client), self.create(client)]
         with patch.object(DevelopmentWorker, "stage_prepare", return_value={}), \
@@ -193,6 +259,7 @@ class PoolTests(unittest.TestCase):
             jobs = [self.action(client, task, "prepare") for task in tasks]
             for task, job in zip(tasks, jobs):
                 self.assertEqual(self.wait(client, job)["status"], "succeeded")
+                self.freeze_pool_test_plan(client, task)
                 self.assertEqual(self.wait(client, self.action(client, task, "implement"))["status"], "succeeded")
         return tasks
 
@@ -303,6 +370,8 @@ class PoolTests(unittest.TestCase):
 
                 extra = self.create(client)
                 for stage in ("prepare", "implement"):
+                    if stage == "implement":
+                        self.freeze_pool_test_plan(client, extra)
                     self.assertEqual(self.wait(client, self.action(client, extra, stage))["status"], "succeeded")
                 self.assertEqual([self.task(client, task)["slot_id"] for task in (first, second, extra)], list(ids))
                 extra_job = self.action(client, extra, "compile")
@@ -358,55 +427,31 @@ class PoolTests(unittest.TestCase):
                 with patch.object(DevelopmentWorker, "stage_prepare", return_value={}), \
                         patch.object(DevelopmentWorker, "stage_implement", return_value={}):
                     for action in ("prepare", "implement"):
+                        if action == "implement":
+                            self.freeze_pool_test_plan(client, third)
                         self.assertEqual(self.wait(client, self.action(client, third, action))["status"], "succeeded")
                 self.assertEqual(self.wait(client, self.action(client, third, "compile"))["status"], "succeeded")
                 self.assertTrue(entered.is_set())
 
-    def test_two_isolated_tasks_approve_push_and_release(self):
-        from pathlib import Path
-        from types import SimpleNamespace
-
-        overlap = threading.Barrier(2, timeout=35)
-        real = FixtureRunner(self.root)
-        project_paths = set()
-        for repo in (self.first, self.second):
-            git(repo, "config", "user.name", "Fixture")
-            git(repo, "config", "user.email", "fixture@example.invalid")
-
-        def run(argv, cwd, prefix, **kwargs):
-            if "-projectPath" in argv:
-                project_paths.add(Path(argv[argv.index("-projectPath") + 1]))
-            return real.run(argv, cwd, prefix, **kwargs)
-
-        def execute(ctx, _prompt, *, review=False):
-            if review:
-                return {"verdict": "pass", "summary": "Reviewed", "issues": [], "session_id": "review-" + ctx.task["task_id"]}
-            overlap.wait()
-            path = ctx.settings.checkout / "hello.txt"
-            path.write_text(ctx.task["task_id"] + "\n", encoding="utf-8")
-            return {"success": True, "summary": "Changed the greeting", "session_id": "implement-" + ctx.task["task_id"]}
-
-        with self.client(agent=SimpleNamespace(execute=execute), runner=SimpleNamespace(run=run)) as client:
+    def test_two_lite_tasks_prepare_independent_branches_and_release_their_slots(self):
+        with self.client(runner=FixtureRunner(self.root)) as client:
             tasks = [self.create(client), self.create(client)]
-            jobs = [self.action(client, task, "run", queue_wait_seconds=180) for task in tasks]
-            self.assertTrue(all(self.wait(client, job)["status"] == "succeeded" for job in jobs))
-            records = [self.task(client, task) for task in tasks]
-            self.assertEqual([task["slot_id"] for task in records], ["worker-01", "worker-02"])
-            self.assertNotEqual(records[0]["revision"], records[1]["revision"])
-            self.assertEqual(project_paths, {self.first, self.second})
-            for task in records:
-                task_id, revision = task["task_id"], task["revision"]
-                self.action(client, task_id, "approve", operator=True, revision=revision, approver="Fixture")
-                delivered = self.wait(client, self.action(client, task_id, "commit", revision=revision))
-                self.assertEqual(delivered["status"], "succeeded", delivered)
-                self.assertTrue(delivered["stage_result"]["pushed"])
-                self.assertEqual(git(self.root / "remote", "show", task["task_branch"] + ":hello.txt"), task_id)
-                self.assertEqual(self.wait(client, self.action(client, task_id, "release"))["status"], "succeeded")
-                self.assertFalse(self.task(client, task_id)["lease"])
+            jobs = [self.action(client, task, "prepare") for task in tasks]
+            for job in jobs:
+                result = self.wait(client, job)
+                self.assertEqual(result["status"], "succeeded", result)
+            for task, slot, checkout in zip(tasks, ("worker-01", "worker-02"), (self.first, self.second)):
+                record = self.task(client, task)
+                self.assertEqual(record["slot_id"], slot)
+                self.assertTrue(record["task_branch"].endswith(task.replace("-", "")))
+                self.assertEqual(git(checkout, "branch", "--show-current"), record["task_branch"])
+                self.assertEqual(git(checkout, "rev-parse", "HEAD"), record["prepared_commit"])
+                self.action(client, task, "cancel")
+                self.assertEqual(self.wait(client, self.action(client, task, "release"))["status"], "succeeded")
             self.assertEqual([slot["status"] for slot in client.get("/api/v1/pools").json()["pools"][0]["slots"]],
                              ["idle", "idle"])
 
-    def test_legacy_smoke_waits_behind_queue_head(self):
+    def test_retired_smoke_cannot_displace_queue_head(self):
         from pool_scheduler import PoolScheduler
 
         first = self.config.pools["game"].slots[0]
@@ -418,17 +463,25 @@ class PoolTests(unittest.TestCase):
             head = self.action(client, waiting, "prepare", queue_wait_seconds=120)
             self.action(client, owner, "cancel")
             self.assertEqual(self.wait(client, self.action(client, owner, "release"))["status"], "succeeded")
-            self.assertEqual(client.post("/jobs", json={"job_id": str(uuid4())}).status_code, 409)
+            self.assertEqual(client.post("/jobs", json={"job_id": str(uuid4())}).status_code, 404)
             self.assertEqual(self.job(client, head["job_id"])["status"], "queued")
 
     def test_effective_default_pr_target_is_bound_while_task_pending(self):
-        from pull_requests import HostedPullRequests
+        from task_store import Store
 
-        initial = HostedPullRequests("gitlab", "https://example.invalid/api/v4", "group/first", "configuration-key")
-        redirected = HostedPullRequests("gitlab", "https://example.invalid/api/v4", "group/second", "configuration-key")
-        with self.client(pr_adapter=initial) as client:
-            self.create(client)
-        with self.assertRaisesRegex(RuntimeError, "execution settings"), self.client(pr_adapter=redirected):
+        # The old hosted adapter hashed the normalized target before storing its policy.
+        binding = {"game": ["gitlab", "https://example.invalid/api/v4", "group/first"]}
+        store = Store.open_service(self.config, delivery=binding)
+        task_id = str(uuid4())
+        with store.connect(write=True) as db:
+            store.save_task(db, {"task_id": task_id, "worker_id": self.config.worker_id, "pool_id": "game",
+                                 "lease": False, "status": "pending", "slot_id": None, "workflow_run_id": None})
+        settings = {"UNITY_PR_PROVIDER": "gitlab", "UNITY_PR_API_URL": "https://example.invalid/api/v4/",
+                    "UNITY_PR_REPOSITORY": "group/first", "UNITY_PR_TOKEN": "fixture-configuration-key"}
+        with patch.dict(os.environ, settings), self.client() as client:
+            self.assertEqual(self.task(client, task_id)["status"], "pending")
+        settings["UNITY_PR_REPOSITORY"] = "group/second"
+        with patch.dict(os.environ, settings), self.assertRaisesRegex(RuntimeError, "execution settings"), self.client():
             pass
 
     def test_invalid_delivery_configuration_leaves_state_unmodified(self):
@@ -459,6 +512,8 @@ class PoolTests(unittest.TestCase):
                 self.client(runner=delegate) as client:
             task = self.create(client)
             for action in ("prepare", "implement"):
+                if action == "implement":
+                    self.freeze_pool_test_plan(client, task)
                 self.assertEqual(self.wait(client, self.action(client, task, action))["status"], "succeeded")
             self.assertEqual(self.task(client, task)["slot_id"], "worker-02")
             job = self.action(client, task, "compile")

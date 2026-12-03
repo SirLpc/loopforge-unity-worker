@@ -208,7 +208,7 @@ class CacheCleanupTests(unittest.TestCase):
         lock.unlink()
         scandir = os.scandir
         def fail_cache_scan(path):
-            if Path(path) == self.cache:
+            if not isinstance(path, int) and Path(path) == self.cache:
                 raise PermissionError("fixture")
             return scandir(path)
         with patch("os.scandir", side_effect=fail_cache_scan):

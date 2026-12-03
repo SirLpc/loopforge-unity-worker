@@ -14,10 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from git_naming import LITE_GIT_NAMING_VERSION
 from git_workspace import CACHES, OUTPUTS, SENSITIVE_DIRS, SECRET_SUFFIXES
-from planning import (
-    BUG_LITE_DESIGN_RULES, CLARIFICATION_RULES, LITE_DESIGN_RULES, PLANNING_RULES, BugLitePlanResult,
-    ClarificationResult, LitePlanResult, PlanResult, TestModes, lite_plan_model,
-)
+from planning import BUG_LITE_DESIGN_RULES, LITE_DESIGN_RULES, BugLitePlanResult, TestModes, lite_plan_model
 from process_runner import StageError
 from unity_tdd import requires_red
 from worker_config import system_env
@@ -96,10 +93,6 @@ class AgentExecutor(Protocol):
     def prepare_tdd_tests(self, ctx, prompt: str) -> dict: ...
     def execute(self, ctx, prompt: str, *, review: bool = False, ocr: bool = False,
                 superpowers: bool = False) -> dict: ...
-
-    def clarify(self, ctx, briefing: dict) -> dict: ...
-
-    def plan(self, ctx, briefing: dict) -> dict: ...
 
     def design_lite(self, ctx, briefing: dict) -> dict: ...
 
@@ -359,14 +352,6 @@ class CodexExecutor:
         )
         return self._execute(ctx, prompt, "name-lite-task", GitNamingResult)
 
-    def clarify(self, ctx, briefing):
-        prompt = CLARIFICATION_RULES + "\n\nTask data:\n" + json.dumps(briefing, ensure_ascii=False)
-        return self._execute(ctx, prompt, "clarify", ClarificationResult)
-
-    def plan(self, ctx, briefing):
-        prompt = PLANNING_RULES + "\n\nTask and baseline data:\n" + json.dumps(briefing, ensure_ascii=False)
-        return self._execute(ctx, prompt, "plan", PlanResult)
-
     def design_lite(self, ctx, briefing):
         root = getattr(self.cfg, "superpowers_skills", None)
         if not root:
@@ -449,7 +434,7 @@ class CodexExecutor:
         if naming and "--output-schema" not in help_text:
             raise StageError("unsupported", "Git naming requires structured Codex output")
         review = action == "review"
-        planning = action in {"clarify", "plan", "design-lite"}
+        planning = action == "design-lite"
         isolated = review or naming
         if isolated:
             cwd = ctx.prefix("review-workspace" if review else "git-naming-workspace")

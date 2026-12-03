@@ -1,11 +1,12 @@
 import threading
 import unittest
-from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from development import DevelopmentWorker
 from pool_scheduler import RequestConflict
 from support import test_directory
+from test_workflow import lite_request, lite_service
 from worker_config import Settings
 
 
@@ -18,25 +19,30 @@ class RestartTests(unittest.TestCase):
             logs.mkdir()
             finish = threading.Event()
 
-            def run(*args, **kwargs):
+            def prepare(_ctx):
                 if not finish.wait(5):
                     raise RuntimeError("Test did not release the running job")
-                return SimpleNamespace(exit_code=0)
+                return {}
 
             settings = Settings(project, logs, "unity", "2022.3.62f3", "test-token")
-            worker = DevelopmentWorker(settings, runner=SimpleNamespace(run=run))
-            job_id = str(uuid4())
+            worker = DevelopmentWorker(lite_service(settings))
             try:
-                worker.smoke(job_id)
-                thread, cancelled = worker.active[job_id]
-                self.assertFalse(worker.shutdown_when_idle())
-                self.assertFalse(cancelled.is_set())
-                finish.set()
-                thread.join(5)
+                tasks = []
+                for _ in range(2):
+                    body = lite_request()
+                    request_id = body.pop("request_id")
+                    tasks.append(worker.create(request_id, body)["task_id"])
+                with patch.object(worker, "stage_prepare", side_effect=prepare):
+                    job = worker.action(tasks[0], "prepare", str(uuid4()), {})
+                    thread, cancelled = worker.active[tasks[0]]
+                    self.assertFalse(worker.shutdown_when_idle())
+                    self.assertFalse(cancelled.is_set())
+                    with self.assertRaises(RequestConflict):
+                        worker.action(tasks[1], "prepare", str(uuid4()), {})
+                    finish.set()
+                    thread.join(5)
                 self.assertTrue(worker.shutdown_when_idle())
-                self.assertEqual(worker.job(job_id)["status"], "succeeded")
-                with self.assertRaises(RequestConflict):
-                    worker.smoke(str(uuid4()))
+                self.assertEqual(worker.job(job["job_id"])["status"], "succeeded")
             finally:
                 finish.set()
                 worker.close()

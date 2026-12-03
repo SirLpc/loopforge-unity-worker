@@ -1,3 +1,4 @@
+import sys
 import hashlib
 import hmac
 import json
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from process_runner import StageError
-from test_workflow import APPROVER, TOKEN, WorkflowFixture
+from test_workflow import APPROVER, TOKEN, WorkflowFixture, lite_request, seed_test_assemblies
 from test_workspace import git
 
 
@@ -21,7 +22,7 @@ def envelope(claims, key, issued):
 
 def claims_for(task):
     return {
-        "project_id": task["workflow_project_id"], "workflow_id": task["workflow_project_id"] + "-feature",
+        "project_id": task["workflow_project_id"], "workflow_id": task.get("workflow_id") or task["workflow_project_id"] + "-feature",
         "workflow_run_id": task["workflow_run_id"], "accept_attempt": 1,
         "task_id": task["task_id"], "pool_id": task["pool_id"], "slot_id": task["slot_id"],
         "implementation_attempt": task["implementation_attempt"], "base_commit": task["base_commit"],
@@ -62,21 +63,20 @@ class WorkflowDeliveryTests(WorkflowFixture):
         super().setUp()
         self.key = secrets.token_hex(32)
 
-    def delivery_client(self, pr_adapter=None):
+    def delivery_client(self):
         with patch.dict(os.environ, {"UNITY_WORKER_WORKFLOW_APPROVAL_KEY": self.key}):
-            return self.staged_client(pr_adapter=pr_adapter)
+            return self.staged_client()
 
     def test_staged_operation_lookup_is_task_scoped(self):
         with self.delivery_client() as client:
-            tasks = []
-            for mode in ("staged-feature", "staged-feature", None):
-                request = {"request_id": str(uuid4()), "planning_profile": "feature", "requirement": "Find receipts",
-                           "workflow_run_id": "run-44"}
-                if mode:
-                    request.update(workflow_mode=mode, workflow_project_id="garden")
-                job = client.post("/api/v1/planning-tasks", json=request).json()
-                tasks.append((job, request["request_id"]))
-            (job, request_id), (other, _), (legacy, legacy_request) = tasks
+            owner, other = lite_request(), lite_request()
+            job, other = (client.post("/api/v1/planning-tasks", json=body).json() for body in (owner, other))
+            request_id = owner["request_id"]
+            worker = client.app.state.worker
+            legacy = worker.new_task(str(uuid4()), {}, "development")
+            legacy_request = str(uuid4())
+            with worker.store.connect(write=True) as db:
+                worker.store.save_task(db, legacy)
             url = lambda owner, request: f"/api/v1/tasks/{owner['task_id']}/operations/{request}"
             response = client.get(url(job, request_id))
             self.assertEqual(response.status_code, 200)
@@ -84,15 +84,39 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertIsNone(client.get(url(other, request_id)).json()["job"])
             self.assertEqual(client.get(url(legacy, legacy_request)).status_code, 404)
             # The predecessor can change between the Runner's GET and POST.
-            route = f"/api/v1/tasks/{job['task_id']}/clarify?after_job={other['job_id']}"
+            route = f"/api/v1/tasks/{job['task_id']}/prepare?after_job={other['job_id']}"
             late_id = str(uuid4())
             self.assertEqual(client.post(route, json={"request_id": late_id}).status_code, 409)
             self.assertIsNone(client.get(url(job, late_id)).json()["job"])
 
+    def test_retired_signed_job_remains_readable_without_reopening_delivery(self):
+        with self.delivery_client() as client:
+            worker = client.app.state.worker
+            task_id, request_id = str(uuid4()), str(uuid4())
+            task = worker.new_task(task_id, {"workflow_mode": "staged-feature", "workflow_project_id": "garden",
+                                             "workflow_run_id": "run-old", "planning_profile": "feature"}, "development")
+            claims = {"project_id": "garden", "workflow_id": "garden-feature", "workflow_run_id": "run-old",
+                      "task_id": task_id, "pool_id": task["pool_id"], "slot_id": worker.cfg.legacy_slot,
+                      "base_commit": "a" * 40, "revision": "b" * 40, "plan_digest": "c" * 64,
+                      "implementation_attempt": 0, "accept_attempt": 1, "test_job_id": str(uuid4()),
+                      "approval_artifact_id": "approval", "approval_digest": "d" * 64,
+                      "test_artifact_id": "test", "test_digest": "e" * 64}
+            receipt = worker.new_job(task_id, request_id, "commit", {"workflow_approval": claims})
+            receipt.update(status="succeeded", stage_result={"pushed": True})
+            task.update(job_id=receipt["job_id"], status="completed", current_stage="delivered")
+            with worker.store.connect(write=True) as db:
+                worker.store.save_task(db, task)
+                worker.store.save_job(db, receipt)
+            self.assertEqual(client.get("/api/v1/jobs/" + receipt["job_id"]).json()["stage_result"], {"pushed": True})
+            proof = envelope(claims, self.key, int(time.time()))
+            self.assertEqual(self.deliver(client, task, proof, request_id).status_code, 409)
+            expired = envelope(claims, self.key, int(time.time()) - 60)
+            self.assertEqual(self.deliver(client, task, expired).status_code, 403)
+
     def test_key_is_private_and_independent(self):
         from codex_executor import CodexExecutor
         from worker_config import Settings, system_env
-        from pull_requests import HostedPullRequests
+        from pull_requests import HistoricalDeliveryTarget
 
         self.enterContext(patch.dict(os.environ, {"UNITY_WORKER_WORKFLOW_APPROVAL_KEY": self.key}))
         cfg = Settings.load()
@@ -103,7 +127,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
         adapter = {"provider": "gitlab", "api_url": "https://example.test/api", "repository": "code/game",
                    "token_env": "UNITY_WORKER_WORKFLOW_APPROVAL_KEY"}
         with self.assertRaises(ValueError):
-            HostedPullRequests.from_pool_config(adapter)
+            HistoricalDeliveryTarget.from_pool_config(adapter)
         for shared in (TOKEN, APPROVER, "too-short"):
             with patch.dict(os.environ, {"UNITY_WORKER_WORKFLOW_APPROVAL_KEY": shared}), self.assertRaises(ValueError):
                 Settings.load()
@@ -122,76 +146,26 @@ class WorkflowDeliveryTests(WorkflowFixture):
         return client.post(f"/api/v1/tasks/{task['task_id']}/workflow-deliver",
                            json={"approval": proof, "request_id": request_id or str(uuid4())})
 
-    def test_compiled_rounds_extend_one_branch_and_deliver_the_tested_commit(self):
-        from git_workspace import GitWorkspace
-
-        with self.delivery_client() as client:
-            task_id = self.accepted_staged_plan(client, publish_checkpoints=True, requirement="修复暂停菜单焦点")
-            git(self.project, "config", "i18n.commitEncoding", "ISO-8859-1")
-            for stage in ("implement", "compile"):
-                result = self.stage(client, task_id, stage)
-                self.assertEqual(result["status"], "succeeded", result)
-            first = self.task(client, task_id)
-            branch = first["task_branch"]
-            first_sha = git(self.remote, "rev-parse", branch)
-            self.assertEqual(first["compile_report"]["checkout"], {"branch": branch, "commit_sha": first_sha})
-            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", first_sha), "实现：修复暂停菜单焦点")
-            self.assertEqual(git(self.remote, "log", "-1", "--format=%b", first_sha),
-                             f"Unity-Task: {task_id}\nImplementation-Round: 1")
-            self.assertEqual(git(self.project, "rev-parse", "HEAD"), first["base_commit"])
-            for stage in ("test", "review"):
-                result = self.stage(client, task_id, stage)
-                self.assertEqual(result["status"], "succeeded", result)
-            first = self.task(client, task_id)
-            self.assertEqual(first["verification"]["checkout"], first["compile_report"]["checkout"])
-            first_claims = claims_for(first)
-
-            with patch.object(self.agent, "greeting", return_value="revised greeting"):
-                revised = self.stage(client, task_id, "rework", workflow_run_id=first["workflow_run_id"],
-                                     implementation_attempt=1, feedback="Revise the greeting")
-            self.assertEqual(revised["status"], "succeeded", revised)
-            for stage in ("compile", "test", "review"):
-                result = self.stage(client, task_id, stage)
-                self.assertEqual(result["status"], "succeeded", result)
-            task = self.task(client, task_id)
-            sha = git(self.remote, "rev-parse", branch)
-            self.assertNotEqual(sha, first_sha)
-            self.assertEqual(git(self.remote, "rev-parse", sha + "^"), first_sha)
-            self.assertEqual(git(self.remote, "rev-parse", sha + "^{tree}"), task["revision"])
-            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", sha), "实现：修复暂停菜单焦点")
-            self.assertEqual(git(self.remote, "log", "-1", "--format=%b", sha),
-                             f"Unity-Task: {task_id}\nImplementation-Round: 2")
-            self.assertEqual(task["verification"]["checkout"], {"branch": branch, "commit_sha": sha})
-            self.assertIsNone(task["commit_sha"])
-            stale = envelope(first_claims, self.key, int(time.time()))
-            self.assertEqual(self.deliver(client, task, stale).status_code, 409)
-
-            claims = claims_for(task)
-            self.assertEqual(self.deliver(client, task, envelope({**claims, "commit_sha": first_sha},
-                                                                self.key, int(time.time()))).status_code, 409)
-            run_git = GitWorkspace.git
-
-            def interrupt_reset(workspace, ctx, *args, **kwargs):
-                if args[:2] == ("reset", "--mixed"):
-                    run_git(workspace, ctx, "read-tree", sha)
-                    raise StageError("git_failed", "Interrupted after writing the index")
-                return run_git(workspace, ctx, *args, **kwargs)
-
-            with patch.object(GitWorkspace, "git", interrupt_reset):
-                response = self.deliver(client, task, envelope(claims, self.key, int(time.time())))
-                self.assertEqual(response.status_code, 202, response.text)
-                self.assertEqual(self.wait(client, response.json()["job_id"])["failure_kind"], "git_failed")
-            self.assertEqual(git(self.project, "rev-parse", "HEAD"), task["base_commit"])
-
-            response = self.deliver(client, task, envelope(claims, self.key, int(time.time())))
-            self.assertEqual(response.status_code, 202, response.text)
-            result = self.wait(client, response.json()["job_id"])
-            self.assertEqual(result["status"], "succeeded", result)
-            self.assertEqual(result["stage_result"]["commit_sha"], sha)
-            self.assertEqual(git(self.remote, "rev-parse", branch), sha)
-            self.assertEqual(git(self.remote, "rev-parse", "main"), task["base_commit"])
-            result = self.stage(client, task_id, "release")
-            self.assertEqual(result["status"], "succeeded", result)
+    def test_nested_scoped_lite_task_merges_only_the_tested_tree(self):
+        unity = self.project / "client"
+        unity.mkdir()
+        for name in ("ProjectSettings", "Packages", "Library", ".gitignore", "hello.txt"):
+            (self.project / name).rename(unity / name)
+        git(self.project, "add", "--all")
+        git(self.project, "commit", "-m", "Nest the Unity fixture")
+        git(self.project, "push", "origin", "main")
+        with patch.dict(os.environ, {"UNITY_PROJECT": str(unity), "UNITY_GIT_ROOT": str(self.project)}), self.delivery_client() as client:
+            task = self.verified_task(client)
+            scope = {"assembly": "Tests", "fixtures": ["Game.UnitTests"]}
+            tested = task["test_report"]
+            self.assertEqual(tested["editmode"]["runs"][0]["scope"], scope)
+            self.assertEqual(tested["editmode"]["revision"], task["revision"])
+            self.assertEqual(tested["playmode"]["status"], "not_run")
+            self.assertEqual(self.merge_job(client, task)["status"], "succeeded")
+            self.assertEqual(git(self.remote, "rev-parse", "main^{tree}"), task["revision"])
+            self.assertEqual(git(self.remote, "rev-parse", "main^2"), task["verification"]["checkout"]["commit_sha"])
+            self.assertEqual(self.stage(client, task["task_id"], "release")["status"], "succeeded")
+            self.assertEqual((unity / "Library/cache").read_text(), "keep")
 
     def test_checkpoint_retry_reuses_the_sha_after_push_reply_is_lost(self):
         from git_workspace import GitWorkspace
@@ -208,15 +182,16 @@ class WorkflowDeliveryTests(WorkflowFixture):
                     raise StageError("git_failed", "Lost push reply")
                 return result
 
+            self.assertEqual(self.stage(client, task_id, "compile")["status"], "succeeded")
             with patch.object(GitWorkspace, "git", lose_push_reply):
-                result = self.stage(client, task_id, "compile")
+                result = self.stage(client, task_id, "test")
             self.assertEqual(result["failure_kind"], "git_failed", result)
             branch = self.task(client, task_id)["task_branch"]
             sha = git(self.remote, "rev-parse", branch)
             message = git(self.remote, "log", "-1", "--format=%B", sha)
-            result = self.stage(client, task_id, "compile")
+            result = self.stage(client, task_id, "test")
             self.assertEqual(result["status"], "succeeded", result)
-            self.assertEqual(result["stage_result"]["checkout"], {"branch": branch, "commit_sha": sha})
+            self.assertEqual(self.task(client, task_id)["verification"]["checkout"], {"branch": branch, "commit_sha": sha})
             self.assertEqual(git(self.remote, "rev-parse", branch), sha)
             self.assertEqual(git(self.remote, "log", "-1", "--format=%B", sha), message)
 
@@ -236,8 +211,9 @@ class WorkflowDeliveryTests(WorkflowFixture):
                     git(self.remote, "update-ref", "refs/heads/" + branch, task["base_commit"])
                 return run_git(workspace, ctx, *args, **kwargs)
 
+            self.assertEqual(self.stage(client, task_id, "compile")["status"], "succeeded")
             with patch.object(GitWorkspace, "git", race_push):
-                result = self.stage(client, task_id, "compile")
+                result = self.stage(client, task_id, "test")
             self.assertEqual(result["status"], "failed", result)
             self.assertEqual(git(self.remote, "rev-parse", branch), task["base_commit"])
 
@@ -250,7 +226,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(self.deliver(client, tested, envelope(claims_for(tested), self.key, int(time.time()))).status_code, 409)
             self.assertEqual(self.stage(client, task_id, "review")["status"], "succeeded")
             task = self.task(client, task_id)
-            claims, now = claims_for(task), int(time.time())
+            claims, now = {**claims_for(task), "delivery_mode": "direct-merge"}, int(time.time())
             signed = lambda fields, at=now: envelope({**claims, **fields}, self.key, at)
             for field, value in (("project_id", "Other"), ("workflow_id", "Other-feature"), ("workflow_run_id", "run-other"),
                                  ("task_id", str(uuid4())), ("test_job_id", str(uuid4())), ("slot_id", "other"),
@@ -265,7 +241,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
                 response = client.post(f"/api/v1/tasks/{task['task_id']}/{action}",
                                        headers={"Authorization": f"Bearer {APPROVER}"},
                                        json={"request_id": str(uuid4()), **body})
-                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.status_code, 422)
             self.assertEqual(self.task(client, task["task_id"])["job_id"], task["job_id"])
             self.assertIsNone(self.task(client, task["task_id"])["approval"])
             request_id = str(uuid4())
@@ -277,11 +253,9 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(job.status_code, 202, job.text)
             result = self.wait(client, job.json()["job_id"])
             self.assertEqual(result["status"], "succeeded", result)
-            self.assertEqual(result["stage_result"]["mr_status"], "pending")
+            self.assertEqual(result["action"], "merge")
             self.assertEqual(git(self.remote, "rev-parse", task["task_branch"] + "^{tree}"), task["revision"])
-            self.assertEqual(git(self.remote, "log", "-1", "--format=%s", task["task_branch"]),
-                             "实现：Change the greeting")
-            self.assertEqual(git(self.remote, "rev-parse", "main"), task["base_commit"])
+            self.assertEqual(git(self.remote, "rev-parse", "main^2"), claims["commit_sha"])
             replay = self.deliver(client, task, signed({}, now + 1), request_id)
             self.assertEqual(replay.json()["job_id"], job.json()["job_id"])
             old = self.deliver(client, task, signed({}, now - 60), request_id)
@@ -290,109 +264,11 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(bad.status_code, 403)
             self.assertEqual(self.deliver(client, task, signed({"accept_attempt": 2}), request_id).status_code, 409)
 
-    def test_post_test_drift_blocks_push(self):
-        with self.delivery_client() as client:
-            task = self.verified_task(client)
-            (self.project / "hello.txt").write_text("unreviewed change\n")
-            response = self.deliver(client, task, envelope(claims_for(task), self.key, int(time.time())))
-            self.assertEqual(response.status_code, 202, response.text)
-            self.assertEqual(self.wait(client, response.json()["job_id"])["failure_kind"], "workspace_changed")
-            self.assertIsNone(self.task(client, task["task_id"])["verification"])
-            self.assertEqual(git(self.remote, "branch", "--list"), "* main")
-
-    def test_mr_retry_reuses_pushed_commit(self):
-        class Adapter:
-            def __init__(self):
-                self.commits = []
-
-            def create(self, task):
-                self.commits.append(task["commit_sha"])
-                if len(self.commits) == 1:
-                    raise StageError("pr_failed", "fixture API offline")
-                return {"provider": "gitlab", "id": 4, "url": "https://example.test/mr/4", "state": "opened"}
-
-        adapter = Adapter()
-        push_remote = self.root / "push-remote"
-        git(self.root, "clone", "--bare", str(self.remote), str(push_remote))
-        git(self.project, "remote", "set-url", "--push", "origin", str(push_remote))
-        with self.delivery_client(pr_adapter=adapter) as client:
-            tested = self.verified_task(client)
-            claims = claims_for(tested)
-
-            def sign(fields):
-                return envelope({**claims, **fields}, self.key, int(time.time()))
-            initial_id = str(uuid4())
-            from git_workspace import GitWorkspace
-            git_text = GitWorkspace.text
-
-            def offline(workspace, ctx, *args, **kwargs):
-                if args[0] == "ls-remote":
-                    raise StageError("git_failed", "fixture remote temporarily unavailable")
-                return git_text(workspace, ctx, *args, **kwargs)
-
-            with patch.object(GitWorkspace, "text", offline):
-                initial = self.deliver(client, tested, sign({}), initial_id)
-                self.assertEqual(initial.status_code, 202, initial.text)
-                failed = self.wait(client, initial.json()["job_id"])
-            self.assertEqual((failed["action"], failed["failure_kind"]), ("commit", "pr_failed"))
-            pushed = self.task(client, tested["task_id"])
-            self.assertTrue(pushed["pushed"] and pushed["lease"])
-            self.assertEqual(pushed["delivery"]["task_branch"], tested["task_branch"])
-            self.assertEqual(self.deliver(client, tested, sign({}), initial_id).json()["job_id"], failed["job_id"])
-            self.assertEqual(self.deliver(client, tested, sign({"approval_digest": "1" * 64})).status_code, 409)
-            self.assertEqual(client.post(f"/api/v1/tasks/{tested['task_id']}/pr",
-                                         json={"request_id": str(uuid4())}).status_code, 409)
-            offline_mr = self.deliver(client, tested, sign({}))
-            self.assertEqual(offline_mr.status_code, 202, offline_mr.text)
-            adapter_failure = self.wait(client, offline_mr.json()["job_id"])
-            self.assertEqual((adapter_failure["action"], adapter_failure["failure_kind"]), ("pr", "pr_failed"))
-            self.assertIn("fixture API offline", self.task(client, tested["task_id"])["delivery"]["pr_error"])
-            branch_ref = "refs/heads/" + tested["task_branch"]
-            git(push_remote, "update-ref", branch_ref, tested["base_commit"])
-            drift = self.deliver(client, tested, sign({}))
-            self.assertEqual(drift.status_code, 202, drift.text)
-            self.assertEqual(self.wait(client, drift.json()["job_id"])["failure_kind"], "pr_failed")
-            git(push_remote, "update-ref", branch_ref, pushed["commit_sha"])
-            retry_id = str(uuid4())
-            with patch("git_workspace.GitWorkspace.push", side_effect=AssertionError("PR retry pushed again")):
-                response = self.deliver(client, tested, sign({}), retry_id)
-                self.assertEqual(response.status_code, 202, response.text)
-                result = self.wait(client, response.json()["job_id"])
-                self.assertEqual((result["action"], result["status"]), ("pr", "succeeded"), result)
-            retried = self.task(client, tested["task_id"])
-            self.assertEqual(retried["commit_sha"], pushed["commit_sha"])
-            self.assertEqual(retried["delivery"]["pull_request"]["id"], 4)
-            self.assertEqual(retried["status"], "completed")
-            report = client.get(f"/api/v1/tasks/{tested['task_id']}/artifacts/{retried['report']}").json()
-            self.assertEqual((report["status"], report["failure_kind"]), ("completed", None))
-            self.assertEqual(report["stage_result"]["commit_sha"], pushed["commit_sha"])
-            self.assertEqual(self.deliver(client, tested, sign({}), retry_id).json()["job_id"], result["job_id"])
-            self.assertEqual(self.deliver(client, tested, sign({})).status_code, 409)
-            self.assertEqual(adapter.commits, [pushed["commit_sha"], pushed["commit_sha"]])
-
     def current_delivery_job(self, client, task, request_id=None):
-        proof = envelope(claims_for(task), self.key, int(time.time()))
+        proof = self.direct_proof(task)
         response = self.deliver(client, task, proof, request_id)
         self.assertEqual(response.status_code, 202, response.text)
         return self.wait(client, response.json()["job_id"])
-
-    def test_reconcile_branch_delivery_after_report_failure(self):
-        with self.delivery_client() as client:
-            task = self.verified_task(client)
-            original_id = str(uuid4())
-            with patch.object(client.app.state.worker, "report", side_effect=OSError("fixture disk offline")):
-                original = self.current_delivery_job(client, task, original_id)
-            self.assertEqual(original["failure_kind"], "report_io_failed")
-            pushed = self.task(client, task["task_id"])
-            self.assertTrue(pushed["pushed"])
-            self.assertEqual(self.current_delivery_job(client, task, original_id)["job_id"], original["job_id"])
-            with patch("git_workspace.GitWorkspace.push", side_effect=AssertionError("branch was already pushed")):
-                recovered = self.current_delivery_job(client, task)
-            self.assertEqual((recovered["action"], recovered["status"]), ("commit", "succeeded"), recovered)
-            self.assertEqual(recovered["stage_result"], pushed["delivery"])
-            finished = self.task(client, task["task_id"])
-            report = client.get(f"/api/v1/tasks/{task['task_id']}/artifacts/{finished['report']}").json()
-            self.assertEqual((report["status"], report["delivery"]["mr_status"]), ("completed", "pending"))
 
     def test_recovered_release_completes_original_delivery_and_returns_lease(self):
         with self.delivery_client() as client:
@@ -419,95 +295,6 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(current["verification"], task["verification"])
             self.assertEqual(current["delivery"], delivery["stage_result"])
 
-    def test_reconcile_persisted_mr_after_worker_recovery(self):
-        class Adapter:
-            def create(self, task):
-                return {"provider": "gitlab", "id": 12, "state": "opened", "url": "https://example.test/mr/12"}
-
-        adapter = Adapter()
-        with self.delivery_client(adapter) as client:
-            task = self.verified_task(client)
-            worker = client.app.state.worker
-
-            def interrupted(job, *args):
-                cancel = worker.action(task["task_id"], "cancel", str(uuid4()), {})
-                self.assertEqual(cancel["status"], "succeeded")
-                self.assertEqual(worker.task(task["task_id"])["job_id"], job["job_id"])
-                worker.store.recover_interrupted(job["job_id"])
-
-            request_id = str(uuid4())
-            route = f"/api/v1/tasks/{task['task_id']}/operations/{request_id}"
-            with patch.object(worker, "finish", side_effect=interrupted):
-                first = self.current_delivery_job(client, task, request_id)
-            self.assertIsNone(client.get(route).json()["recovered_by"])
-            self.assertEqual(first["status"], "recovery_required")
-            pushed = self.task(client, task["task_id"])
-            self.assertEqual(pushed["delivery"]["pull_request"]["id"], 12)
-            self.recover(client, task["task_id"])
-            recovery_id = self.task(client, task["task_id"])["job_id"]
-            self.assertEqual(client.get(route).json()["recovered_by"], recovery_id)
-            with patch.object(adapter, "create", side_effect=AssertionError("MR was already recorded")), \
-                    patch("git_workspace.GitWorkspace.push", side_effect=AssertionError("branch was already pushed")):
-                with patch.object(worker, "report", side_effect=OSError("fixture report directory offline")):
-                    lost_report = self.current_delivery_job(client, task)
-                self.assertEqual(lost_report["failure_kind"], "report_io_failed", lost_report)
-                self.assertEqual(self.task(client, task["task_id"])["delivery"], pushed["delivery"])
-                reconciled = self.current_delivery_job(client, task)
-            self.assertEqual((reconciled["action"], reconciled["status"]), ("pr", "succeeded"), reconciled)
-            self.assertEqual(reconciled["stage_result"], pushed["pull_request"])
-            finished = self.task(client, task["task_id"])
-            report = client.get(f"/api/v1/tasks/{task['task_id']}/artifacts/{finished['report']}").json()
-            self.assertEqual((report["status"], report["delivery"]), ("completed", pushed["delivery"]))
-
-    def test_reconcile_lost_push_acknowledgement_without_recreating_branch(self):
-        from git_workspace import GitWorkspace
-
-        push_remote = self.root / "push-remote"
-        git(self.root, "clone", "--bare", str(self.remote), str(push_remote))
-        git(self.project, "remote", "set-url", "--push", "origin", str(push_remote))
-        with self.delivery_client() as client:
-            task = self.verified_task(client)
-            ref = "refs/heads/" + task["task_branch"]
-            real_git = GitWorkspace.git
-            states_at_push = []
-
-            def lose_ack(workspace, ctx, *args, **kwargs):
-                if args[0] == "push":
-                    states_at_push.append(client.app.state.worker.task(task["task_id"]).get("push_state"))
-                    real_git(workspace, ctx, *args, **kwargs)
-                    raise StageError("git_failed", "fixture connection lost after remote update")
-                return real_git(workspace, ctx, *args, **kwargs)
-
-            with patch.object(GitWorkspace, "git", lose_ack):
-                original = self.current_delivery_job(client, task)
-            self.assertEqual(original["failure_kind"], "git_failed")
-            interrupted = self.task(client, task["task_id"])
-            self.assertFalse(interrupted["pushed"])
-            commit = interrupted["commit_sha"]
-            self.assertEqual(git(push_remote, "rev-parse", ref), commit)
-            self.assertEqual(states_at_push, ["in_flight"])
-            git(push_remote, "update-ref", "-d", ref, commit)
-            with patch.object(GitWorkspace, "push", side_effect=AssertionError("uncertain push was repeated")):
-                missing = self.current_delivery_job(client, task)
-                self.assertEqual(missing["failure_kind"], "push_ambiguous", missing)
-                self.assertEqual(git(push_remote, "branch", "--list", task["task_branch"]), "")
-                git(push_remote, "update-ref", ref, task["base_commit"])
-                changed = self.current_delivery_job(client, task)
-                self.assertEqual(changed["failure_kind"], "push_conflict", changed)
-                self.assertEqual(git(push_remote, "rev-parse", ref), task["base_commit"])
-                # An interrupted staged task saved by the earlier Worker has no push journal.
-                store = client.app.state.worker.store
-                with store.connect(write=True) as db:
-                    previous = store.task(db, task["task_id"])
-                    previous.pop("push_state")
-                    previous["failure_kind"] = "recovered"
-                    store.save_task(db, previous)
-                git(push_remote, "update-ref", ref, commit)
-                recovered = self.current_delivery_job(client, task)
-            self.assertEqual((recovered["action"], recovered["status"]), ("commit", "succeeded"), recovered)
-            self.assertEqual(recovered["stage_result"]["commit_sha"], commit)
-            self.assertTrue(self.task(client, task["task_id"])["pushed"])
-
     def direct_client(self):
         from dataclasses import replace
         from fastapi.testclient import TestClient
@@ -517,25 +304,25 @@ class WorkflowDeliveryTests(WorkflowFixture):
 
         with patch.dict(os.environ, {"UNITY_WORKER_WORKFLOW_APPROVAL_KEY": self.key}):
             settings = replace(Settings.load(), test_assemblies={"editmode": ("Tests",), "playmode": ("PlayTests",)},
-                               test_modes=("editmode", "playmode"))
+                               test_modes=("editmode", "playmode"), ocr_exe=sys.executable)
         cfg = legacy_service(settings)
         pool = cfg.pools[cfg.default_pool]
         cfg.pools[pool.id] = replace(pool, direct_merge=True)
         cfg = replace(cfg, implicit=False)
-        self.seed_test_assemblies()
+        seed_test_assemblies(self.project)
         self.agent = PlanningAgent(self.project)
-        original_plan = self.agent.plan
+        original_plan = self.agent.design_lite
 
         def scoped_plan(ctx, briefing):
             plan = original_plan(ctx, briefing)
             plan["test_selection"]["playmode"] = [{"assembly": "PlayTests", "fixtures": ["Game.UnitTests"]}]
             return plan
 
-        self.agent.plan = scoped_plan
+        self.agent.design_lite = scoped_plan
         return TestClient(create_app(cfg, runner=self.runner, agent=self.agent),
                           headers={"Authorization": f"Bearer {TOKEN}"})
 
-    def direct_task(self, client, *, conflict=False, mode=True):
+    def direct_task(self, client, *, conflict=False):
         if conflict:
             source = self.project / "Example.cs"
             source.write_text("class Base {}\n")
@@ -545,15 +332,14 @@ class WorkflowDeliveryTests(WorkflowFixture):
         self.agent.greeting = lambda ctx: ctx.task["task_id"]
         execute = self.agent.execute
 
-        def edit(ctx, prompt, *, review=False):
+        def edit(ctx, prompt, *, review=False, **options):
             result = execute(ctx, prompt, review=review)
             if not review:
                 if conflict:
                     source.write_text("class Feature {}\n")
             return result
 
-        options = {"delivery_mode": "direct-merge"} if mode else {}
-        task_id = self.accepted_staged_plan(client, publish_checkpoints=True, **options)
+        task_id = self.accepted_staged_plan(client, publish_checkpoints=True)
         with patch.object(self.agent, "execute", side_effect=edit):
             result = self.stage(client, task_id, "run")
             self.assertEqual(result["status"], "succeeded", result)
@@ -608,8 +394,8 @@ class WorkflowDeliveryTests(WorkflowFixture):
             self.assertEqual(self.merge_job(client, task, request_id)["job_id"], job["job_id"])
             self.assertEqual(self.deliver(client, task, envelope(claims, self.key, now), request_id).status_code, 409)
             self.stage(client, task_id, "release")
-            legacy = self.direct_task(client, mode=False)
-            self.assertEqual(self.deliver(client, legacy, self.direct_proof(legacy)).status_code, 409)
+            legacy = {**task, "workflow_id": "Game-1-feature"}
+            self.assertEqual(self.deliver(client, task, self.direct_proof(legacy)).status_code, 409)
 
     def check_candidate_failure(self, fault, expected):
         with self.direct_client() as client:
@@ -675,7 +461,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
                 self.assertEqual(git(self.project, "branch", "--show-current"), "")
                 return unity(ctx, mode, **kwargs)
 
-            def agent(ctx, prompt, *, review=False):
+            def agent(ctx, prompt, *, review=False, **options):
                 if review:
                     reviews.append(prompt)
                     return {"verdict": "pass", "issues": [], "summary": "both changes kept", "session_id": "independent"}
@@ -804,7 +590,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
             source = task["verification"]["checkout"]["commit_sha"]
             worker = client.app.state.worker
 
-            def interrupt_solver(ctx, prompt, *, review=False):
+            def interrupt_solver(ctx, prompt, *, review=False, **options):
                 worker.store.recover_interrupted(ctx.job["job_id"])
                 raise StageError("recovery_required", "Solver interrupted before pinning a resolution")
 
@@ -960,7 +746,7 @@ class WorkflowDeliveryTests(WorkflowFixture):
             base = self.advance_target(conflict=True)
             worker = client.app.state.worker
 
-            def solver(ctx, prompt, *, review=False):
+            def solver(ctx, prompt, *, review=False, **options):
                 if not solved:
                     raise StageError("agent_failed", "Cannot resolve the conflict", result={"session_id": "solver"})
                 (self.project / "Example.cs").write_text("class Main {}\nclass Feature {}\n")

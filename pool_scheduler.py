@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from process_runner import StageError
-from task_store import now
+from task_store import is_lite_task, now
 
 
 class RequestConflict(Exception):
@@ -19,6 +19,7 @@ class PoolScheduler:
         self.store = worker.store
         self.config = worker.cfg
         self.unavailable = unavailable
+        self.inspect_restored_queue = True
         self.wake = threading.Event()
         self.editors = threading.Condition()
         self.thread = threading.Thread(target=self._serve, name="unity-workspace-scheduler", daemon=True)
@@ -84,28 +85,40 @@ class PoolScheduler:
             with self.store.connect() as db:
                 if not self.store.has_queued(db):
                     return
-                ready = [(pool, slots) for pool in self.config.pools.values()
-                         if self.store.has_queued(db, pool.id) and (slots := self._available(db, pool))]
-                if not ready and not self.store.has_expired_queue_jobs(db, timestamp):
-                    return
+                if not self.inspect_restored_queue and not self.store.has_expired_queue_jobs(db, timestamp):
+                    if not any(self.store.has_queued(db, pool.id) and self._available(db, pool)
+                               for pool in self.config.pools.values()):
+                        return
 
             launches = []
             with self.store.connect(write=True) as db:
-                for job in self.store.expired_queue_jobs(db, timestamp):
+                available = {}
+                for job in self.store.queued_jobs(db):
                     task = self.store.task(db, job["task_id"])
-                    message = "The job expired while waiting for a Unity workspace"
-                    job.update(status="failed", finished_at=timestamp, failure_kind="queue_timeout", error_message=message)
-                    task.update(status="failed", finished_at=timestamp, failure_kind="queue_timeout", error_message=message)
+                    state = None
+                    if not is_lite_task(task):
+                        state = dict(status="cancelled", failure_kind="workflow_retired",
+                                     error_message="This workflow has retired", finished_at=timestamp)
+                    elif job["queue_deadline_at"] <= timestamp:
+                        state = dict(status="failed", failure_kind="queue_timeout",
+                                     error_message="The job expired while waiting for a Unity workspace", finished_at=timestamp)
+                    else:
+                        pool = self.config.pools.get(task["pool_id"])
+                        if pool is None:
+                            continue
+                        if pool.id not in available:
+                            available[pool.id] = iter(self._available(db, pool))
+                        slot = next(available[pool.id], None)
+                        if slot is None:
+                            continue
+                        self._assign(task, job, slot)
+                        launches.append(job)
+                    if state is not None:
+                        task.update(state)
+                        job.update(state)
                     self.store.save_task(db, task)
                     self.store.save_job(db, job)
-                for pool, slots in ready:
-                    heads = self.store.queued_jobs(db, pool.id, timestamp=timestamp, limit=len(slots))
-                    for job, slot_id in zip(heads, slots):
-                        task = self.store.task(db, job["task_id"])
-                        self._assign(task, job, slot_id)
-                        self.store.save_task(db, task)
-                        self.store.save_job(db, job)
-                        launches.append(job)
+            self.inspect_restored_queue = False
             for job in launches:
                 self.worker.spawn(job, {})
 

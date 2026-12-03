@@ -177,7 +177,7 @@ class CleanStorageApiTests(unittest.TestCase):
             self.settings = load_service_settings(config={
                 "logs": str(self.logs), "unity_exe": sys.executable, "unity_version": "2022.3.62f3",
                 "default_pool": "game", "legacy_slot": "worker-01",
-                "pools": {"game": {"remote_identity": "a" * 64, "slots": [
+                "pools": {"game": {"direct_merge": True, "remote_identity": "a" * 64, "slots": [
                     {"id": "worker-01", "git_root": str(self.checkout), "project": str(self.project),
                      "enabled": enabled},
                     {"id": "worker-02", "git_root": str(sibling), "project": str(sibling / "Unity")},
@@ -301,6 +301,8 @@ class CleanStorageApiTests(unittest.TestCase):
         return entered, resume, patch("shutil.rmtree", side_effect=hold_staging)
 
     def test_maintenance_excludes_smoke_and_dispatches_queue_after_cleanup(self):
+        from test_workflow import lite_request
+
         self.use_named_pool()
         entered, resume, paused_deletion = self.hold_deletion()
         assigned = threading.Event()
@@ -316,12 +318,11 @@ class CleanStorageApiTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(5), "cleanup failed to reach staged deletion")
                 self.assertEqual(client.post(self.url, json=self.body).status_code, 409)
-                self.assertEqual(client.post("/jobs", json={"job_id": str(uuid4())}).status_code, 409)
+                self.assertEqual(client.post("/jobs", json={"job_id": str(uuid4())}).status_code, 404)
                 for path, status in ((STORAGE, "maintenance"), ("/api/v1/pools", "unavailable")):
                     self.assertEqual(client.get(path).json()["pools"][0]["slots"][0]["status"], status)
                 for index in range(2):
-                    created = client.post("/api/v1/tasks", json={"request_id": str(uuid4()), "requirement": "task",
-                                          "plan": "plan", "acceptance_criteria": ["done"]}).json()
+                    created = client.post("/api/v1/planning-tasks", json=lite_request()).json()
                     task = f"/api/v1/tasks/{created['task_id']}"
                     job = client.post(task + "/prepare", json={"request_id": str(uuid4()), "queue_wait_seconds": 30})
                     self.assertEqual(job.status_code, 202, job.text)

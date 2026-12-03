@@ -7,6 +7,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 
+from integrations.loopforge.worker_client import lite_planning_profile
+
+
+def is_lite_task(task):
+    profile = lite_planning_profile(task.get("workflow_project_id"), task.get("workflow_id"))
+    return profile is not None and task.get("planning_profile") == profile
+
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -208,15 +215,8 @@ class Store:
                           (timestamp,)).fetchone() is not None
 
     @staticmethod
-    def expired_queue_jobs(db, timestamp):
-        rows = db.execute("SELECT data FROM jobs WHERE status = 'queued' AND queue_deadline <= ? "
-                          "ORDER BY queue_deadline LIMIT 128", (timestamp,))
-        return [json.loads(value) for (value,) in rows]
-
-    @staticmethod
-    def queued_jobs(db, pool_id, *, timestamp, limit):
-        rows = db.execute("SELECT data FROM jobs WHERE status = 'queued' AND queue_pool = ? "
-                          "AND queue_deadline > ? ORDER BY rowid LIMIT ?", (pool_id, timestamp, limit))
+    def queued_jobs(db):
+        rows = db.execute("SELECT data FROM jobs WHERE status = 'queued' ORDER BY rowid")
         return [json.loads(value) for (value,) in rows]
 
     def job(self, db, job_id):

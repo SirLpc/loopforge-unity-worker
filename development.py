@@ -20,16 +20,16 @@ from codex_executor import (
 from direct_merge import DirectMergeGit, can_abandon_merge, land_approved, recover_merge_checkout
 from git_naming import (
     LITE_GIT_NAMING_VERSION, clean_git_subject, legacy_task_branch, matches_task_branch, short_english_slug,
-    task_commit_message, task_git_metadata, task_git_names, valid_task_branch,
+    task_commit_message, task_git_metadata, task_git_names,
 )
 from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
-from integrations.loopforge.worker_client import lite_planning_profile, manual_retest_result
+from integrations.loopforge.worker_client import manual_retest_result
 from process_runner import ProcessRunner, StageError
-from planning import assert_baseline, clarify_requirements, investigate, investigate_lite, validate_lite_test_selection
-from pull_requests import HostedPullRequests
+from planning import assert_baseline, investigate_lite, validate_lite_test_selection
+from pull_requests import pool_delivery_bindings
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
-from task_store import Store, now, signature
+from task_store import Store, is_lite_task, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
 from unity_tdd import (
     RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red, required_cases, requires_red,
@@ -37,7 +37,7 @@ from unity_tdd import (
     uses_lite_red,
 )
 from worker_config import (
-    FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service, validate_test_selection,
+    FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service,
 )
 from workflow_approval import authenticate_approval, check_freshness
 from workspace_storage import CacheName, clean_cache, cleanup_remnants, measure_directory, volume_usage
@@ -50,7 +50,6 @@ STAGES = {
     "test": ("testing", "tested"),
     "review": ("reviewing", "reviewed"),
     "fix": ("fixing", "implemented"),
-    "commit": ("committing", "delivered"),
 }
 NEXT_STAGE = {"created": "prepare", "prepared": "implement", "implemented": "compile",
               "compiled": "test", "tested": "review"}
@@ -78,6 +77,11 @@ class SlotNotFound(Exception):
 
 def publishable(job):
     return {key: value for key, value in job.items() if key not in {"signature", "request_id", "abandonment_outcome"}}
+
+
+def check_workflow_action(task, action):
+    if action not in {"cancel", "recover", "release"} and not is_lite_task(task):
+        raise RequestConflict("This workflow has retired")
 
 
 def check_predecessor(task, after_job):
@@ -116,18 +120,6 @@ def validate_lite_candidate_tests(ctx, selection):
     validate_lite_test_selection(selection, allowed, planning["manual_validation"], allow_unlisted_assemblies=flexible)
 
 
-def workflow_pr_outcome(task, error, timestamp):
-    if error is None:
-        return dict(status="completed", current_stage="delivered", stage_result=task["delivery"],
-                    finished_at=timestamp, failure_kind=None, error_message=None, exit_code=0)
-    if error.kind == "pr_failed":
-        message = str(error)
-        return dict(status="failed", finished_at=timestamp, failure_kind=error.kind, error_message=message,
-                    exit_code=error.exit_code, pr_error=message,
-                    delivery={**task["delivery"], "mr_status": "failed", "pr_error": message})
-    return {}
-
-
 def stage_finalizes_with_job(task, action):
     stage = task["current_stage"]
     return task.get("workflow_mode") == "staged-feature" and (
@@ -163,15 +155,10 @@ def local_fix_count(task):
 
 
 class DevelopmentWorker:
-    def __init__(self, settings, runner=None, agent: AgentExecutor | None = None, pr_adapter=None, *, unavailable=None):
+    def __init__(self, settings, runner=None, agent: AgentExecutor | None = None, *, unavailable=None):
         self.cfg = legacy_service(settings) if isinstance(settings, Settings) else settings
         self.runner = runner or ProcessRunner()
-        self.adapters = {pool.id: HostedPullRequests.from_pool_config(pool.pr) if pool.pr else
-                         pr_adapter if pool.id == self.cfg.default_pool else None
-                         for pool in self.cfg.pools.values()}
-        delivery = {pool_id: [adapter.provider, adapter.api, adapter.repository]
-                    for pool_id, adapter in self.adapters.items() if isinstance(adapter, HostedPullRequests)}
-        self.store = Store.open_service(self.cfg, delivery=delivery)
+        self.store = Store.open_service(self.cfg, delivery=pool_delivery_bindings(self.cfg))
         self.marker = safe_child(self.cfg.logs, "active.lock")
         self.guard = threading.RLock()
         self.active = {}
@@ -431,6 +418,9 @@ class DevelopmentWorker:
         }
 
     def create(self, request_id, payload):
+        if (not is_lite_task(payload) or payload.get("workflow_mode") != "staged-feature"
+                or payload.get("publish_checkpoints") is not True or payload.get("delivery_mode") != "direct-merge"):
+            raise ValueError("Expected a Lite workflow with staged execution and direct-merge checkpoints")
         with self.store.connect(write=True) as db:
             if previous := self.previous(db, "create", None, request_id, payload):
                 return publishable(previous)
@@ -439,8 +429,6 @@ class DevelopmentWorker:
                 raise ValueError("Unknown Unity workspace pool")
             if payload.get("delivery_mode") and not pool.direct_merge:
                 raise RequestConflict("Direct merge is disabled for this workspace pool")
-            if not payload.get("planning_profile"):
-                validate_test_selection(payload.get("test_selection"), pool.policy.test_assemblies)
             task_id = str(uuid4())
             task = self.new_task(task_id, payload, "development")
             job = self.new_job(task_id, request_id, "create", payload)
@@ -449,27 +437,6 @@ class DevelopmentWorker:
             self.store.save_task(db, task)
             self.store.save_job(db, job)
             return publishable(job)
-
-    def smoke(self, job_id):
-        with self.guard:
-            with self.store.connect(write=True) as db:
-                if previous := self.previous(db, "smoke", job_id, job_id, {}):
-                    return publishable(previous)
-                if (self.store.slot_lease(db, self.cfg.legacy_slot) or self.scheduler.slot_blocked(self.cfg.legacy_slot)
-                        or self.store.has_queued(db, self.cfg.default_pool)
-                        or not self.cfg.slots[self.cfg.legacy_slot].enabled or self.stopping):
-                    raise RequestConflict("Worker busy or blocked")
-                if self.store.task(db, job_id) or self.store.job(db, job_id):
-                    raise RequestConflict("Job ID is already assigned")
-                if safe_child(self.cfg.logs, f"{job_id}.log").exists():
-                    raise RequestConflict("Job ID already has a log; inspect it instead of resubmitting")
-                task = self.new_task(job_id, {}, "startup_smoke")
-                job = self.new_job(job_id, job_id, "smoke", {}, job_id=job_id)
-                task.update(job_id=job_id, slot_id=self.cfg.legacy_slot, lease=True, status="preparing", current_stage="startup_smoke",
-                            started_at=now(), log_path=f"{job_id}.log")
-                self.store.save_task(db, task)
-                self.store.save_job(db, job)
-            return self.spawn(job, {})
 
     def next_stage(self, task):
         stage, failure = task["current_stage"], task["failure_kind"]
@@ -535,7 +502,7 @@ class DevelopmentWorker:
     def check_action(self, db, task, action, payload, *, after_job=None):
         status, stage = task["status"], task["current_stage"]
         staged_feature = task.get("workflow_mode") == "staged-feature"
-        lite = bool(task.get("workflow_id"))
+        check_workflow_action(task, action)
         if self.stopping:
             raise RequestConflict("Worker is shutting down")
         active_job = self.store.active_job(db, task["task_id"])
@@ -556,19 +523,13 @@ class DevelopmentWorker:
                         and (status == "completed" or self.recovered_delivery_release(db, task))):
                     return
             raise RequestConflict("Resolve the direct delivery and restore the task checkout before release")
-        elif lite and action == "prepare":
+        elif action == "prepare":
             if status in {"pending", "failed"} and stage in {"created", "prepare"}:
                 if task["lease"] or task["slot_id"] is None:
                     return
-        elif action == "clarify" and staged_feature and not lite:
-            if (status in {"pending", "failed"} and stage in {"created", "clarify"}
-                    and (task["lease"] or task["slot_id"] is None)):
-                return
         elif action == "plan" and task.get("planning_profile") and not task.get("approved_plan_digest"):
-            if lite and (not task["lease"] or not task.get("baseline") or stage not in {"prepared", "plan", "plan_ready"}):
+            if not task["lease"] or not task.get("baseline") or stage not in {"prepared", "plan", "plan_ready"}:
                 raise RequestConflict("Pass the Unity baseline in the assigned task branch before planning")
-            if staged_feature and not lite and not (task["lease"] and task.get("clarification")):
-                raise RequestConflict("Clarify the requirement in the assigned workspace before planning")
             if (status in {"pending", "failed", "awaiting_plan_approval"}
                     and (task["lease"] or task["slot_id"] is None)):
                 return
@@ -587,7 +548,7 @@ class DevelopmentWorker:
             attempt = task.get("implementation_attempt", 0)
             if (status == "failed" and stage == "fix" and task.get("rework_pending")
                     and (task["failure_kind"] in REWORK_RETRYABLE or needs_red_revalidation(task, review_rework=True) or
-                         lite and (task.get("flexible_development") or not task.get("test_selection"))
+                         (task.get("flexible_development") or not task.get("test_selection"))
                          and task["failure_kind"] == "no_changes")):
                 if (payload["implementation_attempt"] != attempt or payload["feedback"] != task["rework_feedback"]):
                     raise RequestConflict("Use the same implementation attempt and feedback to resume rework")
@@ -608,22 +569,6 @@ class DevelopmentWorker:
                     raise RequestConflict("Rework does not match the next implementation attempt")
                 self.check_workflow_rework_budget(db, task, stage if review_changes else None)
                 return
-        elif action == "approve" and not staged_feature:
-            if status == "awaiting_approval" and stage == "reviewed" and task["lease"]:
-                if task["revision"] != payload["revision"]:
-                    raise RequestConflict("Approval revision does not match the reviewed revision")
-                if payload["create_pr"] and self.adapters.get(task["pool_id"]) is None:
-                    raise RequestConflict("This worker has no PR/MR adapter configured")
-                return
-        elif action == "commit" and task["lease"] and task["approved_revision"]:
-            if payload["revision"] != task["approved_revision"]:
-                raise RequestConflict("Delivery revision does not match the current approval")
-            if stage == "approved" or (stage == "commit" and status == "failed" and task["commit_sha"]
-                                       and task["failure_kind"] in {"git_failed", "timeout", "recovered", "push_failed"}):
-                return
-        elif action == "pr" and status == "completed" and task["pushed"] and task["approval"]["create_pr"]:
-            if task["lease"] and self.adapters.get(task["pool_id"]) is not None and not task.get("pull_request"):
-                return
         elif action in STAGES or action == "run":
             if task["pool_id"] not in self.cfg.pools:
                 raise RequestConflict("The task's workspace pool is no longer configured")
@@ -637,23 +582,20 @@ class DevelopmentWorker:
         raise RequestConflict(f"Operation is unavailable at {status}/{stage}")
 
     def workflow_delivery_action(self, db, task, claims):
-        workflow_id = task.get("workflow_id")
-        profile = lite_planning_profile(task.get("workflow_project_id"), workflow_id) if workflow_id else "feature"
-        if task.get("workflow_mode") != "staged-feature" or not profile or task.get("planning_profile") != profile:
-            raise RequestConflict("Delivery requires a matching staged workflow and planning profile")
+        if task.get("delivery_mode") != "direct-merge":
+            raise RequestConflict("Delivery requires a Lite workflow with direct merge")
         verification = task.get("verification") or {}
         expected = {
             "project_id": task["workflow_project_id"],
-            "workflow_id": task.get("workflow_id") or task["workflow_project_id"] + "-feature",
+            "workflow_id": task["workflow_id"],
             "workflow_run_id": task["workflow_run_id"], "task_id": task["task_id"], "pool_id": task["pool_id"],
             "slot_id": task["slot_id"], "base_commit": task["base_commit"], "plan_digest": task.get("approved_plan_digest"),
             "revision": task["revision"], "implementation_attempt": task["implementation_attempt"],
             "test_job_id": verification.get("test_job_id"), "delivery_mode": task.get("delivery_mode"),
             "commit_sha": (verification.get("checkout") or {}).get("commit_sha"),
         }
-        direct = task.get("delivery_mode") == "direct-merge"
         pool = self.cfg.pools.get(task["pool_id"])
-        if direct and (not pool or not pool.direct_merge):
+        if not pool or not pool.direct_merge:
             raise RequestConflict("Direct merge is disabled for this workspace pool")
         if ((task.get("publish_checkpoints") and not expected["commit_sha"])
                 or any(claims.get(key) != value for key, value in expected.items())
@@ -677,33 +619,25 @@ class DevelopmentWorker:
                     or not reviewed or reviewed["action"] != "review" or reviewed["status"] != "succeeded"
                     or reviewed["task_id"] != task["task_id"] or reviewed["stage_result"] != review):
                 raise RequestConflict("Delivery requires the current successful review")
-            return "merge" if direct else "commit"
+            return "merge"
         approval = task.get("approval") or {}
         if (approval.get("claims") != claims or task["approved_revision"] != claims["revision"]
                 or status != "failed"):
             raise RequestConflict("Delivery is unavailable for this approval")
         failure = task.get("failure_kind")
-        if direct:
-            journal = task.get("merge_journal") or {}
-            if journal.get("status") == "abandoned":
-                raise RequestConflict("The operator recovered the source checkout and abandoned this merge")
-            if stage == "merge" and journal.get("status") == "confirmed":
-                # land_approved rechecks remote history and resumes only local restoration and receipt storage.
-                return "merge"
-            prior_check = journal.get("verification_failure") or {}
-            if prior_check and prior_check["kind"] not in MERGE_RETRYABLE | {"recovery_required", "cancelled"}:
-                raise RequestConflict("The recorded candidate verification requires operator inspection")
-            reconcile = failure == "worker_error" and journal.get("status") == "in_flight"
-            if stage == "merge" and (failure in MERGE_RETRYABLE or reconcile):
-                return "merge"
-            raise RequestConflict("The merge requires operator inspection or a new approved revision")
-        if task["pushed"] and task["commit_sha"] and failure in {"pr_failed", "recovered", "report_io_failed", "worker_error"}:
-            return "pr" if approval["create_pr"] else "commit"
-        if not task["pushed"] and stage in {"approved", "commit"}:
-            if (failure in {"git_failed", "push_failed", "recovered", "push_ambiguous", "push_conflict"}
-                    or (task["commit_sha"] and task.get("push_state") != "ready")):
-                return "commit"
-        raise RequestConflict("Delivery is unavailable at the current stage")
+        journal = task.get("merge_journal") or {}
+        if journal.get("status") == "abandoned":
+            raise RequestConflict("The operator recovered the source checkout and abandoned this merge")
+        if stage == "merge" and journal.get("status") == "confirmed":
+            # land_approved rechecks remote history and resumes only local restoration and receipt storage.
+            return "merge"
+        prior_check = journal.get("verification_failure") or {}
+        if prior_check and prior_check["kind"] not in MERGE_RETRYABLE | {"recovery_required", "cancelled"}:
+            raise RequestConflict("The recorded candidate verification requires operator inspection")
+        reconcile = failure == "worker_error" and journal.get("status") == "in_flight"
+        if stage == "merge" and (failure in MERGE_RETRYABLE or reconcile):
+            return "merge"
+        raise RequestConflict("The merge requires operator inspection or a new approved revision")
 
     def workflow_deliver(self, task_id, request_id, envelope, *, after_job=None):
         claims = authenticate_approval(envelope, self.cfg.legacy.workflow_approval_key)
@@ -715,18 +649,20 @@ class DevelopmentWorker:
                     if (previous["action"] not in {"commit", "pr", "merge"} or previous["task_id"] != task_id
                             or previous["signature"] != signature(payload)):
                         raise RequestConflict("Request ID is already bound to a different operation")
-                    return publishable(previous)
-                check_freshness(envelope, time.time())
+                else:
+                    check_freshness(envelope, time.time())
                 task = self.require_task(db, task_id)
+                check_workflow_action(task, "merge")
+                if previous:
+                    return publishable(previous)
                 check_predecessor(task, after_job)
                 action = self.workflow_delivery_action(db, task, claims)
                 job = self.new_job(task_id, request_id, action, payload)
                 if not task.get("approval"):
                     task.update(current_stage="approved", approved_revision=claims["revision"],
                                 approval={"claims": claims, "approved_at": now(), "commit_message": "",
-                                          "create_pr": action != "merge" and self.adapters.get(task["pool_id"]) is not None})
-                if action == "merge":
-                    task.update(current_stage="merge", status="merging")
+                                          "create_pr": False})
+                task.update(current_stage="merge", status="merging")
                 task.update(job_id=job["job_id"], cancel_requested=False, finished_at=None)
                 self.store.save_task(db, task)
                 self.store.save_job(db, job)
@@ -739,6 +675,7 @@ class DevelopmentWorker:
                 if task and task.get("workflow_mode") == "staged-feature" and action in {"approve", "commit", "pr", "merge"}:
                     raise RequestConflict("Staged features require LoopForge workflow delivery approval")
                 if previous := self.previous(db, action, task_id, request_id, payload):
+                    check_workflow_action(task, action)
                     return publishable(previous)
                 if task is None:
                     raise TaskNotFound
@@ -754,16 +691,10 @@ class DevelopmentWorker:
                         predecessor = self.store.job(db, task["job_id"])
                         if predecessor and predecessor.get("abandonment_outcome"):
                             job["abandonment_outcome"] = predecessor["abandonment_outcome"]
-                inline_accept = action == "accept-plan" and task.get("workflow_mode") != "staged-feature"
-                if inline_accept or action in {"approve", "cancel"}:
+                if action == "cancel":
                     active = self.store.active_job(db, task_id)
                     running = active and active["status"] == "running"
-                    if inline_accept:
-                        freeze_plan(task)
-                    elif action == "approve":
-                        task.update(current_stage="approved", approved_revision=payload["revision"],
-                                    approval={**payload, "approved_at": now()})
-                    elif running:
+                    if running:
                         task["cancel_requested"] = True
                     else:
                         if active:
@@ -781,7 +712,7 @@ class DevelopmentWorker:
                 else:
                     task.update(job_id=job["job_id"], cancel_requested=False)
                     task["started_at"] = task["started_at"] or now()
-                    if action not in {"release", "recover", "pr"}:
+                    if action not in {"release", "recover"}:
                         task["finished_at"] = None
                 if action == "plan":
                     task.update(planning_feedback=payload["feedback"], planning=None,
@@ -857,15 +788,11 @@ class DevelopmentWorker:
                 result = self.run(ctx)
             elif action == "rework":
                 result = self.run_stage(ctx, "fix")
-            elif action == "clarify":
-                result = self.build_clarification(ctx)
             elif action == "plan":
                 result = self.build_plan(ctx)
             elif action == "accept-plan":
                 assert_baseline(ctx)
                 result = {"status": "pending", **plan_binding(task)}
-            elif action == "smoke":
-                result = ctx.workspace.unity.run(ctx, "startup_smoke", safe_child(self.cfg.logs, f"{task['task_id']}.log"))
             elif action == "merge":
                 result = self.stage_direct_merge(ctx)
             elif action in {"release", "recover"}:
@@ -882,8 +809,6 @@ class DevelopmentWorker:
                     else:
                         ctx.workspace.git.validate(ctx)
                 result = {"released": True} if action == "release" else {"recovered": True, "operator_note": payload["note"]}
-            elif action == "pr":
-                result = self.publish_pr(ctx)
             else:
                 result = self.run_stage(ctx, action)
         except StageError as exc:
@@ -891,16 +816,15 @@ class DevelopmentWorker:
         except Exception as exc:
             logging.getLogger(__name__).error("Worker job %s raised %s", job["job_id"], type(exc).__name__)
             error = StageError("worker_error", f"Worker exception ({type(exc).__name__}); inspect local logs")
-        if error and (action in {"commit", "merge"} and error.kind in {"timeout", "cancelled"}
-                      or action == "smoke" and error.kind == "workspace_in_use"):
+        if error and action == "merge" and error.kind in {"timeout", "cancelled"}:
             error.kind = "recovery_required"
-        if ctx and action not in {"smoke", "release", "accept-plan"}:
+        if ctx and action not in {"release", "accept-plan"}:
             try:
                 self.report(ctx, error)
             except Exception as exc:
                 logging.getLogger(__name__).error("Cannot save job report %s (%s)", job["job_id"], type(exc).__name__)
                 if error is None:
-                    staged_delivery = ctx.task.get("workflow_mode") == "staged-feature" and action in {"commit", "pr", "merge"}
+                    staged_delivery = action == "merge"
                     retry_report = staged_delivery or stage_finalizes_with_job(ctx.task, action)
                     kind = "report_io_failed" if isinstance(exc, OSError) and retry_report else "worker_error"
                     error = StageError(kind, "Cannot save the development report")
@@ -929,31 +853,19 @@ class DevelopmentWorker:
                 message = self.clean_output(str(error))
                 job.update(status=state, exit_code=error.exit_code, error_message=message, failure_kind=kind,
                            stage_result=self.clean_output(error.result))
-                preserve_task = (action in {"release", "recover", "pr"}
+                preserve_task = (action in {"release", "recover"}
                                  or (action == "accept-plan" and kind != "cancelled"))
                 if not preserve_task or kind == "recovery_required":
                     task.update(status=state, finished_at=timestamp, failure_kind=kind, error_message=message,
                                 stage_result=job["stage_result"], exit_code=error.exit_code)
-                if kind == "baseline_asset_metadata" and not task.get("workflow_id"):
-                    # The preflight runs before creating a task branch.
-                    task.update(lease=False, released_at=timestamp)
-                if action == "commit" and kind in {"workspace_changed", "dirty_workspace", "unsafe_change", "asset_metadata"}:
-                    task.update(approved_revision=None, approval=None)
                 if (task.get("workflow_mode") == "staged-feature" and kind in {"workspace_changed", "unity_changed"}
                         and task["current_stage"] in {"compile", "review", "test", "commit"}):
                     task.update(validation_reset(task))
-            if action == "smoke" and task["status"] != "recovery_required":
-                task.update(lease=False, status="failed" if error else "completed", finished_at=timestamp,
-                            exit_code=error.exit_code if error else 0)
             if action == "release" and not error:
                 if self.recovered_delivery_release(db, task):
                     task.update(status="completed", finished_at=timestamp, failure_kind=None, error_message=None,
                                 stage_result=task["delivery"], exit_code=0)
                 task.update(lease=False, released_at=timestamp)
-            if action == "clarify" and not error:
-                task.pop("pending_git_clarification", None)
-                task.update(status="pending", current_stage="clarified", clarification=result,
-                            failure_kind=None, error_message=None, exit_code=0)
             if action == "plan" and not error:
                 task.update(status="awaiting_plan_approval", current_stage="plan_ready", planning=result,
                             failure_kind=None, error_message=None, exit_code=0)
@@ -976,11 +888,6 @@ class DevelopmentWorker:
             if action == "merge" and not error:
                 task.update(status="completed", current_stage="delivered", finished_at=timestamp, stage_result=result,
                             error_message=None, failure_kind=None, exit_code=0)
-            if action == "pr" and task.get("workflow_mode") == "staged-feature":
-                task.update(self.clean_output(workflow_pr_outcome(task, error, timestamp)))
-                if error and error.kind == "report_io_failed":
-                    task.update(status="failed", failure_kind=error.kind, error_message=message,
-                                finished_at=timestamp, exit_code=error.exit_code)
             if action == "recover" and not error:
                 self.store.clear_recovered_permits(db, task["task_id"])
                 task["recovery"] = result
@@ -993,7 +900,6 @@ class DevelopmentWorker:
 
     def run(self, ctx):
         action = self.next_stage(ctx.task)
-        last_stage = "test" if ctx.task.get("workflow_mode") == "staged-feature" else "review"
         while action:
             try:
                 result = self.run_stage(ctx, action)
@@ -1004,7 +910,7 @@ class DevelopmentWorker:
                 ctx.save(status="failed", failure_kind=error.kind, error_message=str(error), stage_result=error.result)
                 action = "fix"
                 continue
-            if action == last_stage:
+            if action == "test":
                 return result
             action = self.next_stage(ctx.task)
         raise StageError("worker_error", "No valid next stage")
@@ -1016,20 +922,10 @@ class DevelopmentWorker:
         result = getattr(self, f"stage_{stage}")(ctx)
         if stage_finalizes_with_job(ctx.task, ctx.job["action"]):
             return result
-        status = "awaiting_approval" if stage == "review" else "completed" if stage == "commit" else running
+        status = "awaiting_approval" if stage == "review" else running
         ctx.save(status=status, current_stage=finished, stage_result=result, failure_kind=None, error_message=None,
-                 exit_code=0, finished_at=now() if stage == "commit" else None)
+                 exit_code=0, finished_at=None)
         return result
-
-    def stage_prepare(self, ctx):
-        if ctx.task.get("workflow_id"):
-            return self.prepare_lite(ctx)
-        ctx.workspace.unity.validate()
-        task = ctx.task
-        branch = legacy_task_branch(task["task_id"])
-        prepared = ctx.workspace.git.prepare(ctx, branch)
-        ctx.save(**prepared)
-        return {"base_commit": prepared["base_commit"], "task_branch": branch}
 
     def adopt_phase_commit(self, ctx, key, snapshot=None, message=None, **evidence):
         git, task = ctx.workspace.git, ctx.task
@@ -1077,7 +973,7 @@ class DevelopmentWorker:
             raise StageError("workspace_changed", "Recorded task branch does not match its prepare assignment")
         return branch
 
-    def prepare_lite(self, ctx):
+    def stage_prepare(self, ctx):
         task, git = ctx.task, ctx.workspace.git
         if not task["base_commit"]:
             branch = self.lite_task_branch(ctx)
@@ -1153,37 +1049,11 @@ class DevelopmentWorker:
         git.check_imported_asset_meta(ctx, base, before.tree, paths)
         return before
 
-    def build_clarification(self, ctx):
-        ctx.save(status="clarifying", current_stage="clarify", finished_at=None)
-        if not ctx.task["base_commit"]:
-            self.stage_prepare(ctx)
-        task_id = ctx.task["task_id"]
-        named = ctx.task.get("git_naming_version") == 1
-        clarification = ctx.task.get("pending_git_clarification")
-        if clarification is None:
-            clarification = self.clean_output(clarify_requirements(ctx))
-            title, slug = clarification.pop("git_title"), clarification.pop("git_slug")
-            if named:
-                requirement = self.clean_output(ctx.task["requirement"])
-                title, branch = task_git_names(task_id, requirement, title, slug, redact=self.clean_output)
-                clarification.update(git_title=title, git_branch=branch)
-                ctx.save(pending_git_clarification=clarification)
-                clarification = ctx.task["pending_git_clarification"]
-        if named:
-            branch = clarification["git_branch"]
-            if not valid_task_branch(branch, task_id):
-                raise StageError("workspace_changed", "Recorded task branch does not match its task")
-            ctx.workspace.git.rename_task_branch(ctx, legacy_task_branch(task_id), branch, ctx.task["base_commit"])
-            ctx.save(task_branch=branch)
-        path = ctx.artifact("unity-clarification", ".json", "clarification")
-        path.write_text(json.dumps(clarification, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return clarification
-
     def build_plan(self, ctx):
         ctx.save(status="planning", current_stage="plan", finished_at=None)
         if not ctx.task["base_commit"]:
             self.stage_prepare(ctx)
-        plan = self.build_lite_documents(ctx) if ctx.task.get("workflow_id") else self.clean_output(investigate(ctx))
+        plan = self.build_lite_documents(ctx)
         plan["plan_digest"] = signature({**plan, "task_id": ctx.task["task_id"],
                                          "slot_id": ctx.task["slot_id"], "base_commit": ctx.task["base_commit"],
                                          "plan_version": ctx.task["plan_version"]})
@@ -1443,7 +1313,6 @@ class DevelopmentWorker:
         return self.agent_implementation(ctx, diagnostics)
 
     def stage_compile(self, ctx):
-        publish = bool(ctx.task.get("publish_checkpoints"))
         before = ctx.workspace.git.snapshot(ctx, ctx.task)
         revalidated = ctx.task.get("red_revalidation_tree")
         if revalidated and revalidated != before.tree:
@@ -1454,10 +1323,6 @@ class DevelopmentWorker:
         result = self.run_unity_for_revision(ctx, "compile", before.tree)
         result["revision"] = before.tree
         ctx.save(compile_report=result)
-        if publish and not ctx.task.get("workflow_id"):
-            ctx.workspace.git.check_meta(before.changes)
-            result["checkout"] = self.publish_compile_checkpoint(ctx, before)
-            ctx.save(compile_report=result)
         return result
 
     def lite_checkpoint_message(self, ctx, snapshot, parent: str) -> str:
@@ -1576,71 +1441,50 @@ class DevelopmentWorker:
     def stage_test(self, ctx):
         compile_report = ctx.task["compile_report"]
         revision = compile_report["revision"]
-        staged_feature = ctx.task.get("workflow_mode") == "staged-feature"
-        lite = bool(ctx.task.get("workflow_id"))
-        if lite and (checkout := compile_report.get("checkout")):
+        if checkout := compile_report.get("checkout"):
             # Test results and the remote receipt may survive an interrupted local adoption.
             self.adopt_test_checkpoint(ctx, checkout)
             return ctx.task["test_report"]
         self.assert_same_revision(ctx, revision)
         selection = ctx.task.get("test_selection")
-        if staged_feature and not lite and not selection:
-            raise StageError("unsupported", "Staged features require an approved EditMode test scope")
         try:
-            if lite:
-                validate_lite_candidate_tests(ctx, selection)
-            else:
-                validate_test_selection(selection, ctx.settings.test_assemblies)
+            validate_lite_candidate_tests(ctx, selection)
         except ValueError as error:
             raise StageError("unsupported", str(error)) from error
-        if staged_feature and set(selection) - set(ctx.settings.test_modes):
+        if set(selection) - set(ctx.settings.test_modes):
             raise StageError("unsupported", "An approved Unity test mode is disabled")
         if requires_red(ctx.task):
             assert_test_files_unchanged(ctx, revision)
-        selected_modes = tuple(mode for mode in ctx.settings.test_modes
-                               if (not lite and not selection) or mode in (selection or {}))
-        skipped_reason = (ctx.task["planning"]["manual_validation"] if lite and not selection
-                          else "No approved scope for this mode" if selection else "Disabled in Worker configuration")
+        selected_modes = [mode for mode in ctx.settings.test_modes if mode in selection]
+        skipped_reason = "No approved scope for this mode" if selection else ctx.task["planning"]["manual_validation"]
         reports = {mode: {"status": "not_run", "reason": skipped_reason}
                    for mode in ("editmode", "playmode") if mode not in selected_modes}
         ctx.save(test_report=reports)
         for mode in selected_modes:
-            if selection:
-                reports[mode] = report = {"status": "running", "revision": revision, "runs": []}
-                for scope in selection[mode]:
-                    try:
-                        options = {"required_passes": required_cases(ctx.task, mode, scope)} if staged_feature else {}
-                        result = self.run_unity_for_revision(ctx, mode, revision, scope=scope, **options)
-                    except StageError as error:
-                        report["runs"].append({"status": error.kind, "scope": scope, **error.result})
-                        report["status"] = error.kind
-                        ctx.save(test_report=reports)
-                        self.record_bug_reproduction_failure(ctx, revision, error)
-                        raise
-                    report["runs"].append({"status": "passed", "scope": scope, **result})
+            reports[mode] = report = {"status": "running", "revision": revision, "runs": []}
+            for scope in selection[mode]:
+                try:
+                    cases = required_cases(ctx.task, mode, scope)
+                    result = self.run_unity_for_revision(ctx, mode, revision, scope=scope, required_passes=cases)
+                except StageError as error:
+                    report["runs"].append({"status": error.kind, "scope": scope, **error.result})
+                    report["status"] = error.kind
                     ctx.save(test_report=reports)
+                    self.record_bug_reproduction_failure(ctx, revision, error)
+                    raise
+                report["runs"].append({"status": "passed", "scope": scope, **result})
+                ctx.save(test_report=reports)
 
-                report["status"] = "passed"
-                ctx.save(test_report=reports)
-                continue
-            try:
-                reports[mode] = {"status": "passed", **self.run_unity_for_revision(ctx, mode, revision)}
-            except StageError as error:
-                reports[mode] = {"status": error.kind, **error.result}
-                ctx.save(test_report=reports)
-                raise
+            report["status"] = "passed"
             ctx.save(test_report=reports)
 
         if ctx.task.get("publish_checkpoints"):
-            if lite:
-                snapshot = ctx.workspace.git.snapshot(ctx, ctx.task, check_meta=True)
-                if snapshot.tree != revision:
-                    raise StageError("workspace_changed", "The verified implementation changed before publication")
-                checkout = self.publish_compile_checkpoint(ctx, snapshot)
-                ctx.save(compile_report={**compile_report, "checkout": checkout})
-                self.adopt_test_checkpoint(ctx, checkout)
-            else:
-                self.verified_checkout(ctx, compile_report["checkout"])
+            snapshot = ctx.workspace.git.snapshot(ctx, ctx.task, check_meta=True)
+            if snapshot.tree != revision:
+                raise StageError("workspace_changed", "The verified implementation changed before publication")
+            checkout = self.publish_compile_checkpoint(ctx, snapshot)
+            ctx.save(compile_report={**compile_report, "checkout": checkout})
+            self.adopt_test_checkpoint(ctx, checkout)
         return reports
 
     def stage_review(self, ctx):
@@ -1758,7 +1602,6 @@ class DevelopmentWorker:
                                      "candidate_commit": candidate.commit_sha})
         git = DirectMergeGit(ctx.workspace.git)
         selection = ctx.task.get("test_selection")
-        lite = bool(ctx.task.get("workflow_id"))
         if ctx.task.get("flexible_development"):
             checked_scopes = {
                 mode: [run["scope"] for run in report["runs"]]
@@ -1766,13 +1609,10 @@ class DevelopmentWorker:
             }
         else:
             checked_scopes = ctx.task["planning"].get("test_selection")
-        if (not lite and not selection) or selection != checked_scopes:
+        if selection != checked_scopes:
             raise StageError("verification_failed", "The approved test selection changed")
         try:
-            if lite:
-                validate_lite_candidate_tests(ctx, selection)
-            else:
-                validate_test_selection(selection, ctx.settings.test_assemblies)
+            validate_lite_candidate_tests(ctx, selection)
         except ValueError as error:
             raise StageError("verification_failed", str(error)) from error
         if set(selection) - set(ctx.settings.test_modes):
@@ -1812,103 +1652,17 @@ class DevelopmentWorker:
             checks["review"] = checked("review", lambda: self.review_merge(ctx, candidate, checks))
         return checks
 
-    def stage_commit(self, ctx):
-        task = ctx.task
-        staged = task.get("workflow_mode") == "staged-feature"
-        if staged and task["pushed"]:
-            return task["delivery"]
-        if task.get("publish_checkpoints"):
-            checkout = task["verification"].get("checkout")
-            commit = self.verified_checkout(ctx, checkout)
-            ctx.workspace.git.adopt_checkpoint(ctx, task, commit)
-            ctx.save(commit_sha=commit, push_state="confirmed")
-        else:
-            self.push_approved_changes(ctx, staged)
-        delivery = {
-            "task_branch": task["task_branch"], "base_branch": task["base_branch"], "commit_sha": task["commit_sha"],
-            "remote": ctx.settings.git_remote, "pushed": True,
-        }
-        if staged:
-            delivery["mr_status"] = "pending"
-        ctx.save(pushed=True, delivery=delivery, **({"push_state": "confirmed"} if staged else {}))
-        if task["approval"]["create_pr"]:
-            try:
-                delivery["pull_request"] = self.publish_pr(ctx)
-                if staged:
-                    delivery["mr_status"] = "created"
-            except StageError as error:
-                delivery["pr_error"] = self.clean_output(str(error))
-                if staged:
-                    delivery["mr_status"] = "failed"
-                    ctx.save(pr_error=delivery["pr_error"], delivery=delivery)
-                    raise
-                ctx.save(pr_error=delivery["pr_error"])
-        ctx.save(delivery=delivery)
-        return delivery
-
-    def push_approved_changes(self, ctx, staged):
-        task = ctx.task
-        if not task["commit_sha"]:
-            snapshot = ctx.workspace.git.snapshot(ctx, task, check_meta=True)
-            if snapshot.tree != task["approved_revision"]:
-                raise StageError("workspace_changed", "Reviewed files changed after approval. Revalidate and obtain a new approval.")
-            message = (task["approval"]["commit_message"] or task_commit_message(
-                task, "实现", attempt=task.get("implementation_attempt")) or f"AI task {task['task_id']}")
-            commit = ctx.workspace.git.commit(ctx, task, snapshot, message)
-            ctx.save(commit_sha=commit, **({"push_state": "ready"} if staged else {}))
-        if staged and task.get("push_state") != "ready":
-            # A pre-journal staged task with a saved SHA has the same uncertainty as an interrupted push.
-            tip = ctx.workspace.git.remote_task_tip(ctx, task)
-            if tip is None:
-                raise StageError("push_ambiguous", "A previous push may have completed. The task branch is absent. "
-                                 "An operator must reconcile it against the recorded commit.")
-            if tip != task["commit_sha"]:
-                raise StageError("push_conflict", "The remote task branch references a different commit")
-        else:
-            ctx.workspace.git.push(ctx, task)
-
-    def publish_pr(self, ctx):
-        ctx.check_cancelled()
-        task = ctx.task
-        staged = task.get("workflow_mode") == "staged-feature"
-        if staged and task.get("pull_request"):
-            return task["pull_request"]
-        adapter = self.adapters[task["pool_id"]]
-        if adapter is None:
-            raise StageError("pr_failed", "The approved PR/MR adapter is unavailable")
-        if staged:
-            try:
-                tip = ctx.workspace.git.remote_task_tip(ctx, task)
-            except StageError as error:
-                if error.kind not in {"timeout", "git_failed", "push_conflict"}:
-                    raise
-                raise StageError("pr_failed", "Could not verify the pushed task branch") from error
-            if tip != task["commit_sha"]:
-                raise StageError("pr_failed", "Task branch no longer references the approved pushed commit")
-        result = adapter.create(ctx.task)
-        fields = {"pull_request": result, "pr_error": None}
-        if staged:
-            delivery = dict(ctx.task["delivery"], pull_request=result, mr_status="created")
-            delivery.pop("pr_error", None)
-            fields["delivery"] = delivery
-        ctx.save(**fields)
-        return result
-
     def report(self, ctx, error):
         task = ctx.task
         data = {key: value for key, value in task.items() if key not in {"remote_identity", "artifacts"}}
-        if ctx.job["action"] == "pr" and task.get("workflow_mode") == "staged-feature":
-            data.update(workflow_pr_outcome(task, error, now()))
         if ctx.job["action"] == "merge" and not error:
             data.update(status="completed", current_stage="delivered", finished_at=now(), stage_result=task["delivery"],
                         failure_kind=None, error_message=None, exit_code=0)
         if error:
             data["operation_error"] = {"kind": error.kind, "message": str(error), "result": error.result}
-            if ctx.job["action"] not in {"recover", "pr"}:
+            if ctx.job["action"] != "recover":
                 data.update(status=error.kind if error.kind in {"cancelled", "recovery_required"} else "failed",
                             failure_kind=error.kind, error_message=str(error), finished_at=now(), exit_code=error.exit_code)
-                if error.kind == "baseline_asset_metadata":
-                    data.update(lease=False, released_at=data["finished_at"])
         path = ctx.artifact("development-report", ".json", "report")
         path.write_text(json.dumps(self.clean_output(data), ensure_ascii=False, indent=2), encoding="utf-8")
         ctx.save(report=path.name)

@@ -276,15 +276,14 @@ class UnityExecutor:
         if os.name == "nt" and installed != project_version:
             raise StageError("unsupported", "Unity.exe product version does not match ProjectVersion.txt")
 
-    def run(self, ctx, mode, legacy_log=None, *, scope=None, expected_failures=None, required_passes=None):
+    def run(self, ctx, mode, *, scope=None, expected_failures=None, required_passes=None):
         cfg = self.settings
-        if mode != "startup_smoke":
-            self.validate()
+        self.validate()
         assert_unity_closed(cfg.project)
         if mode in ("editmode", "playmode") and not has_test_framework(cfg.project):
             raise StageError("unsupported", "Unity Test Framework is missing from the project's packages",
                              result={"mode": mode, "status": "unsupported"})
-        log = legacy_log or ctx.artifact(mode, ".log", "log")
+        log = ctx.artifact(mode, ".log", "log")
         argv = [cfg.unity_exe, "-batchmode", "-nographics", "-projectPath", str(cfg.project), "-logFile", str(log)]
         xml = None
         if mode in ("editmode", "playmode"):
@@ -301,7 +300,7 @@ class UnityExecutor:
         with self.permit(ctx) if self.permit else nullcontext():
             assert_unity_closed(cfg.project)
             preserve_settings = (self.git_workspace.preserve_splash_setting()
-                                 if self.git_workspace and mode != "startup_smoke" else nullcontext())
+                                 if self.git_workspace else nullcontext())
             with preserve_settings:
                 try:
                     process = ctx.run(argv, mode, cwd=cfg.project, timeout=cfg.unity_timeout, env=system_env(), publish=True)
@@ -311,10 +310,6 @@ class UnityExecutor:
                         clear_exited_batch_lock(cfg.project)
                     raise
                 clear_exited_batch_lock(cfg.project)
-        if mode == "startup_smoke":
-            if process.exit_code:
-                raise StageError("startup_failed", "Unity smoke failed", process.exit_code)
-            return {"exit_code": 0}
         failure, version, imported, exited = inspect_log(log)
         report = {"mode": mode, "unity_version": version, "exit_code": process.exit_code, "log": log.name}
         if failure:

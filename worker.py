@@ -1,4 +1,4 @@
-"""Unity worker HTTP entry point. The MVP routes share the persistent lease."""
+"""HTTP entry point for Lite workflows, worker history and maintenance."""
 
 import json
 import secrets
@@ -15,7 +15,6 @@ from artifacts import artifact_bytes, log_page, safe_child, task_directory
 from development import DevelopmentWorker, RequestConflict, SlotNotFound, TaskNotFound
 from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError, reserve_project
-from pull_requests import HostedPullRequests
 from worker_config import REMOTE_PATTERN, Settings, legacy_service, load_service_settings
 from workflow_approval import ApprovalError
 from workspace_storage import CacheName
@@ -26,15 +25,11 @@ Criterion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 WorkflowRunId = Annotated[str, Field(pattern=r"^run-[A-Za-z0-9_-]{1,120}$")]
 WorkflowProjectId = Annotated[str, Field(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
 WorkflowId = Annotated[str, Field(max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
-Action = Literal["clarify", "prepare", "implement", "compile", "test", "review", "fix", "run", "cancel", "release", "pr"]
+Action = Literal["prepare", "implement", "compile", "test", "review", "fix", "run", "cancel", "release"]
 
 
 class Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class SmokeRequest(Body):
-    job_id: UUID
 
 
 class CleanRequest(Body):
@@ -50,47 +45,22 @@ class StageRequest(OperationRequest):
     queue_wait_seconds: Annotated[int, Field(strict=True, ge=1, le=86400)] | None = None
 
 
-class TestScope(Body):
-    assembly: str
-    fixtures: list[str]
-
-
-class TaskRequest(OperationRequest):
-    pool_id: str | None = Field(default=None, pattern=rf"^{REMOTE_PATTERN}$")
-    workflow_run_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
-    requirement: Text
-    plan: Text
-    acceptance_criteria: list[Criterion] = Field(min_length=1, max_length=50)
-    project_rules: str = Field(default="", max_length=20_000)
-    test_selection: dict[str, list[TestScope]] | None = None
-
-
 class PlanningTaskRequest(OperationRequest):
     pool_id: str | None = Field(default=None, pattern=rf"^{REMOTE_PATTERN}$")
     workflow_run_id: WorkflowRunId
-    workflow_mode: Literal["staged-feature"] | None = None
-    workflow_project_id: WorkflowProjectId | None = None
-    workflow_id: WorkflowId | None = None
-    publish_checkpoints: Literal[True] | None = None
-    delivery_mode: Literal["direct-merge"] | None = None
+    workflow_mode: Literal["staged-feature"]
+    workflow_project_id: WorkflowProjectId
+    workflow_id: WorkflowId
+    publish_checkpoints: Annotated[bool, Field(strict=True)]
+    delivery_mode: Literal["direct-merge"]
     requirement: Text
-    planning_profile: Literal["feature", "ui", "issue-fix"]
+    planning_profile: Literal["feature", "issue-fix"]
 
     @model_validator(mode="after")
-    def staged_feature_requires_project(self):
-        if self.workflow_mode == "staged-feature" and self.workflow_project_id is None:
-            raise ValueError("Staged feature tasks require a LoopForge project ID")
-        if self.delivery_mode and not self.publish_checkpoints:
-            raise ValueError("Direct merge requires tested commit checkpoints")
-        if self.workflow_id is not None and (
-            self.workflow_mode != "staged-feature" or self.delivery_mode != "direct-merge"
-            or lite_planning_profile(self.workflow_project_id, self.workflow_id) != self.planning_profile
-        ):
-            raise ValueError("The lite workflow requires its project, planning profile and direct-merge checkpoints")
-        if self.publish_checkpoints and (
-            self.workflow_mode != "staged-feature" or (self.workflow_id is None and self.planning_profile != "feature")
-        ):
-            raise ValueError("Checkpoint publication requires an installed staged workflow")
+    def require_lite_workflow(self):
+        if (not self.publish_checkpoints or
+                lite_planning_profile(self.workflow_project_id, self.workflow_id) != self.planning_profile):
+            raise ValueError("Expected the project’s Lite workflow, matching profile and published checkpoints")
         return self
 
 
@@ -110,16 +80,6 @@ class ReworkRequest(OperationRequest):
     feedback: str = Field(max_length=4000)
 
 
-class RevisionRequest(OperationRequest):
-    revision: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-
-
-class ApprovalRequest(RevisionRequest):
-    approver: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
-    commit_message: str = Field(default="", max_length=2000)
-    create_pr: bool = False
-
-
 class WorkflowDeliveryRequest(OperationRequest):
     approval: dict
 
@@ -129,9 +89,8 @@ class RecoveryRequest(OperationRequest):
     note: Criterion
 
 
-def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
+def create_app(settings=None, *, runner=None, agent=None):
     cfg = legacy_service(settings) if isinstance(settings, Settings) else settings or load_service_settings()
-    pr_adapter = pr_adapter or HostedPullRequests.from_env()
 
     def authorize(authorization: str = Header(default="")):
         header = authorization.encode()
@@ -161,7 +120,7 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
                     if cfg.implicit:
                         raise
                     unavailable[slot.id] = "workspace_locked"
-            worker = DevelopmentWorker(cfg, runner, agent, pr_adapter, unavailable=unavailable)
+            worker = DevelopmentWorker(cfg, runner, agent, unavailable=unavailable)
             app.state.worker = worker
             worker.start()
             try:
@@ -210,32 +169,7 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
     @app.get("/health")
     def health():
         return {"ok": True, "busy_or_blocked": worker().worker(legacy=True)["status"] != "idle",
-                "library_exists": (cfg.legacy.project / "Library").is_dir(), "operation": "unity_startup_import_smoke"}
-
-    def smoke_result(job):
-        if job["action"] != "smoke":
-            raise TaskNotFound
-        status = {"recovery_required": "blocked", "cancelled": "failed"}.get(job["status"], job["status"])
-        result = {"job_id": job["job_id"], "status": status}
-        if status != "running":
-            result.update(exit_code=job["exit_code"], duration_seconds=job.get("duration_seconds"))
-            if job["error_message"]:
-                result["error"] = job["error_message"]
-        return result
-
-    @app.post("/jobs", status_code=202)
-    def submit_smoke(request: SmokeRequest):
-        return smoke_result(worker().smoke(str(request.job_id)))
-
-    @app.get("/jobs/{job_id}")
-    def smoke_status(job_id: UUID):
-        result = smoke_result(worker().job(str(job_id)))
-        try:
-            path = safe_child(cfg.logs, f"{job_id}.log")
-        except ValueError as error:
-            raise HTTPException(404, "Unknown log") from error
-        result["log_tail"] = log_page(path, 0, 8192, cfg.secrets, live=result["status"] == "running", tail=True)["text"]
-        return result
+                "library_exists": (cfg.legacy.project / "Library").is_dir()}
 
     @app.get("/api/v1/workers")
     def list_workers():
@@ -268,26 +202,11 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
         except StageError as error:
             return JSONResponse(status_code=409, content=worker().clean_output({"detail": str(error), **error.result}))
 
-    @app.post("/api/v1/tasks", status_code=202)
-    def create_task(request: TaskRequest):
-        payload = payload_for(request)
-        if payload.get("pool_id") in (None, cfg.default_pool):
-            payload.pop("pool_id", None)
-        if payload.get("test_selection") is None:
-            payload.pop("test_selection", None)
-        try:
-            return worker().create(str(request.request_id), payload)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
-
     @app.post("/api/v1/planning-tasks", status_code=202)
     def create_planning_task(request: PlanningTaskRequest):
         payload = payload_for(request)
         if payload["pool_id"] in (None, cfg.default_pool):
             del payload["pool_id"]
-        for field in ("workflow_mode", "workflow_project_id", "workflow_id", "publish_checkpoints", "delivery_mode"):
-            if payload[field] is None:
-                del payload[field]
         try:
             return worker().create(str(request.request_id), payload)
         except ValueError as error:
@@ -332,6 +251,14 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
     def get_logs(task_id: UUID, name: str | None = None, offset: int = Query(0, ge=0),
                  limit: int = Query(8192, ge=4, le=65_536)):
         task = worker().task(str(task_id))
+        if task["task_type"] == "startup_smoke" and name in (None, f"{task_id}.log"):
+            name = f"{task_id}.log"
+            try:
+                path = safe_child(cfg.logs, name)
+            except ValueError as error:
+                raise HTTPException(404, "Unknown log") from error
+            live = worker().job(str(task_id))["status"] == "running"
+            return {"name": name, **log_page(path, offset, limit, cfg.secrets, live=live)}
         if not name:
             names = [entry["name"] for entry in task["artifacts"] if entry["kind"] == "log"]
             name = next((candidate for candidate in reversed(names)
@@ -344,10 +271,6 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
         live = worker().job(entry["job_id"])["status"] == "running"
         return {"name": name, **log_page(path, offset, limit, cfg.secrets, live=live)}
 
-    @app.post("/api/v1/tasks/{task_id}/approve", status_code=202, dependencies=[Depends(operator)])
-    def approve(task_id: UUID, request: ApprovalRequest):
-        return worker().action(str(task_id), "approve", str(request.request_id), payload_for(request))
-
     @app.post("/api/v1/tasks/{task_id}/recover", status_code=202, dependencies=[Depends(operator)])
     def recover(task_id: UUID, request: RecoveryRequest):
         return worker().action(str(task_id), "recover", str(request.request_id), payload_for(request))
@@ -359,10 +282,6 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
             return worker().workflow_deliver(str(task_id), str(request.request_id), approval, after_job=after_job)
         except ApprovalError as error:
             raise HTTPException(403, "Invalid or expired workflow approval") from error
-
-    @app.post("/api/v1/tasks/{task_id}/commit", status_code=202)
-    def commit(task_id: UUID, request: RevisionRequest):
-        return worker().action(str(task_id), "commit", str(request.request_id), payload_for(request))
 
     @app.post("/api/v1/tasks/{task_id}/plan", status_code=202)
     def plan(task_id: UUID, request: PlanRequest, after_job: UUID | None = None):
@@ -380,8 +299,8 @@ def create_app(settings=None, *, runner=None, agent=None, pr_adapter=None):
     def operation(task_id: UUID, action: Action, request: StageRequest, after_job: UUID | None = None):
         payload = {}
         if request.queue_wait_seconds is not None:
-            if action not in {"run", "prepare", "clarify"}:
-                raise HTTPException(422, "Queue wait is only allowed for run, prepare or clarify")
+            if action not in {"run", "prepare"}:
+                raise HTTPException(422, "Queue wait is only allowed for run or prepare")
             payload["queue_wait_seconds"] = request.queue_wait_seconds
         return worker().action(str(task_id), action, str(request.request_id), payload, after_job=after_job)
 

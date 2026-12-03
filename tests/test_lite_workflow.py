@@ -5,6 +5,7 @@ import secrets
 import sys
 import time
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -98,17 +99,25 @@ class LiteWorkflowTests(unittest.TestCase):
         self.agent = VisualAgent()
         app = create_app(ServiceSettings("game", "slot", {"game": pool}), runner=FixtureRunner(self.root),
                          agent=self.agent)
-        self.client = self.enterContext(TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"}))
+        self.connections = self.enterContext(ExitStack())
+        self.app = app
+        self.restart_worker()
         self.enterContext(patch("development.collect_ocr_evidence", return_value={
             "mode": "delegation", "rules": [], "reviewable_files": [], "excluded_files": []}))
 
-    def create(self, **extra):
-        body = {"request_id": str(uuid4()), "workflow_run_id": "run-lite",
+    def restart_worker(self):
+        self.connections.close()
+        self.client = self.connections.enter_context(TestClient(self.app, headers={"Authorization": f"Bearer {TOKEN}"}))
+
+    def request_body(self, **extra):
+        return {"request_id": str(uuid4()), "workflow_run_id": "run-lite",
                 "workflow_project_id": "game", "workflow_mode": "staged-feature",
                 "workflow_id": WORKFLOW, "planning_profile": "feature", "pool_id": "game",
                 "publish_checkpoints": True, "delivery_mode": "direct-merge",
                 "requirement": "Update the greeting artwork notes", **extra}
-        return self.client.post("/api/v1/planning-tasks", json=body)
+
+    def create(self, **extra):
+        return self.client.post("/api/v1/planning-tasks", json=self.request_body(**extra))
 
     def action(self, action, *, after_job=None, operator=False, **payload):
         path = f"/api/v1/tasks/{self.task_id}/{action}"
@@ -453,6 +462,10 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertIsNone(checked["verification"])
         self.assertEqual((self.project / "hello.txt").read_text().strip(), "old")
 
+        self.restart_worker()
+        restored = self.task()
+        for key in ("task_id", "task_branch", "slot_id", "lease", "tdd_red", "red_candidate_restore"):
+            self.assertEqual(restored[key], checked[key])
         self.stage("recover", operator=True, confirmed_stopped=True, note="Editor stopped")
         self.assertEqual((self.project / "hello.txt").read_text().strip(), "corrected greeting")
         self.assertFalse(self.task().get("red_candidate_restore"))
@@ -706,16 +719,20 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(self.agent.naming_inputs, [])
 
     def test_lite_prepare_preserves_legacy_task_branch(self):
-        new_task = DevelopmentWorker.new_task
-
-        def legacy_task(worker, task_id, payload, task_type):
-            return {**new_task(worker, task_id, payload, task_type), "git_naming_version": 1}
-
-        with patch.object(DevelopmentWorker, "new_task", legacy_task):
-            self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        store = self.client.app.state.worker.store
+        with store.connect(write=True) as db:
+            previous = store.task(db, self.task_id)
+            previous.pop("flexible_development")
+            previous["git_naming_version"] = 1
+            store.save_task(db, previous)
+        self.restart_worker()
         self.stage("prepare")
         self.assertEqual(self.task()["task_branch"], "ai/task-" + self.task_id.replace("-", ""))
         self.assertEqual(self.agent.naming_inputs, [])
+        self.stage("cancel")
+        self.stage("release")
+        self.assertFalse(self.task()["lease"])
 
     def test_lite_prepare_falls_back_when_the_model_is_unavailable(self):
         self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
@@ -738,6 +755,18 @@ class LiteWorkflowTests(unittest.TestCase):
         task = self.task()
         self.assertEqual(task["git_naming"]["git_title"], "修复暂停菜单")
         self.assertEqual(task["task_branch"], "ai/task-xiu-fu-zan-ting-cai-dan-" + self.task_id.replace("-", ""))
+
+    def test_lite_git_metadata_redacts_credentials_after_normalization(self):
+        self.agent.naming_response = {"git_title": "修复菜单 " + TOKEN[:12] + "\u202e" + TOKEN[12:],
+                                      "git_slug": TOKEN.upper()}
+        self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
+        self.stage("prepare")
+        task = self.task()
+        branch = git(self.project, "branch", "--show-current")
+        self.assertEqual(branch, task["git_naming"]["git_branch"])
+        self.assertEqual(branch, task["task_branch"])
+        self.assertNotIn(TOKEN.lower(), branch.lower())
+        self.assertNotIn(TOKEN, task["git_naming"]["git_title"])
 
     def test_lite_prepare_does_not_create_a_branch_if_naming_is_cancelled(self):
         self.task_id = self.create(requirement="修复暂停菜单").json()["task_id"]
@@ -860,7 +889,7 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", last_rework + "^"), first_rework)
         self.assert_commit_subject(self.remote, last_rework, "返工：采用最终版美术问候语", round_number=3)
 
-        claims = {**claims_for(self.task()), "delivery_mode": "direct-merge"}
+        claims = {**claims_for(self.task()), "workflow_id": "game-feature", "delivery_mode": "direct-merge"}
         self.assertEqual(self.action("workflow-deliver", approval=sign_approval(
             claims, self.key, time.time())).status_code, 409)
         proof = sign_approval({**claims, "workflow_id": WORKFLOW}, self.key, time.time())
@@ -921,6 +950,62 @@ class LiteWorkflowTests(unittest.TestCase):
         self.assertEqual(result["failure_kind"], "manual_retest_required")
         self.assertEqual(git(self.remote, "rev-parse", "refs/heads/main"), target_before_merge)
         self.assertTrue(self.task()["lease"])
+
+    def test_retired_creation_paths_reject_without_creating_tasks(self):
+        old_request = {"request_id": str(uuid4()), "requirement": "Update greeting",
+                       "plan": "Edit greeting", "acceptance_criteria": ["Updated"]}
+        self.assertEqual(self.client.post("/jobs", json={"job_id": str(uuid4())}).status_code, 404)
+        self.assertEqual(self.client.post("/api/v1/tasks", json=old_request).status_code, 404)
+        for key in ("workflow_project_id", "workflow_id", "planning_profile", "workflow_mode",
+                    "publish_checkpoints", "delivery_mode"):
+            with self.subTest(missing=key):
+                body = self.request_body()
+                del body[key]
+                self.assertEqual(self.client.post("/api/v1/planning-tasks", json=body).status_code, 422)
+        for changes in ({"workflow_id": "other-feature-lite"}, {"planning_profile": "issue-fix"},
+                        {"publish_checkpoints": False}, {"delivery_mode": "branch"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.create(**changes).status_code, 422)
+        created = self.create()
+        self.assertEqual(created.status_code, 202)
+        task_id = created.json()["task_id"]
+        self.assertEqual(self.client.post("/jobs", json={"job_id": task_id}).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/v1/tasks/{task_id}").json()["task_type"], "development")
+        with self.client.app.state.worker.store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_retired_prepare_receipt_is_readable_without_accepting_stage_replay(self):
+        worker = self.client.app.state.worker
+        self.task_id, request_id = str(uuid4()), str(uuid4())
+        task = worker.new_task(self.task_id, {"workflow_mode": "staged-feature"}, "development")
+        job = worker.new_job(self.task_id, request_id, "prepare", {})
+        job.update(status="succeeded")
+        task.update(job_id=job["job_id"], current_stage="prepared")
+        with worker.store.connect(write=True) as db:
+            worker.store.save_task(db, task)
+            worker.store.save_job(db, job)
+        lookup = self.client.get(f"/api/v1/tasks/{self.task_id}/operations/{request_id}")
+        self.assertEqual(lookup.json()["job"]["job_id"], job["job_id"])
+        replay = self.client.post(f"/api/v1/tasks/{self.task_id}/prepare", json={"request_id": request_id})
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(self.task()["job_id"], job["job_id"])
+
+    def test_history_exposes_redacted_smoke_log_through_versioned_api(self):
+        worker = self.client.app.state.worker
+        task_id = str(uuid4())
+        with worker.store.connect(write=True) as db:
+            task = worker.new_task(task_id, {}, "startup_smoke")
+            job = worker.new_job(task_id, task_id, "smoke", {}, job_id=task_id)
+            job.update(status="succeeded", exit_code=0)
+            task.update(job_id=task_id, status="completed", log_path=f"{task_id}.log")
+            worker.store.save_task(db, task)
+            worker.store.save_job(db, job)
+        (self.logs / f"{task_id}.log").write_text("Smoke evidence " + TOKEN)
+        self.assertEqual(self.client.get(f"/jobs/{task_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/v1/jobs/{task_id}").json()["status"], "succeeded")
+        log = self.client.get(f"/api/v1/tasks/{task_id}/logs").json()
+        self.assertIn("Smoke evidence", log["text"])
+        self.assertNotIn(TOKEN, log["text"])
 
     def test_bug_lite_worker_admission_binds_profile_to_workflow(self):
         valid = {"workflow_id": "game-issue-fix-lite", "planning_profile": "issue-fix"}
