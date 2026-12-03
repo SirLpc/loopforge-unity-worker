@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import json
 
-from integrations.loopforge.install_sops import Target, staged_feature_workflow
 from integrations.loopforge.planning_context import (
     ContextError, run_context, sandbox_identity, signed_context, write_context,
 )
@@ -396,7 +395,6 @@ class FeatureContextTests(unittest.TestCase):
     def test_direct_merge_signing_is_bound_to_the_frozen_graph(self):
         import hashlib
         from workflow_approval import verify_approval
-        from integrations.loopforge import install_sops
 
         wf = self.run["workflowSnapshot"]
         self.assertNotIn("delivery_mode", self.context()["approval"]["claims"])
@@ -416,9 +414,7 @@ class FeatureContextTests(unittest.TestCase):
             self.bodies[meta["id"]] = json.dumps(record).encode()
             meta["sha256"] = hashlib.sha256(self.bodies[meta["id"]]).hexdigest()
         gate = next(n for n in wf["nodes"] if n["id"] == "accept")
-        target = install_sops.Target(PROJECT, "sandbox", "https://worker.example.test")
-        new_graph = install_sops.staged_feature_workflow(target, "worker", "context", "garden", direct_merge=True)
-        consent = next(n["taskPrompt"] for n in new_graph["nodes"] if n["id"] == "accept")
+        consent = self.relay.DIRECT_MERGE_CONSENT
         for prompt in ("", "批准后发起 MR；需要修改时打回。", "批准后仅发起 MR。" + consent):
             with self.subTest(prompt=prompt), patch.dict(gate, taskPrompt=prompt), self.assertRaises(ContextError):
                 self.context()
@@ -605,10 +601,7 @@ class FeatureContextTests(unittest.TestCase):
         workflow = self.run["workflowSnapshot"]
         definitions = {node["id"]: node for node in workflow["nodes"]}
         definitions["accept"]["rejectTo"] = "implement"
-        installed = staged_feature_workflow(Target(PROJECT, "sandbox", "https://worker.example.test"),
-                                            "worker-key", "context-key", "garden")
-        installed_check = next(node for node in installed["nodes"] if node["id"] == stage)
-        definitions[stage].update(maxReworks=installed_check["maxReworks"], onFailure=installed_check["onFailure"])
+        definitions[stage].update(maxReworks=10, onFailure="fail")
         nodes = self.run["nodes"]
         nodes[target]["reworkCount"] = completed_reworks
         nodes[stage]["status"] = "failed"

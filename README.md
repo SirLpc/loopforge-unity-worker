@@ -1,6 +1,6 @@
 # LoopForge × Windows Unity Worker
 
-Windows Worker 在常驻 Unity 工程中执行 Git 同步、Codex 开发、Unity 编译和测试、独立审查及审批交付。LoopForge 管理需求、方案和人工审批，以 HTTP 调度 Worker。每单固定使用分配到的常驻工程及其 Library、Git 对象、LFS 与依赖缓存。支持单目录，也可配置多个命名池。
+Windows Worker 在常驻 Unity 工程中执行 Git 同步、Codex 开发、Unity 编译和测试、独立审查及审批交付。LoopForge 管理需求、方案和人工审批，以 HTTP 调度 Worker。每单固定使用分配到的常驻工程及其 Library、Git 对象、LFS 与依赖缓存。两个 Unity 简化版 SOP 使用已配置的命名池。
 
 ## 从克隆部署到 Windows
 
@@ -23,13 +23,13 @@ $env:UNITY_WORKER_APPROVAL_TOKEN = [System.Net.NetworkCredential]::new('', (Read
 
 修改 Worker 代码后，在同一 Windows 登录会话的另一个 PowerShell 中执行 `.\scripts\restart-worker.ps1`。如果启动时指定了 `-Port`，重启时传相同的端口。Worker 暂停接收新的 Job，等正在运行的 Job 完成后以原配置和凭据重启，排队中的 Job 由新进程继续调度。已有实例需要先用新版 `start_worker.ps1` 启动一次。
 
-两个 Token 各使用至少 32 个 ASCII 字符的独立随机值。Worker Token 交给受信任的 LoopForge SOP。Operator Token 留在授权审批者和 Windows 服务端。只部署旧 smoke 时可省略 Operator Token 和 Codex 配置。服务支持原有变量 UNITY_EXE、UNITY_PROJECT、UNITY_WORKER_LOGS、UNITY_WORKER_TOKEN、UNITY_TIMEOUT_SECONDS，环境变量覆盖 TOML。
+两个 Token 各使用至少 32 个 ASCII 字符的独立随机值。Worker Token 交给受信任的 LoopForge SOP。Operator Token 留在操作员客户端和 Windows 服务端，用于恢复和磁盘维护。人工审批在 LoopForge 进行，由中继使用独立密钥签名。服务支持原有变量 UNITY_EXE、UNITY_PROJECT、UNITY_WORKER_LOGS、UNITY_WORKER_TOKEN、UNITY_TIMEOUT_SECONDS，环境变量覆盖 TOML。
 
 Codex 配置使用 Windows 原生 codex.exe。npm 安装的 PowerShell 和 CMD 包装器可以用来查询版本，Worker 进程使用 vendor 目录内的可执行文件。将 UNITY_CODEX_HOME 或 codex_home 指到专用且已初始化的目录。用专用账号在该 CODEX_HOME 登录一次，或为服务注入专用 OPENAI_API_KEY / CODEX_API_KEY。该 Worker 的所有池和槽位共用这份登录，每个任务仍启动独立 Codex 会话。每次服务首次用到 Codex 时检测 --version、exec --help 和 sandbox --help。0.172.0 的 MXC 实现及审查权限探针已实测。默认使用 mxc，允许在管理员已预配的机器上选择 elevated。权限探针失败时任务会停止。
 
 在服务级配置 `superpowers_skills` 或 `UNITY_SUPERPOWERS_SKILLS`，可让开发节点加载固定版本的 Superpowers `skills` 目录。Worker 将测试驱动开发、测试参考和完成前验证的内容传入开发会话，并在实现报告中记录来源和文件 SHA-256。目录由操作员管理，放在 Git 检出和 Worker 状态之外。
 
-分阶段功能交付的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。分阶段功能交付需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向已安装的 Ponytail `SKILL.md`，开发和返工会话会同时加载它与 Superpowers，并在实施报告记录技能摘要。
+简化版 SOP的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。简化版 SOP需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向已安装的 Ponytail `SKILL.md`，开发和返工会话会同时加载它与 Superpowers，并在实施报告记录技能摘要。
 
 配置 `ocr_exe` 或 `UNITY_OCR_EXE` 后，独立评审节点使用原生 Windows Open Code Review CLI 的委托模式。使用 v1.11.1 或更高版本，如 npm 安装中平台专用包的 `opencodereview.exe`。Worker 对编译通过的 Git 树解析文件清单，项目评审规则取自任务基线。评审仍使用独立 Codex 会话及其登录。评审报告记录 OCR 版本、提交、文件覆盖和排除原因。
 
@@ -47,7 +47,7 @@ Unity 位于仓库子目录时，`project` 指向 Unity 工程，`git_root` 指�
 4. `max_parallel_unity` 默认 1，限制该 Worker 管理的 Editor 进程。多个任务的 Git、Codex 和审查可以重叠。确认宿主授权和容量后可调高。退出状态不明时保留 Editor 名额，核验进程后用 `recover` 释放。
 5. 改版前停止接单并备份数据库和运行配置。保留原目录作为 `legacy_slot`，正式 `default_pool` 为原 Worker ID。数据库升级保留原任务、Job、审批与产物。设置槽位 `enabled = false` 暂停新分配，已绑定任务继续完成。排空后可以从配置移除非默认槽位。更换仓库或目录用新的池或槽位 ID。
 
-命名池准备可选 `[pools.<id>.pr]`，填写 `provider`、`api_url`、`repository`、`token_env`。`token_env` 仅指服务进程的凭据环境变量名。没有池专用适配器时只有默认池继承现有宿主 PR/MR 配置。
+在 SOP 所用的命名池启用 `direct_merge = true`，核对 `base_branch` 和 `remote_identity`。
 
 ### 查看磁盘用量、归还槽位和清理缓存
 
@@ -85,36 +85,34 @@ Read-Host 'Operator Token' -AsSecureString | ConvertFrom-SecureString |
 
 ## 开发与交付
 
-1. 人工在 LoopForge 审批技术方案，提交需求、方案和验收标准。
-2. POST /api/v1/tasks 创建持久任务。POST /api/v1/tasks/{task_id}/run 取得租约并执行开发验证。也可逐个运行 prepare、implement、compile、test、review 和 fix。
-3. Worker 增量获取配置的基础分支，在原工程建立 ai/task-<UUID>。编译、每个启用的测试模式和独立审查共同验证同一 Git 树。只有确定的编译错误、测试断言或审查修改请求进入自动返工，默认最多三轮。
-4. 任务进入 awaiting_approval 后，审阅报告、变更和测试证据。授权者记录审批，指定这一版 revision。Commit Job 会再次比对当前 Git 树，安全暂存明确的文件清单并普通推送任务分支。
-5. 完成后运行 release。失败和取消任务也保留租约及现场，工作区整理完成后由操作员释放。池中的空闲目录可以继续接单。
+1. 在项目安装两个简化版 SOP，并将功能简化版设为默认。用 Worker 健康和池预检确认 Runner 可达及启用槽位可用。 [SOP 接入](integrations/loopforge/README.md)
+2. 准备节点领取槽位，检出任务分支并在实际工程中验证 Unity 基线。设计节点保存方案、验收范围和计划。开发节点按冻结的范围执行编译、EditMode 和 PlayMode 定向验证，独立评审核对同一候选。
+3. 在 LoopForge 人工审批测试报告中的完整提交 SHA。签名中继核对当前运行、审批和验证产物。Worker 按签名合并到池的目标分支，核对远端 SHA 并归还槽位。
 
 ### API 约定
 
-所有路径使用 Bearer Token。旧入口 GET /health、POST /jobs、GET /jobs/{job_id} 和 loopforge_smoke.py 维持原有请求格式。旧 Job 状态现在可跨重启查询。/health 的 busy_or_blocked 同时反映开发任务租约或遗留 active.lock。
+所有路径使用 Bearer Token。脚本及签名中继按冻结的 SOP 和运行身份调用任务 API。操作员查询任务、日志和作业时使用版本化路径。
 
 | 方法和路径 | 用途 |
 | --- | --- |
-| GET /api/v1/workers | 查询 Worker ID 和默认池的状态 |
+| GET /health | Worker 健康、默认槽位忙碌或阻塞状态和 Unity Library 状态 |
+| GET /api/v1/workers | 查询 Worker ID、能力和默认池的状态 |
 | GET /api/v1/pools | 查询各池排队数、目录状态及当前任务 |
 | GET /api/v1/storage | Operator Token。查询各池、槽位和状态目录的卷容量，以及清理遗留路径 |
 | GET /api/v1/storage/state | Operator Token。按需扫描 Worker 状态目录 |
-| GET /api/v1/storage/slots/{slot_id} | Operator Token。按需扫描指定槽位。传 `?cache=Library`、`Temp` 或 `Obj` 只预览指定缓存 |
-| POST /api/v1/storage/slots/{slot_id}/clean | Operator Token。请求体需包含 `cache`（`Library`、`Temp` 或 `Obj`）和 `confirmed=true`。同步返回结果 |
-| POST /api/v1/tasks | 需要 request_id、requirement、plan、acceptance_criteria 字符串数组。可传 workflow_run_id、project_rules、pool_id |
-| GET /api/v1/tasks/{task_id} | 任务状态、阶段、失败类型、审查、审批和交付 |
-| POST /api/v1/tasks/{task_id}/{action} | 固定操作 run、prepare、implement、compile、test、review、fix、pr、cancel、release |
-| POST /api/v1/tasks/{task_id}/commit | 需要 request_id 和签批时的 revision。两者和当前批准在同一事务内核对 |
-| POST /api/v1/tasks/{task_id}/approve | Operator Token。需要 request_id、revision、approver。可指定 commit_message、create_pr |
-| POST /api/v1/tasks/{task_id}/recover | Operator Token。需要 request_id、confirmed_stopped=true、note |
-| GET /api/v1/jobs/{job_id} | 轮询 Job 的 queued、running、succeeded、failed、cancelled、recovery_required |
+| GET /api/v1/storage/slots/{slot_id} | Operator Token。测量指定槽位，或用 `?cache=Library`、`Temp`、`Obj` 预览缓存 |
+| POST /api/v1/storage/slots/{slot_id}/clean | Operator Token。请求体需包含 `cache` 和 `confirmed=true` |
+| POST /api/v1/planning-tasks | 受理绑定项目与相应简化版 SOP 的任务 |
+| GET /api/v1/tasks/{task_id} | 查询任务状态、阶段、失败类型、评审、审批和交付 |
+| POST /api/v1/tasks/{task_id}/{action} | 规划、验收计划、执行、评审返工、取消或归还。动作按任务状态校验 |
+| POST /api/v1/tasks/{task_id}/workflow-deliver | 用经验证的 LoopForge 审批签名执行合并 |
+| POST /api/v1/tasks/{task_id}/recover | Operator Token。需要 `request_id`、`confirmed_stopped=true` 和 `note` |
+| GET /api/v1/jobs/{job_id} | 轮询 Job，可查询历史作业 |
 | GET /api/v1/tasks/{task_id}/artifacts | 取任务已登记的产物路径 |
 | GET /api/v1/tasks/{task_id}/artifacts/{name} | 下载指定 Job 完成后留存的产物 |
-| GET /api/v1/tasks/{task_id}/logs?name=...&offset=0&limit=8192 | 按明确的日志名查询。将 next_offset 带入下一个请求 |
+| GET /api/v1/tasks/{task_id}/logs?name=...&offset=0&limit=8192 | 按日志名查询。将 `next_offset` 带入下一个请求 |
 
-每个任务操作传唯一 UUID request_id。原样重试会返回同一 Job，变更目标或有效负载会返回 409。失败后明确重新执行安全阶段时，使用新的 request_id。并发冲突、非法阶段和缺少当前版本批准也返回 409。cancel 返回受理结果，随后轮询原 Job，直到确认终态。创建任务只入库，在 prepare 或 run 时分配目录。提供 `queue_wait_seconds`（1 至 86400）时等候同池目录。Job 过期记录 `queue_timeout`，需明确用新请求 ID 重试。省略此字段时仍使用立即接单或 `409`。一经分配，任务、日志、审批及后续操作始终使用原 `slot_id`。
+每个任务操作携带唯一的 UUID `request_id`。原样重试会返回同一 Job，变更目标或有效载荷会返回 409。准备节点在命名池等待槽位，超时作业记录 `queue_timeout`。一经分配，任务、日志、审批及后续操作始终使用原 `slot_id`。取消返回受理结果，继续轮询作业直到终态。
 
 ### 工作区与恢复
 
@@ -124,7 +122,6 @@ Read-Host 'Operator Token' -AsSecureString | ConvertFrom-SecureString |
 - 普通失败保持分支、未提交修改和日志。操作员可在该任务分支本地归档，或移出未知文件，再调用 release。旧进程未确认退出时保持 recovery_required。检查进程树、项目锁、Git 状态和远端任务分支，记录核验事实后调用 recover，再按状态执行 release 或重试已记录 SHA 的 push。旧 MVP 留下 active.lock 时，停服并核验以上条件后由操作员处置该文件。
 - 工具子进程由 Windows Job Object 管理。系统服务、第三方 broker、同机外部 Editor 及 Git 客户端仍需按部署约束管理。没有确认进程停止的 Job 保留租约。
 - 日志及 XML 位于状态目录。下载与轮询会掩码当前服务的已知 Token。专用账号及状态目录 ACL 用于保护原始工具日志、代码差异和任务数据。Unity 会以 Worker 账号执行项目中的 Editor 和测试代码。部署仅供受信任的项目、代码和 SOP 调用方使用，并将账号权限及网络范围限制在本任务所需资源。
-- 可选交付适配器通过 UNITY_PR_PROVIDER=github 或 gitlab、UNITY_PR_API_URL、UNITY_PR_REPOSITORY、UNITY_PR_TOKEN 配置。GitHub 默认 API 为 https://api.github.com，GitLab 填站点的 HTTPS /api/v4。审批时显式选择 create_pr。未启用适配器时以基础分支、任务分支和 Commit SHA 手动发起 PR/MR。适配器请求失败可在释放前用新 request_id 重试 pr。
 
 ## 测试和 LoopForge
 
@@ -141,4 +138,4 @@ Git for Windows 本地传输集成测试需要 Windows 沙箱外的普通权限�
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_workspace_maintenance_script.py' -v
 ~~~~
 
-LoopForge 的凭据绑定、方案产物、脚本节点和双审批配置见 [SOP 接入](integrations/loopforge/README.md)。实施步骤和测试覆盖记录见 [实施计划](IMPLEMENTATION_PLAN.md)。
+凭据绑定、简化版安装及签名中继配置见 [SOP 接入](integrations/loopforge/README.md)。
