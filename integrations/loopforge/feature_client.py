@@ -19,10 +19,9 @@ else:
 
 
 OUTPUTS = {
-    "prepare": ("unity-baseline", "baseline"), "clarify": ("unity-scope", "requirement"), "design": ("unity-planning", "design"),
+    "prepare": ("unity-baseline", "baseline"), "design": ("unity-planning", "design"),
     "implement": ("unity-implementation", "implementation"), "review": ("unity-review", "review"),
-    "mr": ("unity-delivery", "mr-body"),
-    "merge": ("unity-delivery", "merge-report"), "deliver": (None, "delivery"),
+    "merge": ("unity-delivery", "merge-report"),
 }
 SCOPE = ("workflow_project_id", "workflow_id", "workflow_run_id")
 ASSIGNMENT = ("task_id", "pool_id", "slot_id", "base_commit")
@@ -79,8 +78,8 @@ def save_bytes(path, data):
 
 
 def write_report(node, sections, *, filename=None):
-    title = {"prepare": "准备分支与 Unity 基线", "clarify": "需求定型", "design": "方案设计", "implement": "开发实现", "review": "独立评审",
-             "test": "测试验证", "mr": "发起 MR", "merge": "合入主线", "deliver": "交付汇总"}[node]
+    title = {"prepare": "准备分支与 Unity 基线", "design": "方案设计", "implement": "开发实现", "review": "独立评审",
+             "test": "测试验证", "merge": "合入主线"}[node]
     lines = ["# " + title, ""]
     for label, value in sections.items():
         lines.extend(["## " + label, ""])
@@ -99,35 +98,25 @@ class FeatureStage:
         self.args = args
         self.ctx = context
         self.node = context["node_id"]
-        self.direct = context.get("delivery_mode") == "direct-merge"
-        require(context.get("delivery_mode") in (None, "direct-merge") and
-                self.node != ("mr" if self.direct else "merge"), "Signed context has a different delivery mode")
-        profile = api.lite_planning_profile(context["workflow_project_id"], context["workflow_id"])
-        self.lite = profile is not None
-        require(self.lite or context["workflow_id"] == context["workflow_project_id"] + "-feature",
-                "Unknown staged workflow")
-        self.profile = profile or "feature"
-        require(not self.lite or self.direct, "Lite delivery requires direct merge")
+        self.profile = api.lite_planning_profile(context["workflow_project_id"], context["workflow_id"])
+        require(self.profile is not None and context.get("delivery_mode") == "direct-merge",
+                "Signed context does not belong to a Lite direct-merge workflow")
         self.attempt = context["node_attempt"]
         self.ref = context.get("upstream")
-        self.source = mounted_evidence(self.ref) if self.ref else {}
-        expected = "feature-" + ("delivery" if self.node == "deliver" else self.node)
-        require(expected == args.action and (self.node == ("prepare" if self.lite else "clarify")) == (self.ref is None),
+        require(self.node in OUTPUTS and "feature-" + self.node == args.action
+                and (self.node == "prepare") == (self.ref is None),
                 "Signed context belongs to a different stage")
+        self.source = mounted_evidence(self.ref) if self.ref else {}
         if self.source:
             require(all(self.source.get(k) == context[k] for k in SCOPE) and self.source["pool_id"] == args.pool,
                     "Upstream evidence belongs to a different workflow or pool")
             task_id = self.source["task_id"]
         else:
             payload = {"workflow_mode": "staged-feature", "planning_profile": self.profile, "pool_id": args.pool,
-                       "publish_checkpoints": True,
+                       "publish_checkpoints": True, "delivery_mode": "direct-merge", "workflow_id": context["workflow_id"],
                        "workflow_project_id": context["workflow_project_id"], "workflow_run_id": context["workflow_run_id"],
                        "requirement": context["requirement"],
                        "request_id": api.operation_id(context["workflow_run_id"], "feature-create", 0)}
-            if self.direct:
-                payload["delivery_mode"] = "direct-merge"
-            if self.lite:
-                payload["workflow_id"] = context["workflow_id"]
             created = client.request("/api/v1/planning-tasks", payload)
             self.create_job = created["job_id"]
             task_id = created["task_id"]
@@ -143,9 +132,8 @@ class FeatureStage:
         t = self.task
         require(t.get("task_id") == self.task_id and t.get("workflow_mode") == "staged-feature"
                 and t.get("planning_profile") == self.profile and t.get("pool_id") == self.args.pool
-                and t.get("delivery_mode") == self.ctx.get("delivery_mode")
-                and (not self.direct or t.get("publish_checkpoints") is True)
-                and (not self.lite or t.get("workflow_id") == self.ctx["workflow_id"])
+                and t.get("delivery_mode") == self.ctx["delivery_mode"]
+                and t.get("publish_checkpoints") is True and t.get("workflow_id") == self.ctx["workflow_id"]
                 and all(t.get(k) == self.ctx[k] for k in ("workflow_run_id", "workflow_project_id")),
                 "Worker assignment does not match this staged feature")
         if self.source:
@@ -163,13 +151,11 @@ class FeatureStage:
     def job(self, action, payload=None, *, version="", predecessor=None):
         """Use the Worker's admission record to join a phase or retry a failed attempt."""
         operation = action + ":" + version
-        actions = {action}
-        if action == "workflow-deliver":
-            actions = {"merge"} if self.direct else {"commit", "pr"}
+        job_action = "merge" if action == "workflow-deliver" else action
         generation, request_id, receipt = self.operation_receipt(operation)
         job = receipt["job"]
         if job:
-            require(job["task_id"] == self.task_id and job["action"] in actions, "Foreign operation receipt")
+            require(job["task_id"] == self.task_id and job["action"] == job_action, "Foreign operation receipt")
         self.task = self.client.request(self.path)
         self.check_task()
         current = self.task.get("job_id")
@@ -191,22 +177,20 @@ class FeatureStage:
             request_id = api.operation_id(self.scope, operation, self.attempt)
             route = self.path + "/" + action + "?after_job=" + str(UUID(current))
             job = self.client.request(route, {**(payload or {}), "request_id": request_id})
-            require(job["task_id"] == self.task_id and job["action"] in actions, "Worker admitted a different operation")
+            require(job["task_id"] == self.task_id and job["action"] == job_action, "Worker admitted a different operation")
         job_id = str(UUID(job["job_id"]))
         try:
             self.task, job = api.wait_job(self.client, self.path, job_id, self.args.wait_seconds, self.args.follow,
-                                         queue_wait_seconds=self.args.queue_wait_seconds, detach_on_timeout=self.lite)
+                                         queue_wait_seconds=self.args.queue_wait_seconds, detach_on_timeout=True)
         except (KeyboardInterrupt, api.Interrupted):
             current_task = self.client.request(self.path)
             running = self.client.request("/api/v1/jobs/" + job_id)
             if current_task.get("job_id") == job_id and running["status"] in {"queued", "running"}:
-                cancel = self.path + "/cancel"
-                if self.lite:
-                    cancel += "?after_job=" + job_id
-                self.client.request(cancel, {"request_id": api.operation_id(job_id, "cancel", 0)})
+                self.client.request(self.path + "/cancel?after_job=" + job_id,
+                                    {"request_id": api.operation_id(job_id, "cancel", 0)})
             raise api.ClientError("Node stopped while waiting for Worker job " + job_id) from None
         self.check_task()
-        require(job["task_id"] == self.task_id and job["job_id"] == job_id and job["action"] in actions,
+        require(job["task_id"] == self.task_id and job["job_id"] == job_id and job["action"] == job_action,
                 "Worker polling returned a different operation")
         self.last_job = job
         if job["status"] == "succeeded":
@@ -219,7 +203,7 @@ class FeatureStage:
             evidence["已记录的交付"] = self.task["delivery"]
         message = (f"Worker {action} job {job_id}: {job.get('failure_kind') or job['status']}. "
                    f"{job.get('error_message') or ''} {' '.join(references)}").strip()
-        if self.lite and action == "plan" and job.get("failure_kind") == "planning_input_required":
+        if action == "plan" and job.get("failure_kind") == "planning_input_required":
             questions = (job.get("stage_result") or {}).get("questions", [])
             retry = (f"POST /api/runs/{self.ctx['workflow_run_id']}/retry "
                      '{"nodeId":"design","reason":"在此填写以上问题的答案"}')
@@ -231,13 +215,6 @@ class FeatureStage:
     def current(self, stage):
         require(self.task["job_id"] == self.last_job["job_id"] and self.task["current_stage"] == stage,
                 "A different Worker job or phase is current")
-
-    def clarify(self):
-        options = {"queue_wait_seconds": self.args.queue_wait_seconds} if self.args.queue_wait_seconds else {}
-        self.job("clarify", options, predecessor=self.create_job)
-        self.current("clarified")
-        require(self.task["lease"], "No active clarification lease")
-        return {"clarification": self.task["clarification"]}, {"需求": self.ctx["requirement"], "定型结果": self.task["clarification"]}
 
     def prepare(self):
         options = {"queue_wait_seconds": self.args.queue_wait_seconds} if self.args.queue_wait_seconds else {}
@@ -251,27 +228,26 @@ class FeatureStage:
                         "远端基线": self.task["base_commit"], "准备提交": fields["prepared_commit"], "基线检查": fields["baseline"]}
 
     def design(self):
-        keys = ("baseline", "prepared_commit", "task_branch") if self.lite else ("clarification",)
+        keys = ("baseline", "prepared_commit", "task_branch")
         require(self.task["lease"] and all(self.task[k] == self.source[k] for k in keys),
                 "Worker planning inputs differ from the current assignment")
-        self.job("plan", {"feedback": self.ctx["feedback"] if self.lite else ""}, predecessor=self.source["job_id"])
+        self.job("plan", {"feedback": self.ctx["feedback"]}, predecessor=self.source["job_id"])
         self.current("plan_ready")
         plan = api.planning_artifact(self.task)
-        if self.lite:
-            planning = self.task["planning"]
-            documents = planning["documents"]
-            require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", documents["commit_sha"]),
-                    "Missing document commit")
-            for name in ("spec", "plan"):
-                info = documents[name]
-                require(isinstance(planning[name], str) and planning[name].strip(), "Missing committed " + name)
-                raw = planning[name].encode("utf-8")
-                require(re.fullmatch(r"docs/superpowers/" + name + r"s/[^/\\]+\.md", info["path"])
-                        and hashlib.sha256(raw).hexdigest() == info["sha256"],
-                        "Committed " + name + " differs from its recorded path or digest")
-                save_bytes(Path(name + ".md"), raw)
-            plan.update(documents=documents, manual_validation=planning["manual_validation"],
-                        prepared_commit=self.task["prepared_commit"])
+        planning = self.task["planning"]
+        documents = planning["documents"]
+        require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", documents["commit_sha"]),
+                "Missing document commit")
+        for name in ("spec", "plan"):
+            info = documents[name]
+            require(isinstance(planning[name], str) and planning[name].strip(), "Missing committed " + name)
+            raw = planning[name].encode("utf-8")
+            require(re.fullmatch(r"docs/superpowers/" + name + r"s/[^/\\]+\.md", info["path"])
+                    and hashlib.sha256(raw).hexdigest() == info["sha256"],
+                    "Committed " + name + " differs from its recorded path or digest")
+            save_bytes(Path(name + ".md"), raw)
+        plan.update(documents=documents, manual_validation=planning["manual_validation"],
+                    prepared_commit=self.task["prepared_commit"])
         report = {"需求": plan["requirement_summary"], "方案": plan["plan"], "验收标准": plan["acceptance_criteria"],
                   "源码依据": plan["source_evidence"], "基线检查": plan["baseline"], "测试范围": plan["test_selection"]}
         if self.profile == "issue-fix":
@@ -285,10 +261,9 @@ class FeatureStage:
     def implement(self):
         plan = self.source
         api.check_planning_assignment(self.task, plan)
-        if self.lite:
-            require(self.task["prepared_commit"] == plan["prepared_commit"]
-                    and all(self.task["planning"][k] == plan[k] for k in ("documents", "manual_validation")),
-                    "The prepared commit or committed plan differs from the platform evidence")
+        require(self.task["prepared_commit"] == plan["prepared_commit"]
+                and all(self.task["planning"][k] == plan[k] for k in ("documents", "manual_validation")),
+                "The prepared commit or committed plan differs from the platform evidence")
         require(self.task["lease"], "Worker no longer holds the planning lease")
         if not self.task.get("approved_plan_digest"):
             self.job("accept-plan", {k: plan[k] for k in ("slot_id", "base_commit", "plan_digest")},
@@ -319,12 +294,11 @@ class FeatureStage:
         revision = self.task["revision"]
         compiled = self.task["compile_report"]
         verification = self.task.get("verification") or {}
-        expected = {"revision": revision, "implementation_attempt": target, "test_job_id": self.last_job["job_id"]}
-        if self.task.get("publish_checkpoints"):
-            expected["checkout"] = compiled["checkout"]
+        expected = {"revision": revision, "implementation_attempt": target, "test_job_id": self.last_job["job_id"],
+                    "checkout": compiled["checkout"]}
         require(revision and compiled["revision"] == revision and verification == expected and self.task.get("test_report"),
                 "Worker lacks verification for the compiled candidate")
-        red = self.task.get("tdd_red") if self.lite else self.task["tdd_red"]
+        red = self.task.get("tdd_red")
         fields = {"plan_digest": plan["plan_digest"], "revision": revision, "implementation_attempt": target,
                   "changed_files": self.task.get("changed_files", []), "compile_report": compiled,
                   "tdd_red": red, "verification": verification, "test_report": self.task["test_report"]}
@@ -352,7 +326,7 @@ class FeatureStage:
         sections = {}
         if checkout:
             sections["待验收版本"] = f"- 分支 `{checkout['branch']}`\n- 提交 SHA `{checkout['commit_sha']}`"
-        if self.lite and self.task["planning"].get("manual_validation"):
+        if self.task["planning"].get("manual_validation"):
             sections["计划中的人工验收项"] = self.task["planning"]["manual_validation"]
             if reason := self.task["planning"].get("manual_reason"):
                 sections["采用人工验收的原因"] = reason
@@ -385,33 +359,22 @@ class FeatureStage:
         checkout = fields["verification"].get("checkout")
         if checkout is not None:
             expected["commit_sha"] = checkout["commit_sha"]
-        require(claims.get("delivery_mode") == self.ctx.get("delivery_mode") and (not self.direct or checkout)
+        require(claims.get("delivery_mode") == self.ctx["delivery_mode"] and checkout
                 and all(claims.get(k) == v for k, v in expected.items()), "Delivery approval differs from the tested assignment")
         previous = self.task.get("approval")
         if previous:
             require(previous.get("claims") == claims, "Worker is delivering a different approval")
         self.job("workflow-deliver", {"approval": approval}, version=claims["approval_artifact_id"],
                  predecessor=self.source["job_id"])
-        # A lite node may reconnect after its own release was already admitted.
+        # A merge node may reconnect after its own release was already admitted.
         # The release operation receipt below binds the successor to this merge.
-        if not self.lite or self.task["job_id"] == self.last_job["job_id"]:
+        if self.task["job_id"] == self.last_job["job_id"]:
             self.current("delivered")
             require(self.task["status"] == "completed", "Worker did not complete delivery")
         self.checked_tests()
         require(self.task["approval"]["claims"] == claims,
                 "Worker did not finish this approved delivery")
         return fields, claims
-
-    def mr(self):
-        fields, claims = self.approved_delivery()
-        delivery = self.task["delivery"]
-        checkout = fields["verification"].get("checkout")
-        require(delivery["pushed"] and delivery["commit_sha"] and delivery["mr_status"] in {"created", "pending"},
-                "Worker lacks a durable delivery receipt")
-        if checkout is not None:
-            require(checkout == {"branch": delivery["task_branch"], "commit_sha": delivery["commit_sha"]},
-                    "Delivered commit differs from the tested checkout")
-        return {**fields, "delivery": delivery, "approval_artifact_id": claims["approval_artifact_id"]}, {"分支和 MR": delivery}
 
     def confirmed_merge(self, job, claims):
         task = self.task
@@ -455,7 +418,7 @@ class FeatureStage:
             scopes = [(mode, scope) for mode, items in task["test_selection"].items() for scope in items]
             planning = task.get("planning") or {}
             manual = planning.get("manual_validation")
-            compile_only = (self.lite and task["test_selection"] == planning.get("test_selection") == {}
+            compile_only = (task["test_selection"] == planning.get("test_selection") == {}
                             and isinstance(manual, str) and manual.strip())
             require((scopes or compile_only) and isinstance(checks.get("runs"), list) and len(runs) == len(scopes), "Worker did not retest every approved scope")
             for run in runs:
@@ -471,46 +434,16 @@ class FeatureStage:
         delivery = self.confirmed_merge(merge, claims)
         fields.update(delivery=delivery, approval_artifact_id=claims["approval_artifact_id"])
         sections = {"主线合入回执": delivery}
-        if self.lite:
-            self.job("release", version=claims["approval_artifact_id"], predecessor=merge["job_id"])
-            self.current("delivered")
-            self.checked_tests()
-            self.confirmed_merge(merge, claims)
-            released = self.last_job["stage_result"]
-            require(self.task["status"] == "completed" and self.task["lease"] is False
-                    and released.get("released") is True, "Worker did not confirm release")
-            fields.update(merge_job_id=merge["job_id"], release_job_id=self.last_job["job_id"], release=released)
-            sections["槽位归还"] = {"slot_id": self.task["slot_id"], **released}
-        return fields, sections
-
-    def deliver(self):
-        self.checked_tests()
-        delivery = self.task["delivery"]
-        recovered = (self.task["status"] == "failed" and self.task.get("failure_kind") == "recovered"
-                     and self.task["lease"])
-        if self.direct:
-            require(self.source["node_id"] == "merge", "Expected a merge artifact before release")
-            job_id = str(UUID(self.source["job_id"]))
-            merge_job = self.client.request("/api/v1/jobs/" + job_id)
-            require(merge_job["job_id"] == job_id, "Worker returned a different merge job")
-            self.confirmed_merge(merge_job, self.ctx["approved_claims"])
-        require((self.task["status"] == "completed" or recovered) and self.task["current_stage"] == "delivered"
-                and delivery == self.source["delivery"] and (self.direct or delivery["pushed"])
-                and self.task["approval"]["claims"]["approval_artifact_id"] == self.source["approval_artifact_id"],
-                "Worker delivery changed before release")
-        self.job("release", predecessor=self.source["job_id"])
+        self.job("release", version=claims["approval_artifact_id"], predecessor=merge["job_id"])
         self.current("delivered")
         self.checked_tests()
-        if self.direct:
-            self.confirmed_merge(merge_job, self.ctx["approved_claims"])
+        self.confirmed_merge(merge, claims)
+        released = self.last_job["stage_result"]
         require(self.task["status"] == "completed" and self.task["lease"] is False
-                and self.task["delivery"] == delivery
-                and self.task["approval"]["claims"]["approval_artifact_id"] == self.source["approval_artifact_id"]
-                and self.last_job["stage_result"].get("released") is True,
-                "Worker did not confirm release")
-        return {}, {"验证记录": self.source["verification"], "测试结果与范围": self.source["test_report"],
-                    ("主线合入回执" if self.direct else "分支和 MR"): delivery, "槽位归还": {"slot_id": self.task["slot_id"], "released": True,
-                                                     "released_at": self.task.get("released_at")}}
+                and released.get("released") is True, "Worker did not confirm release")
+        fields.update(merge_job_id=merge["job_id"], release_job_id=self.last_job["job_id"], release=released)
+        sections["槽位归还"] = {"slot_id": self.task["slot_id"], **released}
+        return fields, sections
 
     def run(self):
         fields, sections = getattr(self, self.node)()
@@ -520,33 +453,32 @@ class FeatureStage:
         references = api.handoff(self.task, self.last_job)["artifact_reference"]
         record["artifact_reference"] = references
         name = OUTPUTS[self.node][0]
-        if name:
-            api.save_json(name + ".json", record)
+        api.save_json(name + ".json", record)
         write_report(self.node, {**sections, "Worker 任务": self.task_id, "Worker 作业": record["job_id"],
                                  "Worker 产物": references})
         return 0
 
 
 def feature_main(argv):
-    actions = ["feature-" + ("delivery" if n == "deliver" else n) for n in OUTPUTS]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=actions)
+    parser.add_argument("action", choices=api.FEATURE_ACTIONS)
     parser.add_argument("--pool", required=True)
     parser.add_argument("--wait-seconds", type=int, default=int(os.environ.get("UNITY_WORKER_WAIT_SECONDS", "14400")))
     parser.add_argument("--queue-wait-seconds", type=int)
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args(argv)
     if args.wait_seconds <= 0 or (args.queue_wait_seconds is not None and
-                                  (args.action not in ("feature-clarify", "feature-prepare") or not 1 <= args.queue_wait_seconds <= 86400)):
-        parser.error("Select a positive wait and a clarify queue timeout from 1 to 86400")
+                                  (args.action != "feature-prepare" or not 1 <= args.queue_wait_seconds <= 86400)):
+        parser.error("Select a positive wait and a prepare queue timeout from 1 to 86400")
+
     def interrupt(signum, frame):
         raise api.Interrupted("Runner stopped the feature stage")
+
     signal.signal(signal.SIGTERM, interrupt)
     try:
         context = api.planning_context(args.action)
-        lite = api.lite_planning_profile(context["workflow_project_id"], context["workflow_id"]) is not None
         client = api.Client(os.environ.get("UNITY_WORKER_URL", ""), os.environ.get("UNITY_WORKER_TOKEN", ""),
-                            reconnect_seconds=90 if lite else 0)
+                            reconnect_seconds=90)
         return FeatureStage(client, args, context).run()
     except (OSError, KeyError, TypeError, ValueError, api.ClientError) as error:
         print("Unity Worker: " + str(error), file=sys.stderr)

@@ -19,11 +19,10 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, NAMESPACE_URL, uuid5
 
-from git_naming import legacy_task_branch, valid_task_branch
+from git_naming import valid_task_branch
 from integrations.loopforge.worker_client import lite_planning_profile, manual_retest_result
 
 
-PLANNING_PROFILES = ("feature", "ui", "issue-fix")
 CONTEXT_TTL_SECONDS = 10
 SANDBOX = re.compile(r"/agentflow-rt-run-(run-[0-9]+)-[a-f0-9]{12}\Z")
 
@@ -58,51 +57,9 @@ def sandbox_identity(hostname, workspace_root):
     return run_id, parts[1]
 
 
-def run_context(run, run_id, operation, project_id):
-    workflow = run.get("workflowSnapshot", {})
-    profile = next((profile for profile in PLANNING_PROFILES
-                    if run.get("workflowId") == f"{project_id}-{profile}"), None)
-    if (not profile or run.get("id") != run_id or workflow.get("projectId") != project_id
-            or run.get("executionContext", {}).get("projectId") != project_id or run.get("cancelRequested")
-            or run.get("pauseRequested") or run.get("status") != "running"):
-        raise ContextError("Run is outside the active Unity planning workflows")
-    nodes = run.get("nodes", {})
-    definitions = {node["id"]: node["type"] for node in workflow.get("nodes", [])}
-    expected = {"worker-plan": "script", "plan-approval": "approval", "handoff": "script"}
-    if any(definitions.get(node) != kind for node, kind in expected.items()):
-        raise ContextError("Run does not contain the Windows planning approval flow")
-    node_id = "worker-plan" if operation == "plan" else "handoff"
-    if nodes.get(node_id, {}).get("status") != "running":
-        raise ContextError("The requested planning stage is not running")
-    context = {"workflow_run_id": run_id, "planning_profile": profile}
-    planning = nodes["worker-plan"]
-    if operation == "plan":
-        requirement = run.get("input", "").strip()
-        feedback = planning.get("feedback", "").strip()
-        if not 0 < len(requirement) <= 20_000 or len(feedback) > 4_000 or "\0" in requirement + feedback:
-            raise ContextError("Unity planning input exceeds the supported limits")
-        return {**context, "requirement": requirement, "feedback": feedback,
-                "rework": planning["reworkCount"], "attempt": planning["attempt"]}
-    approval = nodes.get("plan-approval", {})
-    if planning.get("status") != "succeeded" or approval.get("status") != "succeeded":
-        raise ContextError("The active plan has no human approval")
-    # Check the decision tied to the current attempt and bind the exact uploaded JSON.
-    artifacts = run.get("artifacts", [])
-    if not any(artifact.get("nodeId") == "plan-approval" and artifact.get("attempt") == approval["attempt"]
-               and artifact.get("name") == "decision" for artifact in artifacts):
-        raise ContextError("The current plan approval has no decision artifact")
-    hashes = {artifact.get("sha256", "") for artifact in artifacts
-              if artifact.get("nodeId") == "worker-plan" and artifact.get("attempt") == planning["attempt"]
-              and artifact.get("name") == "unity-planning"}
-    if len(hashes) != 1 or not re.fullmatch(r"[a-f0-9]{64}", next(iter(hashes))):
-        raise ContextError("The approved plan artifact could not be identified uniquely")
-    return {**context, "plan_sha256": hashes.pop()}
-
-
 FEATURE_NODES = {
-    "prepare": "unity-baseline", "clarify": "unity-scope", "design": "unity-planning", "implement": "unity-implementation",
-    "review": "unity-review", "accept": "decision",
-    "mr": "unity-delivery", "merge": "unity-delivery", "deliver": None,
+    "prepare": "unity-baseline", "design": "unity-planning", "implement": "unity-implementation",
+    "review": "unity-review", "accept": "decision", "merge": "unity-delivery",
 }
 ASSIGNMENT = ("task_id", "pool_id", "slot_id", "base_commit")
 HUMAN_APPROVAL = b"# Approval\n\nApproved by a human gate.\n"
@@ -239,18 +196,15 @@ def design_retry_feedback(run, feedback, reader):
 
 
 def feature_order(wf, project_id):
-    kinds = [(n.get("id"), n.get("type")) for n in wf.get("nodes", [])]
-    edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
-    delivery_node = "merge" if ("merge", "script") in kinds else "mr"
-    if lite_planning_profile(project_id, wf.get("id")) is not None:
-        order = ("prepare", "design", "implement", "review", "accept", "merge")
-        gate = next((n for n in wf["nodes"] if n.get("id") == "accept"), {})
-        if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT or gate.get("rejectTo") != "implement":
-            return ()
-    elif wf.get("id") == project_id + "-feature":
-        order = ("clarify", "design", "implement", "review", "accept", delivery_node, "deliver")
-    else:
+    if lite_planning_profile(project_id, wf.get("id")) is None:
         return ()
+    order = ("prepare", "design", "implement", "review", "accept", "merge")
+    nodes = wf.get("nodes", [])
+    gate = next((n for n in nodes if n.get("id") == "accept"), {})
+    if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT or gate.get("rejectTo") != "implement":
+        return ()
+    kinds = [(n.get("id"), n.get("type")) for n in nodes]
+    edges = [(e.get("source"), e.get("target"), e.get("when")) for e in wf.get("edges", [])]
     if (len(kinds) != len(order) or set(kinds) != {(n, "approval" if n == "accept" else "script") for n in order}
             or len(edges) != len(order) - 1 or set(edges) != {(a, b, "success") for a, b in zip(order, order[1:])}):
         return ()
@@ -282,23 +236,15 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
         raise ContextError("Invalid current feature execution")
     scope = {"workflow_project_id": project_id, "workflow_id": workflow_id, "workflow_run_id": run_id}
     context = {**scope, "node_id": node, "node_attempt": attempt, "rework": rework, "feedback": feedback,
-               "operation": "feature-" + ("delivery" if node == "deliver" else node)}
-    lite = order[0] == "prepare"
-    delivery_node = "merge" if lite else order[-2]
-    direct = delivery_node == "merge"
-    if direct:
-        gate = next(n for n in wf["nodes"] if n["id"] == "accept")
-        if gate.get("taskPrompt") != DIRECT_MERGE_CONSENT:
-            raise ContextError("Frozen approval gate must request direct merge of the tested commit")
-        context["delivery_mode"] = "direct-merge"
-    if lite and node == "design":
+               "operation": "feature-" + node, "delivery_mode": "direct-merge"}
+    if node == "design":
         context["feedback"] = design_retry_feedback(run, feedback, telemetry_reader)
     if node == "implement" and rework:
         try:
             context["feedback"] = full_rejection_feedback(run, feedback, artifact_reader, telemetry_reader)
         except (ContextError, KeyError, OSError, TypeError, ValueError) as error:
             context.update(feedback="", feedback_error=str(error))
-    if node == order[0]:
+    if node == "prepare":
         requirement = run.get("input", "").strip()
         if not 0 < len(requirement) <= 20000 or "\0" in requirement:
             raise ContextError("Unsupported feature requirement")
@@ -325,12 +271,9 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
             claims.update(project_id=project_id, accept_attempt=prior["attempt"], test_job_id=test_job_id,
                           approval_artifact_id=meta["id"], approval_digest=meta["sha256"],
                           test_artifact_id=previous["id"], test_digest=previous["sha256"])
-            if checkout is not None:
-                claims["commit_sha"] = checkout["commit_sha"]
-            if direct:
-                if checkout is None:
-                    raise ContextError("Direct merge requires the approved checkpoint")
-                claims["delivery_mode"] = "direct-merge"
+            if checkout is None:
+                raise ContextError("Direct merge requires the approved checkpoint")
+            claims.update(commit_sha=checkout["commit_sha"], delivery_mode="direct-merge")
             continue
         try:
             record = json.loads(raw)
@@ -340,19 +283,13 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                     "parent_artifact_id": previous["id"] if previous else None}
         if not isinstance(record, dict) or any(k not in record or record[k] != v for k, v in expected.items()):
             raise ContextError("Feature evidence does not belong to the current execution chain")
-        if upstream == order[0]:
+        if upstream == "prepare":
             binding.update({k: record[k] for k in ASSIGNMENT})
             task_id = binding["task_id"]
-            clarification = record.get("clarification", {})
-            if not isinstance(clarification, dict) or not isinstance(task_id, str):
-                raise ContextError("Invalid task branch evidence")
-            if lite:
-                if not re.fullmatch(GIT_ID, record.get("prepared_commit") or ""):
-                    raise ContextError("Invalid prepared commit")
-                task_branch = record.get("task_branch")
-            else:
-                task_branch = clarification.get("git_branch", legacy_task_branch(task_id))
-            if not valid_task_branch(task_branch, task_id):
+            if not re.fullmatch(GIT_ID, record.get("prepared_commit") or ""):
+                raise ContextError("Invalid prepared commit")
+            task_branch = record.get("task_branch")
+            if not isinstance(task_id, str) or not valid_task_branch(task_branch, task_id):
                 raise ContextError("Invalid task branch evidence")
         if upstream == "design":
             binding["plan_digest"] = record["plan_digest"]
@@ -361,14 +298,13 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                 if not isinstance(reproduction, dict) or reproduction.get("method") not in ("test", "manual"):
                     raise ContextError("The current Bug plan has no reproduction method")
                 manual_retest = reproduction["method"] == "manual"
-            if lite:
-                documents = record.get("documents") or {}
-                if not re.fullmatch(GIT_ID, documents.get("commit_sha") or ""):
-                    raise ContextError("Missing committed planning documents")
-                for name in ("spec", "plan"):
-                    doc, _ = feature_artifact(run, "design", artifact_reader, name=name)
-                    if doc["sha256"] != documents.get(name, {}).get("sha256"):
-                        raise ContextError("Archived Markdown differs from the committed " + name)
+            documents = record.get("documents") or {}
+            if not re.fullmatch(GIT_ID, documents.get("commit_sha") or ""):
+                raise ContextError("Missing committed planning documents")
+            for name in ("spec", "plan"):
+                doc, _ = feature_artifact(run, "design", artifact_reader, name=name)
+                if doc["sha256"] != documents.get(name, {}).get("sha256"):
+                    raise ContextError("Archived Markdown differs from the committed " + name)
         if upstream == "implement":
             if record.get("implementation_attempt") != rework:
                 raise ContextError("Stale implementation round")
@@ -393,14 +329,10 @@ def feature_context(run, run_id, project_id, artifact_reader, approval_key, now,
                 raise ContextError("Missing current passing review")
             if record.get("verification") != checked or record.get("test_report") != test_report:
                 raise ContextError("Review does not match the tested candidate")
-        if upstream == delivery_node and record.get("approval_artifact_id") != claims["approval_artifact_id"]:
-            raise ContextError("Delivery receipt references a different approval")
         previous = meta
     context["upstream"] = previous
-    if node == delivery_node:
+    if node == "merge":
         context["approval"] = sign_approval(claims, approval_key, now)
-    elif node == "deliver" and direct:
-        context["approved_claims"] = claims
     return context
 
 
@@ -469,8 +401,7 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
             or job.get("status") != "failed" or job.get("failure_kind") != failure or not isinstance(verdict, dict)):
         return
     task = worker_call("/api/v1/tasks/" + task_id + "?include_rework=true")
-    if (task.get("rework_job_id") != job_id
-            or order[0] == "prepare" and task.get("workflow_id") != workflow_id):
+    if task.get("rework_job_id") != job_id or task.get("workflow_id") != workflow_id:
         return
     if verdict.get("verdict") != "request_changes":
         return
@@ -491,11 +422,10 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
             or compiled.get("node_attempt") != target["attempt"]
             or any(task.get(key) != value or compiled.get(key) != value for key, value in binding.items())):
         return
-    if order[0] == "prepare":
-        verified = compiled.get("verification") or {}
-        if (task.get("review_result") != verdict or verified != task.get("verification") or not verified.get("checkout")
-                or verdict.get("checkout") != verified["checkout"]):
-            return
+    verified = compiled.get("verification") or {}
+    if (task.get("review_result") != verdict or verified != task.get("verification") or not verified.get("checkout")
+            or verdict.get("checkout") != verified["checkout"]):
+        return
     platform_call(path + "/reject", {"nodeId": stage, "targetId": target_id, "reason": reason,
                                      "expected": {"status": "failed", "attempt": check_run["attempt"],
                                                   "reworkCount": check_run.get("reworkCount", 0)}})
@@ -609,20 +539,17 @@ def publish_workspace_contexts(workspace_root, context_secret, platform_call, pr
             run = platform_call("/api/runs/" + run_id)
             if (run.get("executionContext", {}).get("workspaceRunId") or run_id) != workspace_owner:
                 continue
-            if any(node in run.get("nodes", {}) for node in ("clarify", "prepare")):
-                if not approval_key:
-                    continue
-                def artifact_reader(identifier):
-                    return platform_call("/api/runs/" + run_id + "/artifacts/" + identifier)
-                record = feature_context(run, run_id, project_id, artifact_reader, approval_key, issued,
-                                         telemetry_reader=platform_call)
-                operation = record["operation"]
-            else:
-                operation = "plan" if run.get("nodes", {}).get("worker-plan", {}).get("status") == "running" else "approve"
-                record = run_context(run, run_id, operation, project_id)
+            if not approval_key:
+                continue
+
+            def artifact_reader(identifier):
+                return platform_call("/api/runs/" + run_id + "/artifacts/" + identifier)
+
+            record = feature_context(run, run_id, project_id, artifact_reader, approval_key, issued,
+                                     telemetry_reader=platform_call)
         except (ContextError, AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError):
             continue
-        records[sandbox] = (issued, {"operation": operation, **record})
+        records[sandbox] = (issued, record)
         now = time.time()
         for expired, (observed, _) in tuple(records.items()):
             if not observed <= now <= observed + CONTEXT_TTL_SECONDS:

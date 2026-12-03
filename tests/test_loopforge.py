@@ -129,25 +129,25 @@ class ScriptTests(unittest.TestCase):
 
         key = "test-signing-key" * 3
         sandbox = "012345abcdef"
-        stage = {"operation": "plan", "workflow_run_id": "run-123"}
+        stage = {"operation": "feature-prepare", "workflow_run_id": "run-123"}
         payload = {"issued_at": 101.5, "expires_at": 111.5, "sandboxes": {sandbox: stage}}
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         signature = hmac.new(key.encode(), canonical, hashlib.sha256).hexdigest()
         with test_directory() as root, patch.object(worker_client.time, "time", return_value=103):
             file = root / ".unity-worker-context.json"
             worker_client.save_json(file, {"payload": payload, "signature": signature})
-            self.assertEqual(worker_client.read_planning_context(file, "plan", key, sandbox, 101), stage)
-            for operation, secret, container, start in (("approve", key, sandbox, 101), ("plan", key, sandbox, 102),
-                                                         ("plan", "another-secret", sandbox, 101)):
+            self.assertEqual(worker_client.read_planning_context(file, "feature-prepare", key, sandbox, 101), stage)
+            for operation, secret, container, start in (("feature-design", key, sandbox, 101), ("feature-prepare", key, sandbox, 102),
+                                                         ("feature-prepare", "another-secret", sandbox, 101)):
                 with self.assertRaises(worker_client.ClientError):
                     worker_client.read_planning_context(file, operation, secret, container, start)
             with self.assertRaises(KeyError):
-                worker_client.read_planning_context(file, "plan", key, "012345accdef", 101)
+                worker_client.read_planning_context(file, "feature-prepare", key, "012345accdef", 101)
         with test_directory() as root, patch.object(worker_client.time, "time", return_value=113):
             file = root / ".unity-worker-context.json"
             worker_client.save_json(file, {"payload": payload, "signature": signature})
             with self.assertRaises(worker_client.ClientError):
-                worker_client.read_planning_context(file, "plan", key, sandbox, 101)
+                worker_client.read_planning_context(file, "feature-prepare", key, sandbox, 101)
 
     def test_planning_artifact_binds_persistent_worker_assignment_and_digest(self):
         from integrations.loopforge.worker_client import ClientError, planning_artifact, check_planning_assignment
@@ -167,52 +167,6 @@ class ScriptTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ClientError):
                 check_planning_assignment(task, {**plan, key: "wrong"})
 
-    def test_accept_planning_requires_the_exact_approved_artifact(self):
-        import hashlib
-        from types import SimpleNamespace
-        from unittest.mock import patch, Mock
-        from support import test_directory
-        from integrations.loopforge import worker_client
-
-        task_id = str(uuid4())
-        task = {"task_id": task_id, "pool_id": "arbitrary-pool", "slot_id": "available-sandbox",
-                "workflow_run_id": "run-890", "base_commit": "a" * 40,
-                "planning": {"plan_digest": "b" * 64, "plan": "Use repository evidence",
-                             "requirement_summary": "Plan a task", "acceptance_criteria": ["Done"],
-                             "test_selection": {"playmode": []}, "source_evidence": [], "baseline": []}}
-        plan = worker_client.planning_artifact(task)
-        with test_directory() as root:
-            args = SimpleNamespace(input=root / "plan.json", output=root / "accepted.json")
-            worker_client.save_json(args.input, plan)
-            approved = {"workflow_run_id": "run-890", "plan_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest()}
-            with patch.object(worker_client, "planning_context", return_value=approved):
-                client = Mock()
-                client.request.side_effect = [task, {"status": "succeeded"}]
-                self.assertEqual(worker_client.accept_planning(client, args), 0)
-                self.assertEqual(worker_client.read_json(args.output), plan)
-                call = client.request.call_args.args
-                self.assertEqual(call[0], f"/api/v1/tasks/{task_id}/accept-plan")
-                self.assertEqual(call[1]["slot_id"], task["slot_id"])
-                self.assertEqual(call[1]["base_commit"], task["base_commit"])
-                self.assertEqual(call[1]["plan_digest"], "b" * 64)
-                client.reset_mock()
-                worker_client.save_json(args.input, {**plan, "plan": "Replaced after approval"})
-                with self.assertRaises(worker_client.ClientError):
-                    worker_client.accept_planning(client, args)
-                client.request.assert_not_called()
-
-    def test_handoff_selects_the_artifact_for_the_approved_plan(self):
-        from unittest.mock import patch
-        from support import test_directory
-        from integrations.loopforge.worker_client import input_json, save_json
-
-        with test_directory() as root, patch.object(Path, "cwd", return_value=root):
-            first = {"plan_request_id": "plan-1", "task_id": "task-1", "stage_result": {"revision": "r1"}}
-            other = {"plan_request_id": "plan-2", "task_id": "task-2", "stage_result": {"revision": "r2"}}
-            save_json(root / "first.json", first)
-            save_json(root / "other.json", other)
-            self.assertEqual(input_json("*.json", plan_request_id="plan-1"), first)
-
     def test_request_ids_are_stable_with_explicit_retry(self):
         from integrations.loopforge.worker_client import operation_id
 
@@ -221,23 +175,23 @@ class ScriptTests(unittest.TestCase):
         self.assertNotEqual(operation_id(task, "run", 0), operation_id(task, "run", 1))
         self.assertNotEqual(operation_id(task, "run", 0), operation_id(task, "release", 0))
 
-    def test_delivery_requires_the_same_approved_revision(self):
-        from integrations.loopforge.worker_client import ClientError, check_delivery
-
-        task = {"status": "awaiting_approval", "current_stage": "reviewed", "revision": "r1", "approved_revision": None}
-        for approved, reference in ((None, "r1"), ("r1", "r2")):
-            task["approved_revision"] = approved
-            with self.subTest(approved=approved, reference=reference), self.assertRaises(ClientError):
-                check_delivery(task, {"stage_result": {"revision": reference}})
-        task["approved_revision"] = "r1"
-        check_delivery(task, {"stage_result": {"revision": "r1"}})
-
-    def test_rendered_inline_script_starts_without_file_globals(self):
+    def test_retired_commands_cannot_render_sop_nodes(self):
         script = Path("integrations/loopforge/worker_client.py").resolve()
-        environment = {**os.environ, "PYTHONIOENCODING": "cp936"}
-        rendered = subprocess.check_output([sys.executable, str(script), "render", "develop", "--help"], env=environment)
-        result = subprocess.run([sys.executable, "-"], input=rendered, capture_output=True, check=True)
-        self.assertIn(b"--input", result.stdout)
+        command = [sys.executable, str(script)]
+        for action in ("plan", "develop", "feature-clarify", "feature-mr", "feature-delivery", "health", "unknown"):
+            with self.subTest(action=action):
+                result = subprocess.run([*command, "render", action], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                if action != "health":
+                    result = subprocess.run([*command, action], capture_output=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(b"invalid choice", result.stderr)
+        for action in ("feature-prepare", "feature-design", "feature-implement", "feature-review", "feature-merge"):
+            with self.subTest(action=action):
+                rendered = subprocess.check_output([*command, "render", action, "--pool", "garden", "--follow"])
+                self.assertTrue(rendered.startswith(f"SOP_ARGS = [{action!r}, '--pool', 'garden', '--follow']\n".encode()))
+                compile(rendered, f"<{action}>", "exec")
 
     def test_export_uses_references_and_not_raw_artifacts(self):
         from integrations.loopforge.worker_client import handoff
@@ -359,73 +313,117 @@ class ScriptTests(unittest.TestCase):
             self.assertNotIsInstance(caught.exception, worker_client.Interrupted)
             self.assertEqual(clock[0], 8)
 
-    def test_delivery_rejects_mismatched_pool_or_slot(self):
-        from integrations.loopforge.worker_client import ClientError, check_delivery
-
-        task = {"pool_id": "game", "slot_id": "worker-02", "revision": "r1", "approved_revision": "r1"}
-        for other in ({"pool_id": "tools"}, {"slot_id": "worker-01"}):
-            with self.subTest(other=other), self.assertRaises(ClientError):
-                check_delivery(task, {**other, "stage_result": {"revision": "r1"}})
-        check_delivery(task, {"stage_result": {"revision": "r1"}})
-
-    def run_existing_plan(self, status, failure_kind=None):
-        import json
+    def test_status_reads_a_historical_worker_handoff(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
         from types import SimpleNamespace
         from unittest.mock import patch
         from support import test_directory
         from integrations.loopforge import worker_client
 
-        with test_directory() as root:
-            task_id = str(uuid4())
-            job_id = str(uuid4())
-            plan_path = root / "plan.json"
-            request_id = str(uuid4())
-            plan_path.write_text(json.dumps({"request_id": request_id, "requirement": "r", "plan": "p",
-                                            "acceptance_criteria": ["x"], "pool_id": "untrusted"}), encoding="utf-8")
-            stage = "reviewed" if status == "succeeded" else "created"
-            task = {"task_id": task_id, "job_id": job_id, "current_stage": stage,
-                    "pool_id": "game", "slot_id": "worker-02", "base_commit": "aa", "artifacts": []}
-            job = {"job_id": job_id, "action": "run", "status": status, "failure_kind": failure_kind}
-            received = []
+        task_id, job_id = str(uuid4()), str(uuid4())
+        task_path = f"/api/v1/tasks/{task_id}"
+        task = {"task_id": task_id, "job_id": job_id, "status": "completed", "current_stage": "delivered",
+                "pool_id": "game", "slot_id": "worker-02", "base_commit": "a" * 40,
+                "delivery": {"mr_status": "created"}, "lease": False}
 
-            def request(path, payload=None):
-                received.append((path, payload))
-                if path == "/api/v1/tasks":
-                    return {"task_id": task_id}
-                if path in (f"/api/v1/tasks/{task_id}/run",):
-                    self.fail("Existing worker job was submitted again")
-                return job if "/jobs/" in path else task
+        def request(path):
+            self.assertEqual(path, task_path)
+            return task
 
+        with (test_directory() as root, redirect_stdout(StringIO()),
+              patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request))):
+            worker_client.save_json(root / "history.json", {"task_id": task_id, "plan_request_id": str(uuid4())})
             output = root / "task.json"
-            with patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request)):
-                code = worker_client.main(["develop", "--input", str(plan_path), "--output", str(output),
-                                           "--pool", "game", "--queue-wait-seconds", "5400"])
-            artifact = json.loads(output.read_bytes())
-            return code, received, artifact, task_id, job_id
-
-    def test_reconnects_to_preupgrade_job_without_posting_again(self):
-        code, calls, artifact, task_id, job_id = self.run_existing_plan("succeeded")
+            code = worker_client.main(["status", "--from-artifact", str(root / "history.json"), "--output", str(output)])
+            receipt = worker_client.read_json(output)
         self.assertEqual(code, 0)
-        self.assertEqual(calls[0][1]["pool_id"], "game")
-        self.assertEqual((artifact["task_id"], artifact["job_id"]), (task_id, job_id))
-        self.assertEqual((artifact["slot_id"], artifact["base_commit"]), ("worker-02", "aa"))
+        self.assertEqual((receipt["task_id"], receipt["job_id"], receipt["slot_id"]), (task_id, job_id, "worker-02"))
+        self.assertEqual(receipt["stage_result"]["delivery"], {"mr_status": "created"})
 
-    def test_queue_timeout_requires_new_attempt(self):
-        code, _calls, artifact, _task_id, job_id = self.run_existing_plan("failed", "queue_timeout")
-        self.assertEqual(code, 1)
-        self.assertEqual(artifact["job_id"], job_id)
+    def test_operator_release_rejoins_the_existing_job_for_the_same_slot(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from support import test_directory
+        from integrations.loopforge import worker_client
+
+        task_id, job_id = str(uuid4()), str(uuid4())
+        task_path = f"/api/v1/tasks/{task_id}"
+        task = {"task_id": task_id, "job_id": job_id, "status": "completed", "current_stage": "delivered",
+                "pool_id": "game", "slot_id": "worker-02", "lease": False}
+        job = {"job_id": job_id, "action": "release", "status": "succeeded"}
+
+        def request(path):
+            return {task_path: task, f"/api/v1/jobs/{job_id}": job}[path]
+
+        with (test_directory() as root, redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+              patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request))):
+            artifact, output = root / "handoff.json", root / "task.json"
+            args = ["release", "--from-artifact", str(artifact), "--output", str(output)]
+            for other in ({"pool_id": "tools"}, {"slot_id": "worker-01"}):
+                with self.subTest(other=other):
+                    worker_client.save_json(artifact, {**task, **other})
+                    self.assertEqual(worker_client.main(args), 1)
+                    self.assertFalse(output.exists())
+            worker_client.save_json(artifact, task)
+            self.assertEqual(worker_client.main(args), 0)
+            receipt = worker_client.read_json(output)
+        self.assertEqual(receipt["job_id"], job_id)
+        self.assertIs(receipt["stage_result"]["lease"], False)
+
+    def test_operator_recovery_uses_the_operator_token_and_confirmation(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from support import test_directory
+        from integrations.loopforge import worker_client
+
+        task_id, job_id = str(uuid4()), str(uuid4())
+        task_path = f"/api/v1/tasks/{task_id}"
+        task = {"task_id": task_id, "job_id": job_id, "status": "recovery_required", "current_stage": "merge",
+                "pool_id": "game", "slot_id": "worker-02", "lease": True}
+        job = {"job_id": job_id, "action": "recover", "status": "succeeded"}
+        sent = []
+
+        def request(path, payload=None):
+            if payload is not None:
+                self.assertEqual(path, task_path + "/recover")
+                sent.append(payload)
+                task.update(status="failed", failure_kind="recovered")
+                return job
+            return {task_path: task, f"/api/v1/jobs/{job_id}": job}[path]
+
+        environment = {"UNITY_WORKER_URL": "https://worker.example.invalid",
+                       "UNITY_WORKER_TOKEN": "sample-worker", "UNITY_WORKER_APPROVAL_TOKEN": "sample-operator"}
+        with (test_directory() as root, redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+              patch.dict(os.environ, environment, clear=True),
+              patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request)) as client):
+            output = root / "task.json"
+            args = ["recover", "--task-id", task_id, "--output", str(output)]
+            self.assertEqual(worker_client.main(args + ["--note", "Editor exit verified"]), 1)
+            self.assertEqual(sent, [])
+            self.assertEqual(worker_client.main(args + ["--confirm-stopped", "--note", "Editor exit verified"]), 0)
+            client.assert_called_with(environment["UNITY_WORKER_URL"], "sample-operator")
+            receipt = worker_client.read_json(output)
+        self.assertEqual(sent, [{"request_id": worker_client.operation_id(task_id, "recover", 0),
+                                 "confirmed_stopped": True, "note": "Editor exit verified"}])
+        self.assertEqual(receipt["stage_result"]["failure_kind"], "recovered")
+
 
 class FeatureScriptTests(unittest.TestCase):
     def test_direct_merge_receipt_is_required_before_release(self):
-        self.check_merge_and_release(lite=False)
+        self.check_merge_and_release(manual=False)
 
     def test_lite_merge_reconnects_after_release_with_separate_receipts(self):
-        self.check_merge_and_release(lite=True)
+        self.check_merge_and_release(manual=True)
 
     def test_bug_lite_script_uses_lite_resume_and_profile(self):
-        self.check_merge_and_release(lite=True, bug=True)
+        self.check_merge_and_release(manual=True, bug=True)
 
-    def check_merge_and_release(self, lite, *, bug=False):
+    def check_merge_and_release(self, *, manual, bug=False):
         import hashlib
         import json
         from contextlib import chdir, redirect_stderr
@@ -436,22 +434,23 @@ class FeatureScriptTests(unittest.TestCase):
         from integrations.loopforge import worker_client
 
         task_id, test_id, merge_id, release_id = (str(uuid4()) for _ in range(4))
-        scope = {"workflow_project_id": "garden", "workflow_run_id": "run-123", "workflow_id": "garden-feature"}
+        workflow_id = "garden-issue-fix-lite" if bug else "garden-feature-lite"
+        scope = {"workflow_project_id": "garden", "workflow_run_id": "run-123", "workflow_id": workflow_id}
         binding = {"task_id": task_id, "pool_id": "pool", "slot_id": "one", "base_commit": "a" * 40,
                    "implementation_attempt": 0, "plan_digest": "b" * 64, "revision": "c" * 40}
         checkout = {"branch": "ai/task-" + task_id.replace("-", ""), "commit_sha": "d" * 40}
         original = {"revision": binding["revision"], "checkout": checkout, "test_job_id": test_id, "implementation_attempt": 0}
         selected = {"assembly": "Game.Tests", "fixtures": ["Game.Trees"]}
         report = {"editmode": {"status": "passed", "revision": binding["revision"]}}
-        source = {**scope, **binding, "node_id": "test", "node_attempt": 1, "job_id": test_id,
+        source = {**scope, **binding, "node_id": "review", "node_attempt": 1, "job_id": test_id,
                   "verification": original, "test_report": report, "parent_artifact_id": "review-1"}
-        task = {**scope, **binding, "job_id": test_id, "workflow_mode": "staged-feature", "planning_profile": "feature",
-                "delivery_mode": "direct-merge", "publish_checkpoints": True, "lease": True, "current_stage": "tested",
+        task = {**scope, **binding, "job_id": test_id, "workflow_mode": "staged-feature",
+                "planning_profile": "issue-fix" if bug else "feature", "delivery_mode": "direct-merge", "publish_checkpoints": True, "lease": True, "current_stage": "tested",
                 "base_branch": "main", "task_branch": checkout["branch"], "approved_plan_digest": binding["plan_digest"],
                 "verification": original, "test_selection": {"editmode": [selected]}, "test_report": report,
                 "artifacts": [{"name": "candidate.json", "kind": "report"}]}
         ctx = {**scope, "node_id": "merge", "node_attempt": 1, "rework": 0, "delivery_mode": "direct-merge"}
-        claims = {"project_id": "garden", "workflow_run_id": "run-123", "workflow_id": "garden-feature", **binding,
+        claims = {"project_id": "garden", "workflow_run_id": "run-123", "workflow_id": workflow_id, **binding,
                   "test_job_id": test_id, "accept_attempt": 1, "approval_artifact_id": "accept-1",
                   "approval_digest": "e" * 64, "test_artifact_id": "test-1", "delivery_mode": "direct-merge",
                   "commit_sha": checkout["commit_sha"]}
@@ -468,10 +467,7 @@ class FeatureScriptTests(unittest.TestCase):
                  "stage_result": {"step": "compile"}}
         release = {"task_id": task_id, "job_id": release_id, "action": "release", "status": "succeeded",
                    "stage_result": {"released": True}}
-        if lite:
-            for bound in (source, task, ctx, claims):
-                bound["workflow_id"] = "garden-issue-fix-lite" if bug else "garden-feature-lite"
-            task["planning_profile"] = "issue-fix" if bug else "feature"
+        if manual:
             task.update(test_selection={}, planning={"manual_validation": "Inspect the preview in the editor.", "test_selection": {}})
             receipt["verification"]["runs"] = []
         ids, posts = {}, []
@@ -497,7 +493,7 @@ class FeatureScriptTests(unittest.TestCase):
                 task.update(lease=False)
             ids[payload["request_id"]] = job
             task.update(job_id=job["job_id"])
-            if lite and action == "release":
+            if manual and action == "release":
                 raise worker_client.ClientError("Lost release response")
             return job
 
@@ -510,7 +506,7 @@ class FeatureScriptTests(unittest.TestCase):
                 raw = json.dumps(record).encode()
                 (inputs / (name + ".json")).write_bytes(raw)
                 return {"name": name, "id": identifier, "sha256": hashlib.sha256(raw).hexdigest()}
-            ctx["upstream"] = mount("unity-verification", "test-1", source)
+            ctx["upstream"] = mount("unity-review", "test-1", source)
             claims["test_digest"] = ctx["upstream"]["sha256"]
             ctx["approval"] = {"claims": claims}
             merge_args = ["feature-merge", "--pool", "pool"]
@@ -531,7 +527,7 @@ class FeatureScriptTests(unittest.TestCase):
                         "source_sha": receipt["source_sha"], "base_sha": receipt["base_sha"],
                         "target_sha": receipt["target_sha"], "task_branch": checkout["branch"], "target_branch": "main",
                         "verification": receipt["verification"], "conflict_paths": ["Assets/Tree.cs"]})
-            if lite:
+            if manual:
                 with patch.dict(task["planning"], manual_validation=""):
                     self.assertEqual(worker_client.main(merge_args), 1)
                 with patch.dict(task["planning"], test_selection={"editmode": [selected]}):
@@ -549,6 +545,8 @@ class FeatureScriptTests(unittest.TestCase):
                 self.assertTrue(waiter.call_args.kwargs["detach_on_timeout"])
                 return
             for where, change in [(merge, {"action": "pr"}), (merge, {"stage_result": {}}),
+                                  (claims, {"test_digest": "8" * 64}), (claims, {"commit_sha": "9" * 40}),
+                                  (claims, {"pool_id": "foreign"}), (claims, {"slot_id": "foreign"}),
                                   (receipt, {"target_branch": "foreign"}), (receipt, {"source_sha": "9" * 40}),
                                   (receipt, {"base_sha": "a" * 40}), (receipt, {"target_sha": "e" * 40}),
                                   (receipt, {"verification": {"mode": "reused", **original}}),
@@ -573,20 +571,9 @@ class FeatureScriptTests(unittest.TestCase):
             record = json.loads(Path("unity-delivery.json").read_bytes())
             self.assertEqual(record["delivery"], receipt)
             self.assertEqual(record["test_report"], report)
-            ctx.update(node_id="deliver", upstream=mount("unity-delivery", "merge-1", record),
-                       approved_claims=dict(claims))
-            ctx.pop("approval")
-            deliver_args = ["feature-delivery", "--pool", "pool"]
-            for where, change in [(merge, {"status": "failed"}), (merge, {"stage_result": {}}),
-                                  (ctx["approved_claims"], {"test_digest": "3" * 64}),
-                                  (task, {"delivery": {**receipt, "target_sha": "8" * 40}})]:
-                with self.subTest(change=change), patch.dict(where, change):
-                    self.assertEqual(worker_client.main(deliver_args), 1)
-                    self.assertEqual(posts, ["workflow-deliver"])
-            for _ in range(2):
-                self.assertEqual(worker_client.main(deliver_args), 0)
+            self.assertEqual((record["merge_job_id"], record["release_job_id"]), (merge_id, release_id))
             self.assertEqual(posts, ["workflow-deliver", "release"])
-            self.assertIn(receipt["target_sha"], Path("delivery.md").read_text(encoding="utf-8"))
+            self.assertIn(receipt["target_sha"], Path("merge-report.md").read_text(encoding="utf-8"))
 
     def test_lite_design_failure_prints_critical_questions_and_current_run_retry(self):
         from contextlib import chdir, redirect_stderr
@@ -637,7 +624,8 @@ class FeatureScriptTests(unittest.TestCase):
         from integrations.loopforge import feature_client, worker_client
 
         task_id, review_id, compile_id = (str(uuid4()) for _ in range(3))
-        context = {"workflow_project_id": "garden", "workflow_id": "garden-feature",
+        context = {"workflow_project_id": "garden", "workflow_id": "garden-feature-lite",
+                   "delivery_mode": "direct-merge",
                    "workflow_run_id": "run-123", "node_id": "review", "node_attempt": 2, "rework": 0,
                    "upstream": {"id": "compile-artifact"}}
         revision = "b" * 40
@@ -648,7 +636,7 @@ class FeatureScriptTests(unittest.TestCase):
                     "verification": {"revision": revision, "test_job_id": compile_id, "implementation_attempt": 0},
                     "test_report": {"editmode": {"status": "passed"}}, "tdd_red": {"runs": ["red.xml"]}}
         task = {**evidence, "workflow_mode": "staged-feature", "planning_profile": "feature",
-                "status": "failed", "current_stage": "review", "job_id": review_id,
+                "delivery_mode": "direct-merge", "publish_checkpoints": True, "status": "failed", "current_stage": "review", "job_id": review_id,
                 "failure_kind": "review_changes", "approved_plan_digest": evidence["plan_digest"], "artifacts": []}
         job = {"task_id": task_id, "job_id": review_id, "action": "review", "status": "failed",
                "failure_kind": "review_changes", "error_message": "Review did not pass",
@@ -677,180 +665,19 @@ class FeatureScriptTests(unittest.TestCase):
             self.assertEqual(result["stage_result"], job["stage_result"])
             self.assertFalse(Path("unity-review.json").exists())
 
-    def test_feature_node_reconnect_uses_existing_job(self):
-        import json
-        from contextlib import chdir
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        from support import test_directory
-        from integrations.loopforge import worker_client
-
-        task_id, test_id = str(uuid4()), str(uuid4())
-        base = {"workflow_project_id": "garden", "workflow_run_id": "run-123", "workflow_id": "garden-feature",
-                "task_id": task_id, "slot_id": "one", "pool_id": "pool", "base_commit": "a" * 40,
-                "plan_digest": "c" * 64, "revision": "b" * 40, "implementation_attempt": 0}
-        verification = {"revision": base["revision"], "test_job_id": test_id, "implementation_attempt": 0}
-        report = {"editmode": {"status": "passed", "runs": [{"passed": 8}]},
-                  "playmode": {"status": "not_run", "reason": "No approved scope for this mode"}}
-        task = {**base, "workflow_mode": "staged-feature", "planning_profile": "feature", "status": "awaiting_approval",
-                "current_stage": "tested", "approved_plan_digest": base["plan_digest"], "lease": True,
-                "verification": verification, "test_report": report, "artifacts": [], "job_id": test_id}
-        claims = {"project_id": "garden", **{k: base[k] for k in base if k != "workflow_project_id"},
-                  "test_job_id": test_id, "accept_attempt": 1, "approval_artifact_id": "accept-1",
-                  "approval_digest": "a" * 64, "test_artifact_id": "test-1"}
-        requests, jobs, side_effects = {}, {}, []
-        recovered = {}
-        deny_new_operation = [False]
-        finishing = []
-        finishing_task = {}
-        receipt = {"pushed": True, "mr_status": "failed", "commit_sha": "f" * 40, "task_branch": "task-1",
-                   "base_branch": "main", "remote": "origin"}
-        def request(path, payload=None):
-            if payload is None:
-                if "/operations/" in path:
-                    admitted = requests.get(path.rsplit("/", 1)[-1])
-                    return {"job": jobs.get(admitted), "recovered_by": recovered.get(admitted)}
-                if "/jobs/" in path:
-                    result = jobs[path.rsplit("/", 1)[-1]]
-                    if finishing and result["job_id"] == finishing[-1]:
-                        finishing.pop()
-                        task.update(finishing_task)
-                        finishing_task.clear()
-                        return {**result, "status": "running"}
-                    return result
-                return dict(task)
-            path, _, check = path.partition("?after_job=")
-            action = path.rsplit("/", 1)[-1]
-            if action != "planning-tasks":
-                self.assertEqual(check, task["job_id"])
-            if payload["request_id"] in requests:
-                return jobs[requests[payload["request_id"]]]
-            self.assertFalse(deny_new_operation[0], "A completed operation was admitted again after reconnect")
-            if action == "workflow-deliver":
-                self.assertEqual(set(payload), {"request_id", "approval"})
-                self.assertEqual(payload["approval"]["claims"], claims)
-                action = "pr" if task.get("delivery", {}).get("pushed") else "commit"
-            else:
-                self.assertEqual(action, "release")
-            side_effects.append(action)
-            job_id = str(uuid4())
-            if action == "commit":
-                task.update(delivery=dict(receipt), status="failed", current_stage="commit", failure_kind="pr_failed",
-                            pushed=True, approved_revision=base["revision"], approval={"claims": claims})
-            if action == "pr":
-                receipt.update(mr_status="created", pull_request={"url": "https://example.invalid/mr/3"})
-                task.update(delivery=dict(receipt), status="completed", current_stage="delivered", failure_kind=None)
-            if action == "release":
-                task.update(lease=False, released_at="2026-11-26", status="completed", failure_kind=None)
-            task["job_id"] = job_id
-            jobs[job_id] = {"task_id": task_id, "job_id": job_id, "action": action,
-                            "status": "failed" if action == "commit" else "succeeded",
-                            "failure_kind": "pr_failed" if action == "commit" else None,
-                            "stage_result": {"released": True} if action == "release" else dict(receipt)}
-            requests[payload["request_id"]] = job_id
-            return jobs[job_id]
-
-        with test_directory() as root, chdir(root):
-            import hashlib
-            mounted = Path(".agentflow/inputs/test")
-            mounted.mkdir(parents=True)
-            src = mounted / "unity-verification.json"
-            record = {**base, "node_id": "test", "node_attempt": 1, "job_id": test_id, "verification": verification,
-                      "test_report": report, "parent_artifact_id": "review-1"}
-            src.write_text(json.dumps(record))
-            claims["test_digest"] = hashlib.sha256(src.read_bytes()).hexdigest()
-            ctx = {**{k: base[k] for k in ("workflow_project_id", "workflow_id", "workflow_run_id")},
-                   "node_id": "mr", "node_attempt": 1, "rework": 0, "feedback": "",
-                   "upstream": {"id": "test-1", "name": "unity-verification", "sha256": claims["test_digest"]},
-                   "approval": {"claims": claims, "issued_at": 1000, "signature": "s" * 64}}
-            with (patch.object(worker_client, "planning_context", return_value=ctx),
-                  patch.object(worker_client, "Client", return_value=SimpleNamespace(request=request)),
-                  patch.object(worker_client.time, "sleep")):
-                args = ["feature-mr", "--pool", "pool"]
-                self.assertEqual(worker_client.main(args), 1)
-                self.assertEqual(worker_client.main(args), 1)
-                interrupted_job = task["job_id"]
-                jobs[interrupted_job].update(status="recovery_required", failure_kind="recovery_required")
-                task.update(status="recovery_required", failure_kind="recovery_required")
-                ctx["node_attempt"] = 2
-                self.assertEqual(worker_client.main(args), 1)
-                self.assertEqual(side_effects, ["commit"])
-                recovery = str(uuid4())
-                recovered[interrupted_job] = recovery
-                jobs[recovery] = {"job_id": recovery, "task_id": task_id, "action": "recover", "status": "succeeded",
-                                  "stage_result": {"recovered": True}}
-                task.update(job_id=recovery, status="failed", failure_kind="recovered")
-                ctx["node_attempt"] = 3
-                self.assertEqual(worker_client.main(args), 0)
-                self.assertEqual(worker_client.main(args), 0)
-                for checkpoint in Path(".").glob(".unity-feature-*.json"):
-                    checkpoint.unlink()
-                deny_new_operation[0] = True
-                finishing.append(task["job_id"])
-                finishing_task.update(status="completed", current_stage="delivered")
-                task.update(status="failed", current_stage="commit")
-                ctx["node_attempt"] = 4
-                self.assertEqual(worker_client.main(args), 0)
-                deny_new_operation[0] = False
-                self.assertEqual(side_effects, ["commit", "pr"])
-                src = Path("unity-delivery.json")
-                final = json.loads(src.read_bytes())
-                self.assertEqual(final["delivery"]["commit_sha"], "f" * 40)
-                (mounted / src.name).write_bytes(src.read_bytes())
-                ctx.update(node_id="deliver", node_attempt=1, upstream={"id": "mr-2", "name": "unity-delivery",
-                           "sha256": hashlib.sha256(src.read_bytes()).hexdigest()})
-                ctx.pop("approval")
-                for _ in range(2):
-                    self.assertEqual(worker_client.main(["feature-delivery", "--pool", "pool"]), 0)
-                for checkpoint in Path(".").glob(".unity-feature-*.json"):
-                    checkpoint.unlink()
-                deny_new_operation[0] = True
-                finishing.append(task["job_id"])
-                finishing_task.update(lease=False)
-                task["lease"] = True
-                ctx["node_attempt"] = 2
-                self.assertEqual(worker_client.main(["feature-delivery", "--pool", "pool"]), 0)
-                self.assertEqual(side_effects, ["commit", "pr", "release"])
-                release = task["job_id"]
-                jobs[release].update(status="recovery_required", failure_kind="recovery_required", stage_result={})
-                task.update(lease=True, status="recovery_required", failure_kind="recovery_required")
-                ctx["node_attempt"] = 3
-                self.assertEqual(worker_client.main(["feature-delivery", "--pool", "pool"]), 1)
-                recovery = str(uuid4())
-                recovered[release] = recovery
-                jobs[recovery] = {"job_id": recovery, "task_id": task_id, "action": "recover", "status": "succeeded",
-                                  "stage_result": {"recovered": True}}
-                task.update(job_id=recovery, status="failed", failure_kind="recovered")
-                ctx["upstream"]["id"] = "foreign-mr"
-                self.assertEqual(worker_client.main(["feature-delivery", "--pool", "pool"]), 1)
-                ctx["upstream"]["id"] = "mr-2"
-                deny_new_operation[0] = False
-                self.assertEqual(worker_client.main(["feature-delivery", "--pool", "pool"]), 0)
-                self.assertEqual(side_effects, ["commit", "pr", "release", "release"])
-                self.assertFalse(task["lease"])
-                self.assertEqual(task["status"], "completed")
-                self.assertIn("8", Path("delivery.md").read_text(encoding="utf-8"))
-                self.assertIn("not_run", Path("delivery.md").read_text(encoding="utf-8"))
-
     def test_feature_rendered_client_starts_standalone(self):
         import tempfile
         script = Path("integrations/loopforge/worker_client.py").resolve()
-        rendered = subprocess.check_output([sys.executable, str(script), "render", "feature-review", "--help"])
+        environment = {**os.environ, "PYTHONIOENCODING": "cp936"}
+        rendered = subprocess.check_output([sys.executable, str(script), "render", "feature-review", "--help"],
+                                           env=environment)
         with tempfile.TemporaryDirectory() as other:
             result = subprocess.run([sys.executable, "-I", "-"], input=rendered, capture_output=True, cwd=other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"feature-review", result.stdout)
 
 
-    def test_feature_stages_verify_before_review_and_preserve_rework_receipts(self):
-        for direct in (False, True):
-            with self.subTest(direct=direct):
-                self.check_feature_stages(direct)
-
     def test_lite_prepares_archives_document_bytes_and_reworks_the_same_task(self):
-        self.check_feature_stages(True, lite=True)
-
-    def check_feature_stages(self, direct, lite=False):
         import hashlib
         import json
         from contextlib import chdir
@@ -861,27 +688,20 @@ class FeatureScriptTests(unittest.TestCase):
 
         task_id = str(uuid4())
         checkout = {"branch": "ai/task-" + task_id.replace("-", ""), "commit_sha": "e" * 40}
-        scope = {"goal": "Grow", "scope": "Garden", "acceptance_criteria": ["Trees grow"]}
-        planning = {"plan_digest": "a" * 64, "plan": "Use Garden.cs", "requirement_summary": "Grow",
-                    "acceptance_criteria": ["Trees grow"], "test_selection": {"editmode": ["Trees"]},
-                    "source_evidence": [], "baseline": []}
+        planning = {"plan_digest": "a" * 64, "requirement_summary": "Grow", "acceptance_criteria": ["Trees grow"],
+                    "source_evidence": [], "baseline": [], "plan": "# Plan\n步骤\n", "spec": "# Spec\r\n目标\r\n",
+                    "test_selection": {}, "manual_validation": "Inspect the garden in the Game view.",
+                    "manual_reason": "The garden composition requires a visual judgment."}
         task = {"task_id": task_id, "current_stage": "created", "status": "pending", "lease": False,
                 "implementation_attempt": 0, "artifacts": [], "revision": None, "approved_plan_digest": None}
-        ctx = {"workflow_run_id": "run-90", "workflow_project_id": "garden", "workflow_id": "garden-feature",
-               "node_id": "clarify", "node_attempt": 1, "rework": 0, "feedback": "", "requirement": "Grow"}
-        if direct:
-            ctx["delivery_mode"] = "direct-merge"
-        initial = "prepare" if lite else "clarify"
-        if lite:
-            ctx.update(workflow_id="garden-feature-lite", feedback="Clarified visual acceptance")
-            planning.update(plan="# Plan\n步骤\n", spec="# Spec\r\n目标\r\n", test_selection={},
-                            manual_validation="Inspect the garden in the Game view.",
-                            manual_reason="The garden composition requires a visual judgment.")
-            documents = {"commit_sha": "f" * 40}
-            for key, folder in (("plan", "plans"), ("spec", "specs")):
-                documents[key] = {"path": f"docs/superpowers/{folder}/{task_id}.md",
-                                  "sha256": hashlib.sha256(planning[key].encode()).hexdigest()}
-            planning["documents"] = documents
+        ctx = {"workflow_run_id": "run-90", "workflow_project_id": "garden", "workflow_id": "garden-feature-lite",
+               "node_id": "prepare", "node_attempt": 1, "rework": 0, "feedback": "Clarified visual acceptance",
+               "requirement": "Grow", "delivery_mode": "direct-merge"}
+        documents = {"commit_sha": "f" * 40}
+        for key, folder in (("plan", "plans"), ("spec", "specs")):
+            documents[key] = {"path": f"docs/superpowers/{folder}/{task_id}.md",
+                              "sha256": hashlib.sha256(planning[key].encode()).hexdigest()}
+        planning["documents"] = documents
         jobs, ids, operations, recovered = {}, {}, [], {}
         pre_admission_drop = [True]
         def request(path, payload=None):
@@ -913,21 +733,15 @@ class FeatureScriptTests(unittest.TestCase):
                                  {"workflow_mode": "staged-feature", "workflow_project_id": "garden",
                                   "workflow_run_id": "run-90", "planning_profile": "feature", "pool_id": "pool",
                                   "requirement": "Grow"})
-                self.assertEqual(payload.get("workflow_id"), "garden-feature-lite" if lite else None)
+                self.assertEqual(payload.get("workflow_id"), "garden-feature-lite")
                 self.assertIs(payload["publish_checkpoints"], True)
-                if direct:
-                    self.assertEqual(payload["delivery_mode"], "direct-merge")
-                else:
-                    self.assertNotIn("delivery_mode", payload)
+                self.assertEqual(payload["delivery_mode"], "direct-merge")
                 task.update(payload)
-            elif action == "prepare" and lite:
+            elif action == "prepare":
                 task.update(task_branch=checkout["branch"], prepared_commit="b"*40, baseline={"compile": "passed"},
                             slot_id="s1", lease=True, base_commit="a"*40, current_stage="prepared")
-            elif action == "clarify":
-                task.update(clarification=scope, slot_id="s1", lease=True, base_commit="a" * 40, current_stage="clarified")
             elif action == "plan":
-                if lite:
-                    self.assertEqual(payload["feedback"], "Clarified visual acceptance")
+                self.assertEqual(payload["feedback"], "Clarified visual acceptance")
                 task.update(planning=planning, current_stage="plan_ready", status="awaiting_plan_approval")
             elif action == "accept-plan":
                 job["status"] = "running"
@@ -936,11 +750,9 @@ class FeatureScriptTests(unittest.TestCase):
                 revision = ("b" if task["implementation_attempt"] == 0 else "c") * 40
                 task.update(current_stage="tested", revision=revision, status="testing",
                             compile_report={"revision": revision, "checkout": checkout},
-                            tdd_red={"runs": ["red.xml"]}, test_report={"editmode": {"status": "passed"}},
+                            test_report={"editmode": {"status": "passed"}},
                             verification={"revision": revision, "implementation_attempt": task["implementation_attempt"],
                                           "test_job_id": job["job_id"], "checkout": checkout})
-                if lite:
-                    task.pop("tdd_red", None)
             elif action == "review":
                 self.assertEqual(task["current_stage"], "tested")
                 task.update(current_stage="reviewed", status="awaiting_approval",
@@ -966,13 +778,12 @@ class FeatureScriptTests(unittest.TestCase):
             mounted = Path(".agentflow/inputs")
             mounted.mkdir(parents=True)
             upstream = {}
-            for node, output in ((initial, "baseline" if lite else "scope"), ("design", "planning"), ("implement", "implementation"),
+            for node, output in (("prepare", "baseline"), ("design", "planning"), ("implement", "implementation"),
                                  ("review", "review")):
                 ctx["node_id"] = node
                 if node == "design":
-                    if lite:
-                        with patch.dict(task, workflow_id="garden-feature"):
-                            self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
+                    with patch.dict(task, workflow_id="garden-feature"):
+                        self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
                     self.assertEqual(worker_client.main(["feature-design", "--pool", "pool"]), 1)
                 args = ["feature-" + node, "--pool", "pool"]
                 self.assertEqual(worker_client.main(args), 0)
@@ -983,7 +794,7 @@ class FeatureScriptTests(unittest.TestCase):
                 (mounted / source.name).write_bytes(source.read_bytes())
                 upstream[node] = {"id": "artifact-" + node, "name": source.stem,
                                   "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
-                if lite and node == "design":
+                if node == "design":
                     for key in ("spec", "plan"):
                         self.assertEqual(Path(key + ".md").read_bytes(), planning[key].encode())
                     self.assertEqual(json.loads(source.read_bytes())["documents"], documents)
@@ -993,10 +804,9 @@ class FeatureScriptTests(unittest.TestCase):
             self.assertEqual(json.loads(source.read_bytes())["verification"], task["verification"])
             test_report = Path("test-report.md").read_text(encoding="utf-8")
             self.assertIn(checkout["commit_sha"], test_report)
-            if lite:
-                self.assertIn(planning["manual_validation"], test_report)
-                self.assertIn(planning["manual_reason"], test_report)
-            self.assertEqual(operations, ["planning-tasks", initial, "plan", "accept-plan", "run", "review"])
+            self.assertIn(planning["manual_validation"], test_report)
+            self.assertIn(planning["manual_reason"], test_report)
+            self.assertEqual(operations, ["planning-tasks", "prepare", "plan", "accept-plan", "run", "review"])
 
             ctx.update(node_id="implement", node_attempt=3, rework=1, feedback="Use two trees", upstream=upstream["design"])
             self.assertEqual(worker_client.main(["feature-implement", "--pool", "pool"]), 1)

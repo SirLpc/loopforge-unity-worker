@@ -7,48 +7,24 @@ from unittest.mock import patch
 import json
 
 from integrations.loopforge.planning_context import (
-    ContextError, run_context, sandbox_identity, signed_context, write_context,
+    ContextError, DIRECT_MERGE_CONSENT, sandbox_identity, signed_context, write_context,
 )
 from integrations.loopforge.worker_client import read_planning_context
 
 PROJECT = "garden-worker"
 
 
+LITE_ORDER = ("prepare", "design", "implement", "review", "accept", "merge")
+
+
+def lite_workflow():
+    nodes = [{"id": n, "type": "script"} for n in LITE_ORDER]
+    nodes[4].update(type="approval", taskPrompt=DIRECT_MERGE_CONSENT, rejectTo="implement")
+    return {"id": PROJECT + "-feature-lite", "projectId": PROJECT, "nodes": nodes,
+            "edges": [{"source": a, "target": b, "when": "success"} for a, b in zip(LITE_ORDER, LITE_ORDER[1:])]}
+
+
 class PlanningContextTests(unittest.TestCase):
-    def run_state(self):
-        return {"id": "run-890", "workflowId": PROJECT + "-ui", "status": "running", "input": "Exact input\n",
-                "executionContext": {"projectId": PROJECT},
-                "workflowSnapshot": {"projectId": PROJECT, "nodes": [
-                    {"id": "worker-plan", "type": "script"}, {"id": "plan-approval", "type": "approval"},
-                    {"id": "handoff", "type": "script"},
-                ]}, "nodes": {"worker-plan": {"status": "running", "attempt": 2, "reworkCount": 1,
-                                             "feedback": "Use a stronger check"}}}
-
-    def test_context_contains_the_real_run_input_and_rework(self):
-        state = self.run_state()
-        result = run_context(state, "run-890", "plan", PROJECT)
-        self.assertEqual(result, {"workflow_run_id": "run-890", "planning_profile": "ui", "requirement": "Exact input",
-                                  "feedback": "Use a stronger check", "rework": 1, "attempt": 2})
-        for changes in ({"workflowId": PROJECT + "-product"}, {"pauseRequested": True}, {"cancelRequested": True},
-                        {"executionContext": {"projectId": "alternate-project"}}, {"id": "run-891"}):
-            with self.subTest(changes=changes), self.assertRaises(ContextError):
-                run_context({**state, **changes}, "run-890", "plan", PROJECT)
-
-    def test_handoff_requires_current_approval_and_plan_hash(self):
-        state = self.run_state()
-        state["nodes"]["worker-plan"]["status"] = "succeeded"
-        state["nodes"]["plan-approval"] = {"status": "succeeded", "attempt": 3}
-        state["nodes"]["handoff"] = {"status": "running"}
-        state["artifacts"] = [
-            {"nodeId": "worker-plan", "attempt": 1, "name": "unity-planning", "sha256": "a" * 64},
-            {"nodeId": "worker-plan", "attempt": 2, "name": "unity-planning", "sha256": "b" * 64},
-            {"nodeId": "plan-approval", "attempt": 2, "name": "decision"},
-        ]
-        with self.assertRaises(ContextError):
-            run_context(state, "run-890", "approve", PROJECT)
-        state["artifacts"].append({"nodeId": "plan-approval", "attempt": 3, "name": "decision"})
-        self.assertEqual(run_context(state, "run-890", "approve", PROJECT)["plan_sha256"], "b" * 64)
-
     def test_container_identity_requires_its_actual_project_runner_mount(self):
         hostname = "012345abcdef"
         workspace = Path("/operator/runner/workspaces")
@@ -72,13 +48,13 @@ class PlanningContextTests(unittest.TestCase):
             unrelated.write_text("unchanged", encoding="utf-8")
             target = workspace / ".unity-worker-context.json"
             target.symlink_to(unrelated)
-            record = signed_context("s" * 32, {"012345abcdef": {"operation": "plan"}}, 100)
+            record = signed_context("s" * 32, {"012345abcdef": {"operation": "feature-prepare"}}, 100)
             write_context(root, "run-890", record)
             self.assertFalse(target.is_symlink())
             self.assertEqual(json.loads(target.read_text()), record)
             with patch("integrations.loopforge.worker_client.time.time", return_value=101):
-                self.assertEqual(read_planning_context(target, "plan", "s" * 32, "012345abcdef", 100)["operation"],
-                                 "plan")
+                self.assertEqual(read_planning_context(target, "feature-prepare", "s" * 32, "012345abcdef", 100)["operation"],
+                                 "feature-prepare")
             self.assertEqual(unrelated.read_text(), "unchanged")
             workspace = root / "runs" / "run-891" / "workspace"
             workspace.parent.mkdir()
@@ -100,9 +76,12 @@ class PlanningContextTests(unittest.TestCase):
         def read(path):
             clock[0] += read_delay
             run_id = path.rsplit("/", 1)[1]
-            state = self.run_state()
-            state.update(id=run_id, executionContext={"projectId": PROJECT, "workspaceRunId": owners[run_id]})
-            return state
+            workflow = lite_workflow()
+            nodes = {node: {"status": "pending", "attempt": 1} for node in LITE_ORDER}
+            nodes["prepare"]["status"] = "running"
+            return {"id": run_id, "workflowId": workflow["id"], "status": "running", "input": "Exact input",
+                    "executionContext": {"projectId": PROJECT, "workspaceRunId": owners[run_id]},
+                    "workflowSnapshot": workflow, "nodes": nodes}
 
         def capture(_workspace_root, owner, envelope):
             writes.append((owner, clock[0], envelope))
@@ -111,7 +90,7 @@ class PlanningContextTests(unittest.TestCase):
               patch.object(relay, "list_sandboxes", return_value=list(bindings)),
               patch.object(relay, "sandbox_identity", side_effect=identify),
               patch.object(relay, "write_context", side_effect=capture)):
-            relay.publish_workspace_contexts(Path("/local"), "s" * 32, read, PROJECT, **options)
+            relay.publish_workspace_contexts(Path("/local"), "s" * 32, read, PROJECT, "test-key-" * 4, **options)
         return writes
 
     def test_contexts_publish_while_each_workspace_observation_is_fresh(self):
@@ -124,7 +103,7 @@ class PlanningContextTests(unittest.TestCase):
                 self.assertEqual(envelope["payload"]["issued_at"], expected_issue)
                 path.write_text(json.dumps(envelope), encoding="utf-8")
                 with patch("integrations.loopforge.worker_client.time.time", return_value=written):
-                    ctx = read_planning_context(path, "plan", "s" * 32, sandbox, 101)
+                    ctx = read_planning_context(path, "feature-prepare", "s" * 32, sandbox, 101)
                 self.assertEqual(ctx["workflow_run_id"], owner)
 
     def test_shared_workspace_preserves_fresh_contexts_with_their_original_age(self):
@@ -141,9 +120,9 @@ class PlanningContextTests(unittest.TestCase):
             path = Path(directory) / "context.json"
             path.write_text(json.dumps(envelope), encoding="utf-8")
             with patch("integrations.loopforge.worker_client.time.time", return_value=written):
-                self.assertEqual(read_planning_context(path, "plan", "s" * 32, second, 100)["workflow_run_id"], "run-891")
+                self.assertEqual(read_planning_context(path, "feature-prepare", "s" * 32, second, 100)["workflow_run_id"], "run-891")
                 with self.assertRaises(ClientError):
-                    read_planning_context(path, "plan", "s" * 32, second, 102)
+                    read_planning_context(path, "feature-prepare", "s" * 32, second, 102)
         _, _, envelope = self.publish_contexts(bindings, [116], recent_contexts=recent_contexts)[0]
         self.assertEqual(set(envelope["payload"]["sandboxes"]), {first})
 
@@ -158,25 +137,21 @@ class FeatureContextTests(unittest.TestCase):
         self.key = "relay-test-key-" * 3
         self.run_id = "run-890"
         self.task_id, self.test_job_id = str(uuid4()), str(uuid4())
-        order = ("clarify", "design", "implement", "review", "accept", "mr", "deliver")
+        workflow = lite_workflow()
         self.run = {
-            "id": self.run_id, "workflowId": PROJECT + "-feature", "status": "running", "input": "Add a garden",
-            "executionContext": {"projectId": PROJECT}, "workflowSnapshot": {
-                "id": PROJECT + "-feature", "projectId": PROJECT,
-                "nodes": [{"id": n, "type": "approval" if n == "accept" else "script"} for n in order],
-                "edges": [{"source": a, "target": b, "when": "success"} for a, b in zip(order, order[1:])]},
+            "id": self.run_id, "workflowId": workflow["id"], "status": "running", "input": "Add a garden",
+            "executionContext": {"projectId": PROJECT}, "workflowSnapshot": workflow,
             "nodes": {n: {"nodeId": n, "attempt": 3, "status": "succeeded", "reworkCount": int(n == "implement")}
-                      for n in order}, "artifacts": []}
-        self.run["nodes"]["mr"]["status"] = "running"
-        self.run["nodes"]["deliver"]["status"] = "pending"
+                      for n in LITE_ORDER}, "artifacts": []}
+        self.run["nodes"]["merge"]["status"] = "running"
         self.bodies = {}
         parent = None
-        for node, name in zip(order, ("unity-scope", "unity-planning", "unity-implementation", "unity-review", "decision")):
+        for node, name in zip(LITE_ORDER, ("unity-baseline", "unity-planning", "unity-implementation", "unity-review", "decision")):
             identifier = "artifact-94-" + node
-            record = dict(node_id=node, node_attempt=3, workflow_project_id=PROJECT, workflow_id=PROJECT + "-feature",
+            record = dict(node_id=node, node_attempt=3, workflow_project_id=PROJECT, workflow_id=workflow["id"],
                           workflow_run_id=self.run_id, task_id=self.task_id, pool_id="garden", slot_id="slot-2",
                           base_commit="b" * 40, parent_artifact_id=parent, job_id=str(uuid4()))
-            if node != "clarify":
+            if node != "prepare":
                 record["plan_digest"] = "e" * 64
             if node in {"implement", "review"}:
                 record.update(revision="f" * 40, implementation_attempt=1)
@@ -194,6 +169,19 @@ class FeatureContextTests(unittest.TestCase):
                                               name=name, sha256=hashlib.sha256(body).hexdigest()))
             self.bodies[identifier] = body
             parent = identifier
+
+        branch = "ai/task-" + self.task_id.replace("-", "")
+        self.set_feature_evidence("prepare", task_branch=branch, prepared_commit="b" * 40)
+        self.set_feature_checkout(branch)
+        documents = {"commit_sha": "c" * 40}
+        for name in ("spec", "plan"):
+            raw = ("# " + name + "\n").encode()
+            meta = dict(id="doc-" + name, runId=self.run_id, nodeId="design", attempt=3,
+                        name=name, sha256=hashlib.sha256(raw).hexdigest())
+            self.run["artifacts"].append(meta)
+            self.bodies[meta["id"]] = raw
+            documents[name] = {"path": "docs/superpowers/" + name + "s/task.md", "sha256": meta["sha256"]}
+        self.set_feature_evidence("design", documents=documents)
 
     def context(self):
         return self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000)
@@ -217,42 +205,65 @@ class FeatureContextTests(unittest.TestCase):
             self.set_feature_evidence(node, verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
                                                           "implementation_attempt": 1, "checkout": checkout})
 
-    def use_lite_snapshot(self, suffix="feature-lite"):
-        import hashlib
-        wf, nodes = self.run["workflowSnapshot"], self.run["nodes"]
-        wf["id"] = self.run["workflowId"] = PROJECT + "-" + suffix
-        order = ("prepare", "design", "implement", "review", "accept", "merge")
-        wf["nodes"] = [{"id": n, "type": "script"} for n in order]
-        wf["nodes"][4].update(type="approval", taskPrompt=self.relay.DIRECT_MERGE_CONSENT, rejectTo="implement")
-        wf["edges"] = [{"source": a, "target": b, "when": "success"} for a, b in zip(order, order[1:])]
-        nodes["prepare"], nodes["merge"] = nodes.pop("clarify"), nodes.pop("mr")
-        del nodes["deliver"]
-        branch = "ai/task-" + self.task_id.replace("-", "")
-        self.set_feature_checkout(branch)
-        for meta in self.run["artifacts"]:
-            if meta["nodeId"] == "accept":
-                continue
-            changes = {"workflow_id": wf["id"]}
-            if meta["nodeId"] == "clarify":
-                meta.update(nodeId="prepare", name="unity-baseline")
-                changes.update(node_id="prepare", task_branch=branch, prepared_commit="b" * 40)
-            self.set_feature_evidence(meta["nodeId"], **changes)
-        documents = {"commit_sha": "c" * 40}
-        for name in ("spec", "plan"):
-            raw = ("# " + name + "\n").encode()
-            meta = dict(id="doc-" + name, runId=self.run_id, nodeId="design", attempt=3,
-                        name=name, sha256=hashlib.sha256(raw).hexdigest())
-            self.run["artifacts"].append(meta)
-            self.bodies[meta["id"]] = raw
-            documents[name] = {"path": "docs/superpowers/" + name + "s/task.md", "sha256": meta["sha256"]}
-        self.set_feature_evidence("design", documents=documents)
-        if suffix == "issue-fix-lite":
-            self.set_feature_evidence("design", reproduction={"method": "test"})
+    def use_bug_snapshot(self):
+        workflow_id = PROJECT + "-issue-fix-lite"
+        self.run["workflowSnapshot"]["id"] = self.run["workflowId"] = workflow_id
+        for node in ("prepare", "design", "implement", "review"):
+            self.set_feature_evidence(node, workflow_id=workflow_id)
+        self.set_feature_evidence("design", reproduction={"method": "test"})
+
+    def test_relay_only_signs_lite_in_shared_workspace(self):
+        from copy import deepcopy
+        from hashlib import sha256
+        from workflow_approval import verify_approval
+
+        def retired_snapshot(run_id, workflow_id, order, gate):
+            nodes = [{"id": node, "type": "approval" if node == gate else "script"} for node in order]
+            workflow = {"id": workflow_id, "projectId": PROJECT, "nodes": nodes,
+                        "edges": [{"source": a, "target": b, "when": "success"} for a, b in zip(order, order[1:])]}
+            return {"id": run_id, "workflowId": workflow_id, "status": "running", "input": "Retired requirements",
+                    "executionContext": {"projectId": PROJECT, "workspaceRunId": self.run_id},
+                    "workflowSnapshot": workflow,
+                    "nodes": {node: {"status": "running" if node == order[0] else "pending",
+                                     "attempt": 1, "reworkCount": 0} for node in order}}
+
+        run_states = {
+            "run-891": retired_snapshot("run-891", PROJECT + "-feature",
+                                         ("clarify", "design", "implement", "review", "accept", "mr", "deliver"), "accept"),
+            "run-892": retired_snapshot("run-892", PROJECT + "-ui",
+                                         ("worker-plan", "plan-approval", "handoff", "deliver"), "plan-approval"),
+            self.run_id: self.run,
+        }
+        bindings = {"abcdef012345": "run-891", "fedcba543210": "run-892", "012345abcdef": self.run_id}
+        snapshot = deepcopy(run_states)
+
+        def read(path):
+            _, _, _, run_id, *artifact = path.split("/")
+            if artifact:
+                self.assertEqual(run_id, self.run_id)
+                return self.bodies[artifact[-1]]
+            return run_states[run_id]
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "runs" / self.run_id / "workspace"
+            workspace.mkdir(parents=True)
+            with (patch.object(self.relay, "list_sandboxes", return_value=list(bindings)),
+                  patch.object(self.relay, "sandbox_identity", side_effect=lambda name, _: (bindings[name], self.run_id)),
+                  patch.object(self.relay.time, "time", return_value=1000)):
+                self.relay.publish_workspace_contexts(root, "s" * 32, read, PROJECT, self.key)
+            sandboxes = json.loads((workspace / ".unity-worker-context.json").read_text())["payload"]["sandboxes"]
+        self.assertEqual(set(sandboxes), {"012345abcdef"})
+        claims = verify_approval(sandboxes["012345abcdef"]["approval"], self.key, 1001)
+        self.assertEqual(claims["test_digest"], sha256(self.bodies["artifact-94-review"]).hexdigest())
+        self.assertEqual(claims["approval_digest"], sha256(self.bodies["artifact-94-accept"]).hexdigest())
+        self.assertEqual(run_states, snapshot)
 
     def test_bug_lite_context_accepts_only_its_project_and_frozen_graph(self):
         from workflow_approval import verify_approval
 
-        self.use_lite_snapshot("issue-fix-lite")
+        self.use_bug_snapshot()
+        self.assertEqual(self.relay.feature_order(self.run["workflowSnapshot"], PROJECT), LITE_ORDER)
         claims = verify_approval(self.context()["approval"], self.key, 1001)
         self.assertEqual(claims["workflow_id"], PROJECT + "-issue-fix-lite")
         workflow = self.run["workflowSnapshot"]
@@ -267,7 +278,7 @@ class FeatureContextTests(unittest.TestCase):
     def test_manual_bug_approval_requires_a_current_retest_note(self):
         from hashlib import sha256
 
-        self.use_lite_snapshot("issue-fix-lite")
+        self.use_bug_snapshot()
         self.set_feature_evidence("design", reproduction={"method": "manual"})
         with self.assertRaisesRegex(ContextError, "manual retest"):
             self.context()
@@ -289,7 +300,6 @@ class FeatureContextTests(unittest.TestCase):
 
     def test_lite_approval_requires_the_matching_six_node_graph_and_archived_documents(self):
         from workflow_approval import verify_approval
-        self.use_lite_snapshot()
         claims = verify_approval(self.context()["approval"], self.key, 1001)
         self.assertEqual((claims["workflow_id"], claims["delivery_mode"], claims["commit_sha"]),
                          (PROJECT + "-feature-lite", "direct-merge", "d" * 40))
@@ -304,7 +314,6 @@ class FeatureContextTests(unittest.TestCase):
     def test_lite_readable_branch_is_bound_to_prepare_evidence(self):
         from workflow_approval import verify_approval
 
-        self.use_lite_snapshot()
         suffix = self.task_id.replace("-", "")
         branch = f"ai/task-keep-workwindow-panel-{suffix}"
         self.set_feature_evidence("prepare", task_branch=branch)
@@ -317,7 +326,6 @@ class FeatureContextTests(unittest.TestCase):
             self.context()
 
     def test_lite_design_receives_full_retry_reason(self):
-        self.use_lite_snapshot()
         nodes = self.run["nodes"]
         nodes["merge"]["status"] = "pending"
         full = "需要验证角色碰撞" * 100
@@ -332,27 +340,13 @@ class FeatureContextTests(unittest.TestCase):
                                          telemetry_reader=lambda _: page)
         self.assertEqual(ctx["feedback"], full)
 
-    def test_semantic_branch_is_bound_to_clarification_and_test_evidence(self):
-        from workflow_approval import verify_approval
-
-        suffix = self.task_id.replace("-", "")
-        branch = "ai/task-fix-pause-menu-focus-" + suffix
-        self.set_feature_evidence("clarify", clarification={"git_branch": branch})
-        self.set_feature_checkout(branch)
-        claims = verify_approval(self.context()["approval"], self.key, 1001)
-        self.assertEqual(claims["commit_sha"], "d" * 40)
-
-        self.set_feature_checkout("ai/task-unrelated-change-" + suffix)
-        with self.assertRaises(ContextError):
-            self.context()
-
-    def test_invalid_clarification_branch_cannot_fall_back_to_a_legacy_checkout(self):
+    def test_invalid_prepared_branch_cannot_fall_back_to_a_legacy_checkout(self):
         suffix = self.task_id.replace("-", "")
         self.set_feature_checkout("ai/task-" + suffix)
         for branch in (None, "ai/task-other-" + "f" * 32, "ai/task-../../" + suffix,
                        "ai/task-修复-" + suffix, "ai/task-" + "a" * 49 + "-" + suffix):
             with self.subTest(branch=branch):
-                self.set_feature_evidence("clarify", clarification={"git_branch": branch})
+                self.set_feature_evidence("prepare", task_branch=branch)
                 with self.assertRaises(ContextError):
                     self.context()
 
@@ -366,7 +360,7 @@ class FeatureContextTests(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.run["artifacts"][3], {field: replacement}):
                 with self.assertRaises(ContextError):
                     self.context()
-        with patch.dict(self.run["nodes"]["mr"], status="pending"), self.assertRaises(ContextError):
+        with patch.dict(self.run["nodes"]["merge"], status="pending"), self.assertRaises(ContextError):
             self.context()
 
     def test_feature_approval_binds_the_checkout_in_the_current_test_artifact(self):
@@ -392,58 +386,15 @@ class FeatureContextTests(unittest.TestCase):
         with self.assertRaisesRegex(ContextError, "does not match the tested candidate"):
             self.context()
 
-    def test_direct_merge_signing_is_bound_to_the_frozen_graph(self):
-        import hashlib
-        from workflow_approval import verify_approval
-
-        wf = self.run["workflowSnapshot"]
-        self.assertNotIn("delivery_mode", self.context()["approval"]["claims"])
-        self.run["nodes"]["merge"] = self.run["nodes"].pop("mr")
-        wf["nodes"][-2]["id"] = "merge"
-        wf["edges"][-2]["target"] = "merge"
-        with self.assertRaises(ContextError):
+    def test_direct_merge_signing_requires_a_verified_checkpoint(self):
+        for node, fields in (
+            ("implement", {"compile_report": {}}),
+            ("review", {"review_result": {"verdict": "pass", "revision": "f" * 40}}),
+        ):
+            self.set_feature_evidence(node, verification={"revision": "f" * 40, "test_job_id": self.test_job_id,
+                                                          "implementation_attempt": 1}, **fields)
+        with self.assertRaisesRegex(ContextError, "Direct merge requires the approved checkpoint"):
             self.context()
-        wf["edges"][-1]["source"] = "merge"
-        with self.assertRaises(ContextError):
-            self.context()  # Old evidence has no tested commit.
-        checkout = {"branch": "ai/task-" + self.task_id.replace("-", ""), "commit_sha": "a" * 40}
-        for node, key in (("implement", "compile_report"), ("review", "review_result"), ("implement", "verification"), ("review", "verification")):
-            meta = next(a for a in self.run["artifacts"] if a["nodeId"] == node)
-            record = json.loads(self.bodies[meta["id"]])
-            record.setdefault(key, {})["checkout"] = checkout
-            self.bodies[meta["id"]] = json.dumps(record).encode()
-            meta["sha256"] = hashlib.sha256(self.bodies[meta["id"]]).hexdigest()
-        gate = next(n for n in wf["nodes"] if n["id"] == "accept")
-        consent = self.relay.DIRECT_MERGE_CONSENT
-        for prompt in ("", "批准后发起 MR；需要修改时打回。", "批准后仅发起 MR。" + consent):
-            with self.subTest(prompt=prompt), patch.dict(gate, taskPrompt=prompt), self.assertRaises(ContextError):
-                self.context()
-        gate["taskPrompt"] = consent
-        ctx = self.context()
-        self.assertEqual(ctx["operation"], "feature-merge")
-        claims = verify_approval(ctx["approval"], self.key, 1001)
-        self.assertEqual((claims["delivery_mode"], claims["commit_sha"], claims["test_digest"]),
-                         ("direct-merge", checkout["commit_sha"], meta["sha256"]))
-        self.assertEqual((claims["accept_attempt"], claims["test_job_id"]), (3, self.test_job_id))
-        with patch.dict(wf["nodes"][-2], type="approval"), self.assertRaises(ContextError):
-            self.context()
-        decision = self.run["artifacts"][-1]
-        manual = b"# Manual pass\n"
-        with (patch.dict(self.bodies, {decision["id"]: manual}),
-              patch.dict(decision, sha256=hashlib.sha256(manual).hexdigest()), self.assertRaises(ContextError)):
-            self.context()
-        with patch.dict(self.run["nodes"]["merge"], status="pending"), patch.dict(self.run["nodes"]["clarify"], status="running"):
-            self.assertEqual(self.context()["delivery_mode"], "direct-merge")
-        merged = {**record, "node_id": "merge", "job_id": "worker-merge", "parent_artifact_id": meta["id"],
-                  "approval_artifact_id": decision["id"]}
-        merge_body = json.dumps(merged).encode()
-        self.bodies["merged"] = merge_body
-        self.run["artifacts"].append({"id": "merged", "nodeId": "merge", "runId": self.run_id, "attempt": 3,
-                                      "name": "unity-delivery", "sha256": hashlib.sha256(merge_body).hexdigest()})
-        with patch.dict(self.run["nodes"]["merge"], status="succeeded"), patch.dict(self.run["nodes"]["deliver"], status="running"):
-            summary = self.context()
-            self.assertEqual((summary["upstream"]["id"], summary["approved_claims"]), ("merged", claims))
-            self.assertNotIn("approval", summary)
 
     def test_feature_rejects_manual_pass_and_cross_assignment_or_old_round(self):
         import hashlib
@@ -457,17 +408,9 @@ class FeatureContextTests(unittest.TestCase):
                   patch.dict(meta, sha256=hashlib.sha256(body).hexdigest()), self.assertRaises(ContextError)):
                 self.context()
 
-    def test_reconstruct_clipped_rejection_from_scoped_telemetry_and_current_gate_context(self):
-        self.check_human_rework("mr")
-
-    def test_lite_human_rejection_forwards_full_feedback(self):
-        self.use_lite_snapshot()
-        self.check_human_rework("merge")
-
     def test_lite_automatic_retry_preserves_verified_human_rejection(self):
         from hashlib import sha256
 
-        self.use_lite_snapshot()
         nodes = self.run["nodes"]
         for node in ("review", "accept", "merge"):
             nodes[node]["status"] = "pending"
@@ -507,10 +450,10 @@ class FeatureContextTests(unittest.TestCase):
             with self.subTest(invalid=invalid), patch.dict(nodes["implement"], invalid):
                 self.assertTrue(context()["feedback_error"])
 
-    def check_human_rework(self, delivery_node):
+    def test_lite_human_rejection_forwards_full_feedback(self):
         import hashlib
         nodes = self.run["nodes"]
-        nodes[delivery_node]["status"] = "pending"
+        nodes["merge"]["status"] = "pending"
         nodes["implement"]["status"] = "running"
         nodes["accept"]["status"] = "pending"
         reason = "修改树木" * 100
@@ -585,10 +528,6 @@ class FeatureContextTests(unittest.TestCase):
     def test_auto_rework_uses_the_frozen_acceptance_target_for_current_review_only(self):
         self.check_auto_rework("Dispose SerializedObject.")
 
-    def test_lite_auto_rework_checks_worker_workflow_and_review_outcome(self):
-        self.use_lite_snapshot()
-        self.check_auto_rework("Use SerializedObject.")
-
     def test_review_can_send_back_work_after_multiple_reworks(self):
         self.check_auto_rework("Cover visible drag.", completed_reworks=3)
 
@@ -616,9 +555,8 @@ class FeatureContextTests(unittest.TestCase):
         job_id = str(uuid4())
         worker_task = {**evidence, "job_id": job_id, "rework_job_id": job_id, "workflow_mode": "staged-feature", "lease": True,
                        "status": "failed", "current_stage": stage, "failure_kind": failure}
-        if workflow["id"].endswith("-feature-lite"):
-            result["checkout"] = evidence["verification"]["checkout"]
-            worker_task["review_result"] = result
+        result["checkout"] = evidence["verification"]["checkout"]
+        worker_task["review_result"] = result
         result["revision"] = evidence["revision"]
         job = {"task_id": self.task_id, "job_id": job_id, "action": stage, "status": "failed",
                "failure_kind": failure, "stage_result": result}
@@ -642,13 +580,12 @@ class FeatureContextTests(unittest.TestCase):
         self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
         self.assertEqual(writes, [{"nodeId": stage, "targetId": target, "reason": "独立评审要求修改：" + summary,
                                   "expected": {"status": "failed", "attempt": 3, "reworkCount": 0}}])
-        if workflow["id"].endswith("-feature-lite"):
-            with patch.dict(result, checkout={"branch": "different", "commit_sha": "c" * 40}):
-                self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
-                self.assertEqual(len(writes), 1)
-            with patch.dict(worker_task, workflow_id=PROJECT + "-feature"):
-                self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
-                self.assertEqual(len(writes), 1)
+        with patch.dict(result, checkout={"branch": "different", "commit_sha": "c" * 40}):
+            self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
+            self.assertEqual(len(writes), 1)
+        with patch.dict(worker_task, workflow_id=PROJECT + "-feature"):
+            self.relay.reconcile_worker_tasks(platform_call, worker_call, PROJECT)
+            self.assertEqual(len(writes), 1)
         earlier_graph = {"nodes": [*workflow["nodes"], {"id": "test", "type": "script"}],
                          "edges": [{**e, "target": "test"} if e["source"] == "review" else e for e in workflow["edges"]]
                                   + [{"source": "test", "target": "accept", "when": "success"}]}
