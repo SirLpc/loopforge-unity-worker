@@ -151,11 +151,11 @@ def prepare_red(ctx, briefing, run_unity):
             if {case["name"] for case in cases} & {case["name"] for case in previous["cases"]}:
                 raise StageError("tdd_scope_invalid", "Coverage-only rework must declare new test cases")
             proof = {**previous, **draft, "test_tree": after, "coverage_only": True, "cases": [*previous["cases"], *cases],
-                     "skills": {name: result[name] for name in ("superpowers", "ponytail") if name in result}}
+                     "skills": {name: result[name] for name in ("superpowers", "ponytail", "unity") if name in result}}
             ctx.save(tdd_red=proof, tdd_preparation=None)
             return proof
         draft = {**draft, "cases": cases, "test_tree": after,
-                 "skills": {name: result[name] for name in ("superpowers", "ponytail") if name in result}}
+                 "skills": {name: result[name] for name in ("superpowers", "ponytail", "unity") if name in result}}
         ctx.save(tdd_preparation=draft)
     elif current != draft["test_tree"]:
         raise StageError("workspace_changed", "The pending Unity red step no longer matches the workspace")

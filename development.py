@@ -15,7 +15,7 @@ from uuid import uuid4
 from artifacts import RunContext, log_page, redact_git_text, redact_text, safe_child
 from codex_executor import (
     FLEXIBLE_REVIEW_RULES, IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
-    STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor,
+    STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor, managed_unity_skills_available,
 )
 from direct_merge import (
     DirectMergeGit, can_abandon_merge, interrupted_historical_merge, land_approved, recover_merge_checkout,
@@ -372,7 +372,7 @@ class DevelopmentWorker:
             if self.cfg.legacy.superpowers_skills and self.cfg.legacy.ponytail_skill:
                 capabilities.append("staged-feature-tdd")
                 configured = self.cfg.legacy
-                if (configured.ocr_exe and configured.ponytail_skill.is_file()
+                if (configured.ocr_exe and configured.ponytail_skill.is_file() and managed_unity_skills_available(configured)
                         and all((configured.superpowers_skills / name).is_file()
                                 for name in (*LITE_DESIGN_SKILL_FILES, *LITE_DEVELOPMENT_SKILL_FILES))):
                     capabilities.append("staged-feature-lite")

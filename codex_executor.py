@@ -144,6 +144,10 @@ LITE_DEVELOPMENT_SKILL_FILES = (
 FLEXIBLE_DEVELOPMENT_SKILL_FILES = tuple(
     name for name in LITE_DEVELOPMENT_SKILL_FILES if name != "test-driven-development/SKILL.md"
 )
+UNITY_INDEX = "using-unity/SKILL.md"
+UNITY_FEATURE_GUIDE = "unity-feature-implementation/SKILL.md"
+UNITY_BUG_GUIDE = "unity-bug-investigation/SKILL.md"
+UNITY_VALIDATION_GUIDE = "unity-build-validation/SKILL.md"
 
 
 def read_development_skill(path, name):
@@ -159,12 +163,43 @@ def read_development_skill(path, name):
         raise StageError("skills_unavailable", f"Cannot load configured {name}") from error
 
 
-def superpowers_instructions(root, skill_files):
+def skill_instructions(root, skill_files, bundle):
     sections, files = [], {}
     for name in skill_files:
-        content, files[name] = read_development_skill(root / name, f"Superpowers file {name}")
-        sections.append(f"## Superpowers / {name}\n\n{content}")
+        content, files[name] = read_development_skill(root / name, f"{bundle} file {name}")
+        sections.append(f"## {bundle} / {name}\n\n{content}")
     return "\n\n".join(sections), {"source": root.parent.name, "files": files}
+
+
+def unity_skill_bundles(settings, task, *, planning):
+    workbench_files = (UNITY_BUG_GUIDE if lite_plan_model(task) is BugLitePlanResult else UNITY_FEATURE_GUIDE,)
+    if not planning:
+        workbench_files += (UNITY_VALIDATION_GUIDE,)
+    return (
+        ("unity", getattr(settings, "unity_skills", None), (UNITY_INDEX,)),
+        ("unity-workbench", getattr(settings, "unity_workbench_skills", None), workbench_files),
+    )
+
+
+def managed_unity_skills_available(settings):
+    return ((not settings.unity_skills or (settings.unity_skills / UNITY_INDEX).is_file())
+            and (not settings.unity_workbench_skills or all(
+                (settings.unity_workbench_skills / file).is_file()
+                for file in (UNITY_FEATURE_GUIDE, UNITY_BUG_GUIDE, UNITY_VALIDATION_GUIDE))))
+
+
+def unity_instructions(settings, task, *, planning):
+    sections, evidence = [], {}
+    for bundle, root, files in unity_skill_bundles(settings, task, planning=planning):
+        if root:
+            instructions, evidence[bundle] = skill_instructions(root, files, bundle)
+            sections.append(f"Read relevant {bundle} reference files under {root.as_posix()}. "
+                            "Resolve paths relative to the guide that refers to them.\n\n" + instructions)
+    if evidence:
+        sections.insert(0, "Apply the Unity guidance for this project's installed Unity version and packages. "
+                        "Follow the Worker task and stage rules. The Worker invokes Unity, runs tests, manages Git "
+                        "and records verification. Keep package and tool changes within the approved task scope.")
+    return sections, evidence
 
 
 def session_id(path):
@@ -224,8 +259,9 @@ def nested_denials(settings, cwd):
     return restricted
 
 
-def permission_args(settings, cwd, *, review, planning=False):
+def permission_args(settings, cwd, *, review, planning=False, skill_roots=()):
     access = {
+        **{str(root): "read" for root in skill_roots},
         ":minimal": "read", str(Path(settings.codex_exe).parent): "read",
         str(cwd): "read" if review or planning else "write", str(settings.codex_home): "deny",
     }
@@ -293,7 +329,7 @@ class CodexExecutor:
             self.help = exec_help
         return self.help
 
-    def verify_sandbox(self, ctx, cwd, options, env, review, *, deadline=None):
+    def verify_sandbox(self, ctx, cwd, options, env, review, *, deadline=None, skill_roots=()):
         if os.name != "nt":
             raise StageError("unsupported", "The Codex Windows sandbox is required")
         nonce = ctx.prefix("sandbox-check").name
@@ -322,7 +358,7 @@ class CodexExecutor:
                 nested.mkdir()
                 secret = nested / ".env"
                 secret.write_text("synthetic sandbox probe", encoding="utf-8")
-                options = permission_args(self.cfg, cwd, review=False)
+                options = permission_args(self.cfg, cwd, review=False, skill_roots=skill_roots)
                 body = (f"try {{ [IO.File]::ReadAllText({quoted(secret)}) | Out-Null; exit 83 }} catch {{ }};"
                         + body)
             process = ctx.run(
@@ -362,10 +398,14 @@ class CodexExecutor:
         if model is BugLitePlanResult:
             rules.append(BUG_LITE_DESIGN_RULES)
             files += ("systematic-debugging/SKILL.md",)
-        instructions, evidence = superpowers_instructions(root, files)
-        prompt = "\n\n".join([*rules, instructions,
+        instructions, evidence = skill_instructions(root, files, "Superpowers")
+        unity_sections, unity_evidence = unity_instructions(self.cfg, ctx.task, planning=True)
+        skills = {"superpowers": evidence}
+        if unity_evidence:
+            skills["unity"] = unity_evidence
+        prompt = "\n\n".join([*rules, instructions, *unity_sections,
                               "# Task and baseline data", json.dumps(briefing, ensure_ascii=False)])
-        return self._execute(ctx, prompt, "design-lite", model, skills={"superpowers": evidence})
+        return self._execute(ctx, prompt, "design-lite", model, skills=skills)
 
     def execute(self, ctx, prompt, *, review=False, ocr=False, superpowers=False):
         if review:
@@ -402,12 +442,16 @@ class CodexExecutor:
             files = LITE_DEVELOPMENT_SKILL_FILES if lite else SUPERPOWERS_FILES
             if flexible:
                 files = FLEXIBLE_DEVELOPMENT_SKILL_FILES
-            instructions, evidence["superpowers"] = superpowers_instructions(root, files)
+            instructions, evidence["superpowers"] = skill_instructions(root, files, "Superpowers")
             sections.append(instructions)
         if ponytail:
             content, digest = read_development_skill(ponytail, "Ponytail skill")
             sections.append(f"## Ponytail (full)\n\n{content}")
             evidence["ponytail"] = {"name": "ponytail", "sha256": digest}
+        unity_sections, unity_evidence = unity_instructions(self.cfg, task, planning=False)
+        if unity_evidence:
+            sections.extend(unity_sections)
+            evidence["unity"] = unity_evidence
         worker_controls = (
             "The Worker runs the plan, tracks execution, verifies and stages the task. Do not create worktrees, "
             "write process ledgers, dispatch other agents or ask for approvals. The dedicated review node "
@@ -441,8 +485,11 @@ class CodexExecutor:
             cwd.mkdir()
         else:
             cwd = getattr(self.cfg, "checkout", self.cfg.project)
-        options = permission_args(self.cfg, cwd, review=isolated, planning=planning)
-        self.verify_sandbox(ctx, cwd, options, env, isolated or planning, deadline=deadline)
+        unity_evidence = (skills or {}).get("unity", {})
+        skill_roots = tuple(root for bundle, root, _ in unity_skill_bundles(
+            self.cfg, getattr(ctx, "task", {}), planning=planning) if bundle in unity_evidence)
+        options = permission_args(self.cfg, cwd, review=isolated, planning=planning, skill_roots=skill_roots)
+        self.verify_sandbox(ctx, cwd, options, env, isolated or planning, deadline=deadline, skill_roots=skill_roots)
         output = ctx.prefix("agent-response").with_suffix(".json")
         switches = ["--strict-config", "--ignore-user-config", "--ignore-rules", "--output-last-message", str(output)]
         if isolated or planning:

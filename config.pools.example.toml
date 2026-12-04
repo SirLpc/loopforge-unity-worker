@@ -4,7 +4,9 @@ codex_exe = 'C:\Tools\codex\codex.exe'
 codex_home = 'C:\UnityWorkerData\codex-home'
 codex_sandbox = "mxc"
 # superpowers_skills = 'C:\UnityWorkerData\superpowers\7.0.1\skills'
-# ponytail_skill = 'C:\Users\YourAccount\.codex\plugins\cache\ponytail\ponytail\5.3.3\skills\ponytail\SKILL.md'
+# ponytail_skill = 'C:\UnityWorkerData\agent-skills\ponytail\5.3.3\skills\ponytail\SKILL.md'
+# unity_skills = 'C:\UnityWorkerData\agent-skills\unity\0.1.10-beta\skills'
+# unity_workbench_skills = 'C:\UnityWorkerData\agent-skills\unity-workbench\0.1.3\skills'
 # ocr_exe = 'C:\Tools\open-code-review\opencodereview.exe'
 
 default_pool = "game"

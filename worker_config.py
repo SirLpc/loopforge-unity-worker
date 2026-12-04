@@ -101,6 +101,8 @@ class Settings:
     codex_sandbox: str = "mxc"
     superpowers_skills: Path | None = None
     ponytail_skill: Path | None = None
+    unity_skills: Path | None = None
+    unity_workbench_skills: Path | None = None
     ocr_exe: str | None = None
     max_fixes: int = 3
     test_modes: tuple = ("editmode", "playmode")
@@ -210,6 +212,21 @@ class Settings:
             if any(overlaps(ponytail_skill, target) for target in (checkout, logs)):
                 raise ValueError("Keep Ponytail outside the checkout and Worker state")
 
+        def unity_skill_directory(name, variable):
+            value = get(name, variable)
+            if not value:
+                return None
+            path = Path(value)
+            if not path.is_absolute():
+                raise ValueError(f"Configure an absolute {name} directory")
+            path = path.resolve(strict=True)
+            if not path.is_dir() or any(overlaps(path, target) for target in (checkout, logs, codex_home) if target):
+                raise ValueError(f"Keep {name} outside the checkout, Worker state and Codex home")
+            return path
+
+        unity_skills = unity_skill_directory("unity_skills", "UNITY_SKILLS")
+        unity_workbench_skills = unity_skill_directory("unity_workbench_skills", "UNITY_WORKBENCH_SKILLS")
+
         def relative_paths(key):
             paths = config.get(key, [])
             if (not isinstance(paths, list) or any(
@@ -243,6 +260,7 @@ class Settings:
             codex_exe=executable(get("codex_exe", "UNITY_CODEX_EXE"), required=False),
             codex_home=codex_home, codex_timeout=positive("codex_timeout", "UNITY_CODEX_TIMEOUT", 1800),
             superpowers_skills=superpowers_skills or None, ponytail_skill=ponytail_skill or None,
+            unity_skills=unity_skills, unity_workbench_skills=unity_workbench_skills,
             ocr_exe=executable(get("ocr_exe", "UNITY_OCR_EXE"), required=False),
             codex_sandbox=sandbox, max_fixes=max_fixes, test_modes=tuple(modes),
             max_diff_bytes=positive("max_diff_bytes", "UNITY_MAX_DIFF_BYTES", 2_000_000),
@@ -366,7 +384,8 @@ def load_service_settings(*, config=None) -> ServiceSettings:
         if not isinstance(entries, list) or not entries:
             raise ValueError("Configure at least one slot for each pool")
         policy = {key: value for key, value in definition.items() if key not in ("slots", "pr")}
-        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home", "superpowers_skills", "ponytail_skill", "ocr_exe"}) & policy.keys():
+        if (path_fields | {"logs", "worker_id", "codex_exe", "codex_home", "superpowers_skills", "ponytail_skill",
+                           "unity_skills", "unity_workbench_skills", "ocr_exe"}) & policy.keys():
             raise ValueError("Configure Codex and state at service level, and checkout paths per slot")
         pool_slots = []
         for entry in entries:

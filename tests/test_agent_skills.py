@@ -6,11 +6,61 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from codex_executor import CodexExecutor
+from codex_executor import CodexExecutor, managed_unity_skills_available
 from process_runner import StageError
 
 
 class DevelopmentSkillsTests(unittest.TestCase):
+    def test_managed_unity_guidance_is_injected_for_both_workflows(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            superpowers = root / "superpowers" / "7.0.1" / "skills"
+            unity = root / "unity" / "0.1.10-beta" / "skills"
+            workbench = root / "unity-workbench" / "0.1.3" / "skills"
+            ponytail = root / "ponytail" / "5.3.3" / "skills" / "ponytail" / "SKILL.md"
+            for name in ("brainstorming", "writing-plans", "systematic-debugging", "executing-plans",
+                         "test-driven-development", "verification-before-completion"):
+                path = superpowers / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(name, encoding="utf-8")
+            (superpowers / "test-driven-development" / "writing-good-tests.md").write_text("TDD", encoding="utf-8")
+            files = {
+                unity / "using-unity" / "SKILL.md": "Official Unity index",
+                workbench / "unity-feature-implementation" / "SKILL.md": "Feature implementation guide",
+                workbench / "unity-bug-investigation" / "SKILL.md": "Bug investigation guide",
+                workbench / "unity-build-validation" / "SKILL.md": "Unity verification guide",
+                ponytail: "Ponytail guide",
+            }
+            for file, content in files.items():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(content, encoding="utf-8")
+            worker = CodexExecutor(SimpleNamespace(superpowers_skills=superpowers, ponytail_skill=ponytail,
+                                                   unity_skills=unity, unity_workbench_skills=workbench))
+            for suffix, guide in (("feature-lite", "Feature implementation guide"),
+                                  ("issue-fix-lite", "Bug investigation guide")):
+                with self.subTest(workflow=suffix), patch.object(worker, "_execute") as execute:
+                    ctx = SimpleNamespace(task={"workflow_project_id": "game", "workflow_id": f"game-{suffix}"})
+                    worker.design_lite(ctx, {})
+                    prompt = execute.call_args.args[1]
+                    self.assertIn("Official Unity index", prompt)
+                    self.assertIn(guide, prompt)
+                    self.assertIn(unity.as_posix(), prompt)
+                    self.assertNotIn("Unity verification guide", prompt)
+                    worker.prepare_tdd_tests(ctx, "Write the fixture")
+                    prompt = execute.call_args.args[1]
+                    for content in (guide, "Unity verification guide", "Ponytail guide", "Write the fixture"):
+                        self.assertIn(content, prompt)
+                    evidence = execute.call_args.kwargs["skills"]["unity"]
+                    self.assertEqual(evidence["unity"]["source"], "0.1.10-beta")
+                    self.assertEqual(evidence["unity-workbench"]["files"]["unity-build-validation/SKILL.md"],
+                                     sha256((workbench / "unity-build-validation" / "SKILL.md").read_bytes()).hexdigest())
+            self.assertTrue(managed_unity_skills_available(worker.cfg))
+            (unity / "using-unity" / "SKILL.md").unlink()
+            self.assertFalse(managed_unity_skills_available(worker.cfg))
+            with patch.object(worker, "_execute") as execute, self.assertRaisesRegex(StageError, "using-unity"):
+                worker.design_lite(SimpleNamespace(task={}), {})
+            execute.assert_not_called()
+
     def test_flexible_codex_schema_requires_selection_but_accepts_null(self):
         from codex_executor import FlexibleImplementationResult
 

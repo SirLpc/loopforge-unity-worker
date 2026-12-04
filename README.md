@@ -29,7 +29,11 @@ Codex 配置使用 Windows 原生 codex.exe。npm 安装的 PowerShell 和 CMD �
 
 在服务级配置 `superpowers_skills` 或 `UNITY_SUPERPOWERS_SKILLS`，可让开发节点加载固定版本的 Superpowers `skills` 目录。Worker 将测试驱动开发、测试参考和完成前验证的内容传入开发会话，并在实现报告中记录来源和文件 SHA-256。目录由操作员管理，放在 Git 检出和 Worker 状态之外。
 
-简化版 SOP的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。简化版 SOP需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向已安装的 Ponytail `SKILL.md`，开发和返工会话会同时加载它与 Superpowers，并在实施报告记录技能摘要。
+简化版 SOP的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。简化版 SOP 需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向 Worker 管理的版本目录中的 Ponytail `SKILL.md`。开发和返工会话会同时加载它与 Superpowers，并在实施报告记录文件哈希。
+
+用服务级 `unity_skills` / `UNITY_SKILLS` 和 `unity_workbench_skills` / `UNITY_WORKBENCH_SKILLS` 指定 Unity 官方和 Unity Workbench 插件的版本化 `skills` 根目录。部署时保留完整技能树和许可文件。Worker 会将 Unity 索引及本阶段适用的开发、缺陷调查或验证指南写入两套 Lite SOP 的设计、实现和测试编写会话，并在报告中记录注入文件的版本和哈希。会话可按需只读访问这两份技能树。将技能目录放在项目检出、Worker 状态和 `CODEX_HOME` 之外。
+
+升级技能时，将新版并排放入 Worker 管理目录，更新 `config.toml` 中的路径并平滑重启 Worker。保留旧版目录和原配置路径，以便需要时切回。个人 Codex 的插件更新和缓存清理与这些 Worker 副本独立。
 
 配置 `ocr_exe` 或 `UNITY_OCR_EXE` 后，独立评审节点使用原生 Windows Open Code Review CLI 的委托模式。使用 v1.11.1 或更高版本，如 npm 安装中平台专用包的 `opencodereview.exe`。Worker 对编译通过的 Git 树解析文件清单，项目评审规则取自任务基线。评审仍使用独立 Codex 会话及其登录。评审报告记录 OCR 版本、提交、文件覆盖和排除原因。
 

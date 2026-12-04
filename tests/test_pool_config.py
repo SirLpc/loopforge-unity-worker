@@ -82,6 +82,24 @@ class PoolConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside"):
                 self.config_loader()(config=config)
 
+    def test_unity_skill_roots_are_service_owned_and_outside_codex_home(self):
+        with test_directory() as root:
+            config, first, _ = self.pool_fixture(root)
+            home, unity, workbench = (root / name for name in ("codex-home", "unity-skills", "workbench-skills"))
+            for path in (home, unity, workbench):
+                path.mkdir()
+            config.update(codex_home=str(home), unity_skills=str(unity), unity_workbench_skills=str(workbench))
+            slots = self.config_loader()(config=config).pools["game"].slots
+            self.assertEqual([(slot.settings.unity_skills, slot.settings.unity_workbench_skills) for slot in slots],
+                             [(unity, workbench), (unity, workbench)])
+            config["pools"]["game"]["unity_skills"] = str(unity)
+            with self.assertRaisesRegex(ValueError, "service level"):
+                self.config_loader()(config=config)
+            del config["pools"]["game"]["unity_skills"]
+            for protected in (root, home, first):
+                with self.subTest(protected=protected), self.assertRaisesRegex(ValueError, "outside"):
+                    self.config_loader()(config={**config, "unity_workbench_skills": str(protected)})
+
     def test_direct_merge_requires_explicit_boolean_pool_opt_in(self):
         with test_directory() as root:
             config, _, _ = self.pool_fixture(root)

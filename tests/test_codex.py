@@ -2,6 +2,24 @@ import unittest
 
 
 class CodexOutputTests(unittest.TestCase):
+    def test_skill_reference_roots_are_read_only(self):
+        import tomllib
+        from pathlib import Path
+        from types import SimpleNamespace
+        from codex_executor import permission_args
+
+        checkout = Path.cwd() / "checkout"
+        home = Path.cwd() / "codex-home"
+        skill_root = Path.cwd() / "agent-skills" / "unity" / "skills"
+        settings = SimpleNamespace(project=checkout, codex_exe=str(Path.cwd() / "codex.exe"), codex_home=home,
+                                   codex_sandbox="mxc")
+        args = permission_args(settings, checkout, review=False, skill_roots=(skill_root,))
+        filesystem = next(tomllib.loads(value)["permissions"]["unity_worker"]["filesystem"]
+                          for value in args[1::2] if value.startswith("permissions.unity_worker.filesystem="))
+        self.assertEqual(filesystem[str(skill_root)], "read")
+        self.assertEqual(filesystem[str(home)], "deny")
+        self.assertNotIn(str(skill_root.parent), filesystem)
+
     def test_review_verdict_and_issue_schema_are_enforced(self):
         from pydantic import ValidationError
         from codex_executor import ReviewResult

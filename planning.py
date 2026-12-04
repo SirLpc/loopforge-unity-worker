@@ -197,7 +197,7 @@ def investigate_lite(ctx):
     try:
         if not isinstance(raw, dict):
             raise ValueError("Expected a structured design")
-        evidence = {key: value for key, value in raw.items() if key == "superpowers"}
+        evidence = {key: raw[key] for key in ("superpowers", "unity") if key in raw}
         value = lite_plan_model(task).model_validate({key: value for key, value in raw.items() if key not in evidence})
         if value.questions:
             raise StageError("planning_input_required", "The design needs more information to define acceptance criteria",
