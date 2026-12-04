@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES, task_checkout
 from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError
+from unity_tdd import LITE_TDD_MIGRATION_RULES
 from worker_config import validate_test_selection
 
 
@@ -100,6 +101,9 @@ in a focused Unity test, for example to capture the first incorrect animation fr
 the failing assertion should observe and which runtime values it should report. Select fixtures in
 existing configured test assemblies. The Worker will run the reproduction before production edits
 and require the same cases to pass afterward. For other plans set test_before_implementation to false.
+For a test-first plan, describe how the reproduction will exercise the same behavior on both revisions
+and identify tests that only run on the candidate.
+""" + LITE_TDD_MIGRATION_RULES + """
 Choose only configured test assemblies and literal fully qualified fixture classes. Each mode is
 a list of assembly/fixtures objects, with an empty list to omit that mode. Either mode can be selected
 on its own. For an asset or visual change without a suitable automated fixture, both modes may be

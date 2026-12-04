@@ -34,9 +34,8 @@ from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_cove
 from task_store import Store, is_lite_task, now, signature
 from unity_executor import UnityExecutor, assert_unity_closed
 from unity_tdd import (
-    RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red, required_cases, requires_red,
-    revalidate_red,
-    uses_lite_red,
+    LITE_TDD_MIGRATION_RULES, RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red,
+    required_cases, requires_red, revalidate_red, uses_lite_red, verified_red,
 )
 from worker_config import (
     FEATURE_AUTO_REWORK_LIMITS, FEATURE_TOTAL_REWORK_LIMIT, Settings, check_slot, legacy_service,
@@ -56,7 +55,7 @@ STAGES = {
 NEXT_STAGE = {"created": "prepare", "prepared": "implement", "implemented": "compile",
               "compiled": "test", "tested": "review"}
 FIXABLE = {"compile_failed", "tests_failed", "review_changes", "asset_metadata", "tdd_green_failed", "tdd_red_failed",
-           "test_scope_invalid"}
+           "tdd_red_revalidation_failed", "test_scope_invalid"}
 TERMINAL = {"completed", "cancelled", "failed"}
 RETRYABLE = {"git_failed", "timeout", "unity_changed", "workspace_in_use", "license_failed", "package_failed",
              "startup_failed", "test_execution_failed", "not_run", "unsupported", "review_blocked", "dirty_workspace",
@@ -114,12 +113,18 @@ def validation_reset(task):
 def validate_lite_candidate_tests(ctx, selection):
     flexible = bool(ctx.task.get("flexible_development"))
     planning = ctx.task["planning"]
-    if uses_lite_red(ctx.task) and selection != planning["test_selection"]:
-        raise ValueError("Keep the approved fixture scope for tests run before implementation")
     if flexible and not selection and planning.get("test_selection"):
         raise ValueError("Provide the final test scope for a task planned with automated tests")
     allowed = dict.fromkeys(ctx.settings.test_modes) if flexible else ctx.settings.test_assemblies
     validate_lite_test_selection(selection, allowed, planning["manual_validation"], allow_unlisted_assemblies=flexible)
+    if uses_lite_red(ctx.task):
+        approved = {(mode, scope["assembly"], fixture)
+                    for mode, scopes in planning["test_selection"].items() for scope in scopes
+                    for fixture in scope["fixtures"]}
+        selected = {(mode, scope["assembly"], fixture)
+                    for mode, scopes in selection.items() for scope in scopes for fixture in scope["fixtures"]}
+        if not approved <= selected:
+            raise ValueError("Keep the approved fixtures for tests run before implementation")
 
 
 def stage_finalizes_with_job(task, action):
@@ -138,16 +143,25 @@ def is_review_rework(task):
 
 
 def needs_red_revalidation(task, *, review_rework=False):
-    if not (uses_lite_red(task) and task["current_stage"] == "fix" and task["lease"]
+    stage = task["current_stage"]
+    if not (uses_lite_red(task) and stage in {"implement", "fix"} and task["lease"]
             and task.get("approved_plan_digest") and (task.get("tdd_red") or {}).get("runs")
             and bool(task.get("rework_pending")) == review_rework and not task.get("commit_sha")):
         return False
-    if review_rework and not is_review_rework(task):
+    if review_rework and (stage != "fix" or not is_review_rework(task)):
         return False
     failure = task["failure_kind"]
     if task.get("red_revalidation_tree") or task.get("resume_red_revalidation"):
         return failure in RETRYABLE | {"recovered"}
-    return failure == "tdd_scope_invalid" and task["error_message"] == RED_SCOPE_CHANGED
+    previous = (task.get("implementation_result") or {}).get("git_summary") or {}
+    return (stage == "fix" and (review_rework or previous.get("tree"))
+            and failure == "tdd_scope_invalid" and task["error_message"] == RED_SCOPE_CHANGED)
+
+
+def assert_lite_red_deliverable(ctx, candidate, proof):
+    paths = ctx.workspace.git.paths_between(ctx, proof["test_tree"], candidate)
+    if set(paths).issubset(proof.get("candidate_only_test_paths", ())):
+        raise StageError("no_changes", "The candidate only changes Unity tests")
 
 
 def local_fix_count(task):
@@ -472,7 +486,12 @@ class DevelopmentWorker:
                 return "test"
             if staged_feature and stage == "review" and failure == "review_changes":
                 return None
-            if failure in FIXABLE and local_fix_count(task) < self.cfg.pools[task["pool_id"]].policy.max_fixes:
+            lite_fixture_repair = (stage in {"implement", "fix"} and uses_lite_red(task)
+                                   and (task.get("tdd_red") or {}).get("runs")
+                                   and (failure == "agent_failed" and stage == "fix"
+                                        or failure == "tdd_scope_invalid" and task["error_message"] == RED_SCOPE_CHANGED))
+            if ((failure in FIXABLE or lite_fixture_repair)
+                    and local_fix_count(task) < self.cfg.pools[task["pool_id"]].policy.max_fixes):
                 return "fix"
             if failure == "unity_changed" and stage in {"compile", "test"}:
                 return "compile"
@@ -1169,15 +1188,13 @@ class DevelopmentWorker:
                     info["previous_implementation_paths"] = summary.get("paths", [])
         require_red = requires_red(task)
         red = None
-        if lite_red and task["implementation_attempt"]:
-            red = assert_test_files_unchanged(ctx, git.snapshot(ctx, task).tree)
+        if lite_red and (task["implementation_attempt"] or task.get("tdd_red")):
+            red = verified_red(ctx)
         elif require_red:
             red = prepare_red(ctx, info, self.run_unity_for_revision)
         if red:
             info["verified_red"] = self.clean_output(red)
-        refreshable_tests = lite_red and diagnostics and (
-            diagnostics.get("kind") in {"tests_failed", "tdd_green_failed"}
-            or diagnostics.get("kind") == "rework_requested" and is_review_rework(task))
+        refreshable_tests = lite_red and red and not red.get("coverage_only")
         try:
             options = {"superpowers": True} if (
                 task.get("workflow_id") or getattr(ctx.settings, "superpowers_skills", None)
@@ -1202,27 +1219,17 @@ class DevelopmentWorker:
                 if red:
                     rules += "\nUse the verified assertion and runtime data as evidence."
                     if refreshable_tests:
-                        rules += (" Keep the approved cases and their expected failure assertions. "
-                                  "Existing approved test sources can be corrected. The Worker will run "
-                                  "the revised tests against the original baseline before verifying the candidate.")
+                        rules += "\n" + LITE_TDD_MIGRATION_RULES
                     else:
                         rules += " Preserve the tests prepared for the red step."
                     if flexible:
-                        rules += " Return null for test_selection to keep the approved fixture scope."
+                        rules += " Return null for test_selection to keep the current fixture scope."
                 result = ctx.workspace.agent.execute(
                     ctx, rules + "\n\n" + json.dumps(info, ensure_ascii=False), **options)
         except StageError as error:
             ctx.save(agent_session_id=error.result.get("session_id"))
             raise
         ctx.save(agent_session_id=result.get("session_id"))
-        snapshot = git.snapshot(ctx, ctx.task)
-        if red:
-            try:
-                assert_test_files_unchanged(ctx, snapshot.tree)
-            except StageError as error:
-                if not (refreshable_tests and error.kind == "tdd_scope_invalid" and str(error) == RED_SCOPE_CHANGED):
-                    raise
-                red = self.revalidate_lite_red(ctx, snapshot.tree)
         selection = result.get("test_selection")
         if flexible and selection is not None:
             selection = {mode: scopes for mode, scopes in selection.items() if scopes}
@@ -1230,16 +1237,35 @@ class DevelopmentWorker:
                 validate_lite_candidate_tests(ctx, selection)
             except ValueError as error:
                 raise StageError("test_scope_invalid", str(error), result={"test_selection": selection}) from error
+        selection_update = {"test_selection": selection} if flexible and selection is not None else {}
+        snapshot = git.snapshot(ctx, ctx.task)
+        if red:
+            try:
+                assert_test_files_unchanged(ctx, snapshot.tree)
+            except StageError as error:
+                if not (refreshable_tests and error.kind == "tdd_scope_invalid" and str(error) == RED_SCOPE_CHANGED):
+                    raise
+                if selection is None:
+                    compared = red.get("candidate_test_tree", red["test_tree"])
+                    new_sources = [path for path in git.paths_between(ctx, compared, snapshot.tree, diff_filter="A")
+                                   if path.casefold().endswith(".cs") and in_test_directories(path, red)]
+                    if new_sources:
+                        raise StageError("test_scope_invalid", "Select the Green fixtures for the added Unity test sources",
+                                         result={"test_paths": new_sources})
+                if selection_update:
+                    ctx.save(**selection_update)
+                red = self.revalidate_lite_red(ctx, snapshot.tree)
         if task.get("workflow_id"):
             paths = git.paths_between(ctx, task_checkout(task), snapshot.tree)
             if not flexible and not require_red and any(path.lower().endswith((".cs", ".asmdef", ".asmref")) for path in paths):
                 raise StageError("plan_evidence_invalid", "Script or assembly changes require a Unity test scope")
         else:
             paths = snapshot.changes
-        if (not paths or (lite_red and snapshot.tree == red["test_tree"])
+        if lite_red:
+            assert_lite_red_deliverable(ctx, snapshot.tree, red)
+        if (not paths
                 or (task.get("workflow_id") and not require_red and snapshot.tree == task.get("rework_base_tree"))):
             raise StageError("no_changes", "Codex finished without a deliverable Git change", result=result)
-        selection_update = {"test_selection": selection} if flexible and selection is not None else {}
         implementation = {**result, "changed_files": [entry["path"] for entry in snapshot.changes]}
         if named:
             subject = clean_git_subject(implementation.pop("git_subject", None), redact=self.redact_git_metadata)
@@ -1277,7 +1303,7 @@ class DevelopmentWorker:
         try:
             return revalidate_red(ctx, candidate, self.validate_resident_red)
         except StageError as error:
-            if error.kind not in {"tdd_red_failed", "compile_failed", "not_run", "tests_failed"}:
+            if error.kind not in {"tdd_red_failed", "tdd_scope_invalid", "compile_failed", "not_run", "tests_failed"}:
                 raise
             raise StageError("tdd_red_revalidation_failed", f"Revised tests did not reproduce the approved failure: {error}",
                              error.exit_code, error.result) from error
@@ -1310,6 +1336,7 @@ class DevelopmentWorker:
                                         ctx.workspace.git.paths_between(ctx, previous, snapshot.tree))):
                     raise StageError("workspace_changed", "Candidate differs from the failed Unity validation outside tests")
             proof = self.revalidate_lite_red(ctx, snapshot.tree)
+            assert_lite_red_deliverable(ctx, snapshot.tree, proof)
             implementation = {"success": True, "summary": "Revalidated the corrected Unity reproduction",
                               "changed_files": [entry["path"] for entry in snapshot.changes]}
             ctx.save(**validation_reset(ctx.task), revision=snapshot.tree, tdd_red=proof,

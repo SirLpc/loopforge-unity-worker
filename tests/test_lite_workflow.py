@@ -300,6 +300,92 @@ class LiteWorkflowTests(unittest.TestCase):
         test = unity.settings.project / "Assets/TddTests/GreetingTest.cs"
         return options.get("expected_failures") and test.read_text().strip() == "corrected greeting"
 
+    def test_lite_revalidates_fixture_edits_in_the_first_implementation(self):
+        case = self.prepare_fixture_correction()
+        source = self.project / "Assets/TddTests/GreetingTest.cs"
+
+        def migrate_fixture(ctx, prompt, **options):
+            self.assertNotIn("previous_failure", json.loads(prompt.rsplit("\n\n", 1)[1]))
+            (self.project / "hello.txt").write_text("corrected greeting\n")
+            source.write_text("corrected greeting\n")
+            return {"success": True, "summary": "Migrate behavior and fixture together"}
+
+        with patch.object(self.agent, "execute", side_effect=migrate_fixture) as agent:
+            job = self.stage("run")
+        self.assertEqual(agent.call_count, 1)
+        task = self.task()
+        self.assertEqual(task["tdd_red"]["runs"][0]["expected_failures"], [case])
+        self.assertEqual(task["test_report"]["playmode"]["runs"][0]["passed"], 1)
+        self.assertEqual(task["verification"]["test_job_id"], job["job_id"])
+
+    def test_lite_repairs_a_candidate_fixture_that_cannot_compile_on_the_baseline(self):
+        from unity_executor import UnityExecutor
+
+        case = self.prepare_fixture_correction()
+        source = self.project / "Assets/TddTests/GreetingTest.cs"
+        extra = self.project / "Assets/TddTests/CandidateCoverage.cs"
+        run = UnityExecutor.run
+        probes = []
+
+        def migrate_fixture(ctx, prompt, **options):
+            failure = json.loads(prompt.rsplit("\n\n", 1)[1]).get("previous_failure")
+            candidate = self.project / "hello.txt"
+            if failure:
+                self.assertEqual(failure["kind"], "tdd_red_revalidation_failed")
+                self.assertEqual(candidate.read_text(), "corrected greeting\n")
+                self.assertIn("Missing candidate API", failure["message"])
+            candidate.write_text("corrected greeting\n")
+            source.write_text("corrected greeting\n" if failure else "new API only\n")
+            extra.write_text("coverage that requires the new API\n")
+            extra.with_suffix(".cs.meta").write_text("guid: " + "e" * 32 + "\n")
+            return {"success": True, "summary": "Migrate behavior and fixture together", "test_selection": {
+                "playmode": [{"assembly": "PlayTests", "fixtures": ["Game.UnitTests", "Game.CandidateCoverage"]}],
+            }}
+
+        def run_unity(unity, ctx, mode, **options):
+            if options.get("expected_failures"):
+                self.assertFalse(extra.exists())
+                probes.append(source.read_text().strip())
+                if probes[-1] == "new API only":
+                    raise StageError("compile_failed", "Missing candidate API")
+            if options.get("required_passes"):
+                self.assertTrue(extra.exists())
+            return run(unity, ctx, mode, **options)
+
+        with (patch.object(self.agent, "execute", side_effect=migrate_fixture),
+              patch.object(UnityExecutor, "run", run_unity)):
+            job = self.stage("run")
+        task = self.task()
+        self.assertEqual(probes, ["new artwork greeting", "new API only", "corrected greeting"])
+        self.assertEqual(task["retry_count"], 1)
+        self.assertEqual(task["tdd_red"]["runs"][0]["expected_failures"], [case])
+        green = task["test_report"]["playmode"]["runs"][0]
+        self.assertEqual(green["scope"]["fixtures"], ["Game.UnitTests", "Game.CandidateCoverage"])
+        self.assertEqual(green["passed"], 2)
+        self.assertEqual(task["verification"]["test_job_id"], job["job_id"])
+        self.assertTrue(extra.is_file())
+
+    def test_lite_retries_an_initial_implementation_rejected_by_an_old_worker(self):
+        from unity_tdd import RED_SCOPE_CHANGED
+
+        self.prepare_fixture_correction()
+        source = self.project / "Assets/TddTests/GreetingTest.cs"
+
+        def migrate_fixture(ctx, prompt, **options):
+            (self.project / "hello.txt").write_text("corrected greeting\n")
+            source.write_text("corrected greeting\n")
+            return {"success": True, "summary": "Migrate behavior and fixture together"}
+
+        with (patch.object(self.agent, "execute", side_effect=migrate_fixture),
+              patch.object(DevelopmentWorker, "revalidate_lite_red",
+                           side_effect=StageError("tdd_scope_invalid", RED_SCOPE_CHANGED))):
+            failed = self.stage("run", expected="failed")
+        self.assertEqual(failed["failure_kind"], "tdd_scope_invalid")
+        self.assertEqual(self.task()["current_stage"], "implement")
+        with patch.object(self.agent, "execute", side_effect=migrate_fixture):
+            retry = self.stage("run", after_job=failed["job_id"])
+        self.assertEqual(self.task()["verification"]["test_job_id"], retry["job_id"])
+
     def test_lite_reverifies_a_corrected_fixture_in_the_resident_project(self):
         from unity_executor import UnityExecutor
 

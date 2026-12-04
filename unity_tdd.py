@@ -16,6 +16,16 @@ run it before implementation. Use a null expected_message for additional passing
 regression tests. For a coverage-only rework, declare the new cases with null messages and preserve
 existing test files. Leave assembly definition and reference files intact."""
 
+LITE_TDD_MIGRATION_RULES = """Keep the approved reproduction case names, behavior assertions and expected failure messages.
+Production and test code can change together after Red. Use a stable entry point or a test setup adapter
+when production APIs change. Revised reproduction sources must compile and reproduce the approved assertions
+on the original baseline before they can be used to verify the candidate. Put tests that require the new
+API in new test files so the Worker can keep them out of the baseline replay and run them on the candidate.
+Keep shared setup needed for Red in the existing reproduction sources. For added test sources,
+select the Green fixtures they cover and retain the approved fixtures in the candidate selection."""
+
+ASSEMBLY_FILES = (".asmdef", ".asmref", ".asmdef.meta", ".asmref.meta")
+
 
 def in_test_directories(path, proof):
     roots = set(proof["test_directories"]) | set(proof.get("assembly_boundaries", ()))
@@ -56,7 +66,8 @@ def verified_red(ctx):
 
 def assert_test_files_unchanged(ctx, tree):
     proof = verified_red(ctx)
-    paths = ctx.workspace.git.paths_between(ctx, proof["test_tree"], tree)
+    verified_tree = proof.get("candidate_test_tree", proof["test_tree"])
+    paths = ctx.workspace.git.paths_between(ctx, verified_tree, tree)
     if proof.get("coverage_only") and paths:
         raise StageError("tdd_scope_invalid", "Coverage-only rework changed the workspace after adding tests")
     if any(in_test_directories(path, proof) for path in paths):
@@ -69,16 +80,33 @@ def revalidate_red(ctx, candidate, validate):
     if not uses_lite_red(ctx.task) or proof.get("coverage_only"):
         raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED)
     git = ctx.workspace.git
-    paths = [path for path in git.paths_between(ctx, proof["test_tree"], candidate)
+    baseline = proof["test_tree"]
+    paths = [path for path in git.paths_between(ctx, baseline, candidate)
              if in_test_directories(path, proof)]
-    if not paths or any(not path.lower().endswith(".cs") for path in paths):
-        raise StageError("tdd_scope_invalid", RED_SCOPE_CHANGED, result={"test_paths": paths})
-    tree = git.replace_test_sources(ctx, proof["test_tree"], candidate, paths)
-    if set(git.paths_between(ctx, proof["test_tree"], tree)) != set(paths):
+    added = set(git.paths_between(ctx, baseline, candidate, diff_filter="A")).intersection(paths)
+    revised = [path for path in paths if path not in added]
+    if any(path.casefold().endswith(ASSEMBLY_FILES) for path in paths):
+        raise StageError("tdd_scope_invalid", "Keep the approved test assembly boundaries during Red revalidation",
+                         result={"test_paths": paths})
+    if any(not path.casefold().endswith(".cs") for path in revised):
+        raise StageError("tdd_scope_invalid", "Existing fixture changes for Red revalidation must be C# source edits",
+                         result={"test_paths": revised})
+
+    proof = {**proof}
+    if added:
+        proof["candidate_test_tree"] = candidate
+        proof["candidate_only_test_paths"] = sorted(added)
+    else:
+        proof.pop("candidate_test_tree", None)
+        proof.pop("candidate_only_test_paths", None)
+    if not revised:
+        return proof
+    tree = git.replace_test_sources(ctx, baseline, candidate, revised)
+    if set(git.paths_between(ctx, baseline, tree)) != set(revised):
         raise StageError("tdd_scope_invalid", "The red test tree differs outside the revised test sources")
 
     cases = [case for case in proof["cases"] if case["expected_message"] is not None]
-    groups = approved_cases(cases, ctx.task["test_selection"])
+    groups = approved_cases(cases, ctx.task["planning"]["test_selection"])
     if not groups:
         raise StageError("tdd_red_failed", "Red revalidation requires approved failing cases")
     runs = []
@@ -136,7 +164,7 @@ def prepare_red(ctx, briefing, run_unity):
         after = git.snapshot(ctx, ctx.task, check_meta=True).tree
         paths = git.paths_between(ctx, draft["base_tree"], after)
         if any(not in_test_directories(path, draft)
-               or path.casefold().endswith((".asmdef", ".asmref", ".asmdef.meta", ".asmref.meta")) for path in paths):
+               or path.casefold().endswith(ASSEMBLY_FILES) for path in paths):
             raise StageError("tdd_scope_invalid", "Production code or assembly ownership changed during Unity test authoring")
         cases = result["cases"]
         if not cases or not any(path.casefold().endswith(".cs") for path in paths):

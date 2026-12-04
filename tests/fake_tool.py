@@ -38,12 +38,20 @@ if "-batchmode" in args:
         failure = "<failure><message>Expected updated greeting</message></failure>" if failed else ""
         outcome = "Failed" if failed else "Passed"
         case = f'<test-case result="{outcome}" />'
+        extra_passes = 0
         if "-assemblyNames" in args:
             case_name = "OtherTest" if (root / "omitted_test").exists() else "Runs"
+            extra = ""
+            if "Game\\.CandidateCoverage" in argument("-testFilter"):
+                assert target.with_name("CandidateCoverage.cs").is_file()
+                extra = ('<test-case result="Passed" fullname="Game.CandidateCoverage.Runs" '
+                         'classname="Game.CandidateCoverage" />')
+                extra_passes = 1
             case = (f'<test-suite type="Assembly" name="{argument("-assemblyNames")}.dll">'
-                    f'<test-case result="{outcome}" fullname="Game.UnitTests.{case_name}" classname="Game.UnitTests">{failure}</test-case></test-suite>')
+                    f'<test-case result="{outcome}" fullname="Game.UnitTests.{case_name}" classname="Game.UnitTests">{failure}</test-case>'
+                    f'{extra}</test-suite>')
         Path(argument("-testResults")).write_text(
-            f'<test-run result="{outcome}" total="1" passed="{int(not failed)}" failed="{int(failed)}">'
+            f'<test-run result="{outcome}" total="{1 + extra_passes}" passed="{int(not failed) + extra_passes}" failed="{int(failed)}">'
             f'{case}</test-run>', encoding="utf-8",
         )
 elif args == ["--version"]:
