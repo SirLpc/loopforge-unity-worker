@@ -525,6 +525,135 @@ class FeatureContextTests(unittest.TestCase):
                   patch.dict(meta, sha256=hashlib.sha256(raw).hexdigest()), self.assertRaises(ContextError)):
                 self.context()
 
+    def test_deleted_run_retries_a_legacy_dirty_release_only_once(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        from workflow_approval import signature
+
+        task = {"task_id": self.task_id, "run_id": self.run_id, "status": "failed", "lease": True,
+                "job_action": "release", "job_status": "failed", "job_id": self.test_job_id,
+                "job_failure_kind": "dirty_workspace", "job_archives_deleted_run": False,
+                "can_archive_on_delete": True}
+        requests = []
+
+        terminal_status = "cancelled"
+
+        def platform(path):
+            if path == "/api/tasks":
+                return [{"runId": self.run_id, "status": terminal_status}]
+            self.assertEqual(path, f"/api/runs/{self.run_id}/wait?timeoutSec=0")
+            raise HTTPError(path, 404, "Not Found", {}, BytesIO(b'{"error":"run not found"}'))
+
+        def worker(path, body=None):
+            if body is None:
+                return {"tasks": [task]}
+            requests.append((path, body))
+
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(requests, [])
+        terminal_status = "failed"
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        [(path, body)] = requests
+        self.assertEqual(path, f"/api/v1/tasks/{self.task_id}/release-deleted?after_job={self.test_job_id}")
+        self.assertEqual(body["workflow_run_id"], self.run_id)
+        self.assertEqual(body["project_id"], PROJECT)
+        claims = {"action": "release-deleted", "task_id": self.task_id, "after_job": self.test_job_id,
+                  **{key: body[key] for key in ("request_id", "project_id", "workflow_run_id")}}
+        self.assertEqual(body["signature"], signature(claims, body["issued_at"], self.key))
+        with patch.dict(task, job_archives_deleted_run=True):
+            self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        with patch.dict(task, job_failure_kind="workspace_in_use"):
+            self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(len(requests), 1)
+
+    def test_cancelled_run_uses_regular_release_with_an_older_worker(self):
+        task = {"task_id": self.task_id, "run_id": self.run_id, "status": "failed", "lease": True,
+                "job_action": "run", "job_status": "failed", "job_id": self.test_job_id,
+                "can_archive_on_delete": True}
+        requests = []
+
+        def platform(path):
+            return {"runId": self.run_id, "projectId": PROJECT, "terminal": True, "status": "cancelled"}
+
+        def worker(path, body=None):
+            if body is None:
+                return {"tasks": [task]}
+            requests.append((path, body))
+
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        [(path, body)] = requests
+        self.assertEqual(path, f"/api/v1/tasks/{self.task_id}/release?after_job={self.test_job_id}")
+        self.assertEqual(set(body), {"request_id"})
+
+    def test_cancelled_run_stops_active_work_before_archiving(self):
+        task = {"task_id": self.task_id, "run_id": self.run_id, "status": "implementing", "lease": True,
+                "job_action": "run", "job_status": "running", "job_id": self.test_job_id,
+                "can_archive_on_cancel": False, "cancel_requested": False}
+        requests = []
+        terminal = False
+
+        def platform(path):
+            self.assertEqual(path, f"/api/runs/{self.run_id}/wait?timeoutSec=0")
+            return {"runId": self.run_id, "projectId": PROJECT, "terminal": terminal, "status": "cancelled"}
+
+        def worker(path, body=None):
+            if body is None:
+                return {"tasks": [task]}
+            requests.append(path)
+
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(requests, [])
+        terminal = True
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(requests, [f"/api/v1/tasks/{self.task_id}/cancel?after_job={self.test_job_id}"])
+        task["cancel_requested"] = True
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(len(requests), 1)
+        task.update(status="cancelled", job_status="cancelled", can_archive_on_cancel=True)
+        self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+        self.assertEqual(requests[1:], [f"/api/v1/tasks/{self.task_id}/release-cancelled?after_job={self.test_job_id}"])
+
+    def test_cancelled_run_retries_an_earlier_dirty_release_with_a_signed_archive(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        from workflow_approval import signature
+
+        task = {"task_id": self.task_id, "run_id": self.run_id, "status": "cancelled", "lease": True,
+                "job_action": "release", "job_status": "failed", "job_id": self.test_job_id,
+                "job_failure_kind": "dirty_workspace", "can_archive_on_cancel": True}
+        requests = []
+        deleted = False
+
+        def platform(path):
+            if path == "/api/tasks":
+                return [{"runId": self.run_id, "status": "cancelled"}]
+            if deleted:
+                raise HTTPError(path, 404, "Not Found", {}, BytesIO(b'{"error":"run not found"}'))
+            return {"runId": self.run_id, "projectId": PROJECT, "terminal": True, "status": "cancelled"}
+
+        def worker(path, body=None):
+            if body is None:
+                return {"tasks": [task]}
+            requests.append((path, body))
+
+        for deleted in (False, True):
+            with self.subTest(deleted=deleted):
+                requests.clear()
+                self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+                self.assertEqual(len(requests), 1)
+                [(path, body)] = requests
+                self.assertEqual(path, f"/api/v1/tasks/{self.task_id}/release-cancelled?after_job={self.test_job_id}")
+                self.assertEqual(body["workflow_run_id"], self.run_id)
+                self.assertEqual(body["project_id"], PROJECT)
+                claims = {"action": "release-cancelled", "task_id": self.task_id, "after_job": self.test_job_id,
+                          **{key: body[key] for key in ("request_id", "project_id", "workflow_run_id")}}
+                self.assertEqual(body["signature"], signature(claims, body["issued_at"], self.key))
+                with patch.dict(task, job_archives_cancelled_run=True):
+                    self.relay.reconcile_worker_tasks(platform, worker, PROJECT, approval_key=self.key)
+                self.assertEqual(len(requests), 1)
+
     def test_auto_rework_uses_the_frozen_acceptance_target_for_current_review_only(self):
         self.check_auto_rework("Dispose SerializedObject.")
 

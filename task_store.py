@@ -187,7 +187,12 @@ class Store:
                 )
                 SELECT tasks.id, tasks.lease, json_extract(tasks.data, '$.workflow_run_id'),
                        json_extract(tasks.data, '$.status'), json_extract(tasks.data, '$.cancel_requested'),
-                       jobs.id, jobs.status, json_extract(jobs.data, '$.action')
+                       jobs.id, jobs.status, json_extract(jobs.data, '$.action'),
+                       json_extract(jobs.data, '$.failure_kind'),
+                       json_extract(jobs.data, '$.archives_deleted_run'),
+                       json_extract(jobs.data, '$.archives_cancelled_run'),
+                       json_extract(tasks.data, '$.task_type') = 'development'
+                           AND json_extract(tasks.data, '$.approval') IS NULL
                 FROM candidates JOIN tasks USING (id)
                 JOIN jobs ON jobs.id = json_extract(tasks.data, '$.job_id')
                 WHERE json_extract(tasks.data, '$.workflow_project_id') = ?
@@ -195,8 +200,13 @@ class Store:
             """, (project_id,))
             return [{"task_id": task_id, "lease": bool(lease), "run_id": run_id, "status": status,
                      "cancel_requested": bool(cancel), "job_id": job_id, "job_status": job_status,
-                     "job_action": action}
-                    for task_id, lease, run_id, status, cancel, job_id, job_status, action in rows]
+                     "job_action": action, "job_failure_kind": failure_kind,
+                     "job_archives_deleted_run": bool(archives_deleted),
+                     "job_archives_cancelled_run": bool(archives_cancelled),
+                     "can_archive_on_delete": bool(can_archive) and status == "failed",
+                     "can_archive_on_cancel": bool(can_archive) and status in {"failed", "cancelled"}}
+                    for (task_id, lease, run_id, status, cancel, job_id, job_status, action,
+                         failure_kind, archives_deleted, archives_cancelled, can_archive) in rows]
 
     @staticmethod
     def has_queued(db, pool_id=None):

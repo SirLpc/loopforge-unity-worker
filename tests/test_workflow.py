@@ -278,6 +278,69 @@ class WorkflowFixture(unittest.TestCase):
 
 
 class WorkflowTests(WorkflowFixture):
+    def test_deleted_loop_release_archives_a_failed_task_and_restores_local_work(self):
+        self.check_loop_release_archives_local_work("deleted")
+
+    def test_cancelled_loop_release_archives_local_work(self):
+        self.check_loop_release_archives_local_work("cancelled")
+
+    def check_loop_release_archives_local_work(self, reason):
+        from workflow_approval import signature
+
+        key = "cleanup-test-signing-key-" * 2
+        with patch.dict(os.environ, UNITY_WORKER_WORKFLOW_APPROVAL_KEY=key), self.staged_client() as client:
+            task_id = self.accepted_staged_plan(client)
+            if reason == "deleted":
+                store = client.app.state.worker.store
+                with store.connect(write=True) as db:
+                    task = store.task(db, task_id)
+                    task.update(status="failed", current_stage="fix", failure_kind="agent_failed")
+                    store.save_task(db, task)
+
+            greeting = self.project / "hello.txt"
+            greeting.write_text("staged change\n")
+            git(self.project, "add", "hello.txt")
+            greeting.write_text("unstaged change\n")
+            extra = self.project / "extra.txt"
+            extra.write_text("untracked work\n")
+            if reason == "cancelled":
+                self.assertEqual(self.stage(client, task_id, "cancel")["status"], "succeeded")
+                self.assertEqual(self.task(client, task_id)["status"], "cancelled")
+            ordinary_release = self.stage(client, task_id, "release")
+            self.assertEqual(ordinary_release["failure_kind"], "dirty_workspace")
+            self.assertTrue(self.task(client, task_id)["lease"])
+            [listed] = client.get("/api/v1/workflow-tasks", params={"project_id": "Game-1"}).json()["tasks"]
+            self.assertEqual(listed["job_failure_kind"], "dirty_workspace")
+            self.assertEqual(listed["can_archive_on_delete"], reason == "deleted")
+            self.assertFalse(listed["job_archives_deleted_run"])
+
+            predecessor = ordinary_release["job_id"]
+            body = {"request_id": str(uuid4()), "project_id": "Game-1", "workflow_run_id": "run-feature-41"}
+            issued = int(time.time())
+            claims = {"action": f"release-{reason}", "task_id": task_id, "after_job": predecessor, **body}
+            path = f"/api/v1/tasks/{task_id}/release-{reason}?after_job={predecessor}"
+            invalid = client.post(path, json={**body, "issued_at": issued, "signature": "a" * 64})
+            self.assertEqual(invalid.status_code, 403)
+            self.assertTrue(listed["can_archive_on_cancel"])
+            self.assertFalse(listed["job_archives_cancelled_run"])
+            self.assertEqual(greeting.read_text(), "unstaged change\n")
+
+            payload = {**body, "issued_at": issued, "signature": signature(claims, issued, key)}
+            admitted = client.post(path, json=payload)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            job = self.wait(client, admitted.json()["job_id"])
+            self.assertEqual(job["status"], "succeeded", job)
+            self.assertFalse(self.task(client, task_id)["lease"])
+            self.assertEqual(client.get("/api/v1/pools").json()["pools"][0]["slots"][0]["status"], "idle")
+            self.assertEqual(git(self.project, "status", "--porcelain"), "")
+            self.assertEqual(client.post(path, json=payload).json()["job_id"], job["job_id"])
+            archive = job["stage_result"]["stash"]
+            self.assertEqual(git(self.project, "rev-parse", archive["ref"]), archive["commit"])
+            git(self.project, "stash", "apply", "--index", archive["ref"])
+            self.assertEqual(git(self.project, "show", ":hello.txt"), "staged change")
+            self.assertEqual(greeting.read_text(), "unstaged change\n")
+            self.assertEqual(extra.read_text(), "untracked work\n")
+
     def test_staged_implement_retries_transient_failure_only_on_the_frozen_clean_checkout(self):
         with self.staged_client() as client:
             task = self.accepted_staged_plan(client)

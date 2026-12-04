@@ -55,6 +55,25 @@ class WorkspaceTests(unittest.TestCase):
         ctx = SimpleNamespace(run=run, directory=logs)
         return GitWorkspace(cfg), ctx, remote, project
 
+    def test_failed_task_archive_preserves_files_with_git_clean_filters(self):
+        from process_runner import StageError
+
+        with test_directory() as root:
+            workspace, ctx, _, project = self.workspace(root)
+            git(project, "config", "filter.lossy.clean", "sed 's/PRIVATE.*//'")
+            (project / ".gitattributes").write_text("hello.txt filter=lossy\n")
+            git(project, "add", ".gitattributes")
+            git(project, "commit", "-m", "Configure a clean filter")
+            git(project, "switch", "-c", "ai/task-filtered")
+            ctx.task = {"task_branch": "ai/task-filtered", "base_commit": git(project, "rev-parse", "HEAD"),
+                        "task_id": str(uuid4()), "workflow_run_id": "run-890"}
+            original = "edited PRIVATE-filtered text\n"
+            (project / "hello.txt").write_text(original)
+            with self.assertRaisesRegex(StageError, "Git filters"):
+                workspace.archive_task_changes(ctx, "deleted")
+            self.assertEqual((project / "hello.txt").read_text(), original)
+            self.assertEqual(git(project, "stash", "list"), "")
+
     def test_git_uses_a_fresh_hooks_directory_outside_the_checkout(self):
         with test_directory() as root:
             workspace, ctx, _, project = self.workspace(root)

@@ -21,6 +21,7 @@ from uuid import UUID, NAMESPACE_URL, uuid5
 
 from git_naming import valid_task_branch
 from integrations.loopforge.worker_client import lite_planning_profile, manual_retest_result
+from workflow_approval import signature
 
 
 CONTEXT_TTL_SECONDS = 10
@@ -431,15 +432,24 @@ def reject_failed_feature_check(platform_call, worker_call, project_id, listed_t
                                                   "reworkCount": check_run.get("reworkCount", 0)}})
 
 
-def reconcile_worker_tasks(platform_call, worker_call, project_id):
+def reconcile_worker_tasks(platform_call, worker_call, project_id, approval_key=None):
     logger = logging.getLogger(__name__)
     tasks = worker_call("/api/v1/workflow-tasks?" + urlencode({"project_id": project_id}))["tasks"]
+    platform_statuses = None
     for task in tasks:
         run_id = task["run_id"]
         if not isinstance(run_id, str) or not re.fullmatch(r"run-[A-Za-z0-9_-]{1,120}", run_id):
             continue
-        # Failed releases and uncertain process exits require inspection.
-        if task["status"] == "recovery_required" or task["job_action"] == "release":
+        if task["status"] == "recovery_required":
+            continue
+        can_archive = approval_key and task["lease"]
+        can_archive_deleted = can_archive and task.get("can_archive_on_delete")
+        can_archive_cancelled = can_archive and task.get("can_archive_on_cancel")
+        retry_release = task["job_action"] == "release"
+        if retry_release and not ((can_archive_deleted or can_archive_cancelled) and task["job_status"] == "failed"
+                                  and task.get("job_failure_kind") == "dirty_workspace"
+                                  and not task.get("job_archives_deleted_run")
+                                  and not task.get("job_archives_cancelled_run")):
             continue
         if task["job_status"] in {"queued", "running"}:
             if task["cancel_requested"] or task["job_action"] == "recover":
@@ -452,10 +462,35 @@ def reconcile_worker_tasks(platform_call, worker_call, project_id):
         try:
             reason = run_cleanup_reason(platform_call, run_id, project_id)
             if reason:
+                archive_reason = None
+                if action == "release":
+                    if reason == "cancelled" and can_archive_cancelled:
+                        archive_reason = "cancelled"
+                    elif reason == "deleted" and (can_archive_deleted or can_archive_cancelled):
+                        # The retained Task records the outcome when the Run was removed.
+                        if platform_statuses is None:
+                            platform_statuses = {}
+                            for item in platform_call("/api/tasks"):
+                                if isinstance(item, dict) and isinstance(item.get("runId"), str):
+                                    platform_statuses.setdefault(item["runId"], set()).add(item.get("status"))
+                        statuses = platform_statuses.get(run_id)
+                        if statuses == {"failed"} and can_archive_deleted:
+                            archive_reason = "deleted"
+                        elif statuses == {"cancelled"} and can_archive_cancelled:
+                            archive_reason = "cancelled"
+                if retry_release and not archive_reason:
+                    continue
+                operation = f"release-{archive_reason}" if archive_reason else action
                 task_id, job_id = str(UUID(task["task_id"])), str(UUID(task["job_id"]))
-                request_id = str(uuid5(NAMESPACE_URL, f"unity-worker:{reason}-run:{task_id}:{job_id}:{action}"))
-                worker_call(f"/api/v1/tasks/{task_id}/{action}?after_job={job_id}", {"request_id": request_id})
-                logger.info("Requested Worker %s for task %s after %s was %s", action, task_id, run_id, reason)
+                request_id = str(uuid5(NAMESPACE_URL, f"unity-worker:{reason}-run:{task_id}:{job_id}:{operation}"))
+                body = {"request_id": request_id}
+                if archive_reason:
+                    body.update(project_id=project_id, workflow_run_id=run_id)
+                    issued = int(time.time())
+                    claims = {"action": operation, "task_id": task_id, "after_job": job_id, **body}
+                    body.update(issued_at=issued, signature=signature(claims, issued, approval_key))
+                worker_call(f"/api/v1/tasks/{task_id}/{operation}?after_job={job_id}", body)
+                logger.info("Requested Worker %s for task %s after %s was %s", operation, task_id, run_id, reason)
             elif (task["job_action"] == "review" and task["job_status"] == task["status"] == "failed"
                   and task["lease"] and not task["cancel_requested"]):
                 reject_failed_feature_check(platform_call, worker_call, project_id, task)
@@ -468,10 +503,10 @@ def reconcile_worker_tasks(platform_call, worker_call, project_id):
             logger.warning("Could not reconcile Worker task for %s", run_id)
 
 
-def watch_worker_tasks(stopping, platform_call, worker_call, project_id):
+def watch_worker_tasks(stopping, platform_call, worker_call, project_id, approval_key=None):
     while not stopping.is_set():
         try:
-            reconcile_worker_tasks(platform_call, worker_call, project_id)
+            reconcile_worker_tasks(platform_call, worker_call, project_id, approval_key)
         except (OSError, ValueError, KeyError, TypeError):
             logging.getLogger(__name__).warning("Could not read Worker tasks for project %s", project_id)
         stopping.wait(5)
@@ -604,7 +639,7 @@ def main():
         if not worker_token:
             parser.error("The Worker token file is empty")
         worker_call = service_client(args.worker_url.rstrip("/"), worker_token)
-        Thread(target=watch_worker_tasks, args=(stopping, platform_call, worker_call, args.project_id),
+        Thread(target=watch_worker_tasks, args=(stopping, platform_call, worker_call, args.project_id, approval_key),
                name="unity-worker-run-cleanup", daemon=True).start()
     recent_contexts = {}
     try:

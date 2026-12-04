@@ -110,6 +110,7 @@ Read-Host 'Operator Token' -AsSecureString | ConvertFrom-SecureString |
 | GET /api/v1/tasks/{task_id} | 查询任务状态、阶段、失败类型、评审、审批和交付 |
 | POST /api/v1/tasks/{task_id}/{action} | 规划、验收计划、执行、评审返工、取消或归还。动作按任务状态校验 |
 | POST /api/v1/tasks/{task_id}/workflow-deliver | 用经验证的 LoopForge 审批签名执行合并 |
+| POST /api/v1/tasks/{task_id}/release-deleted 或 release-cancelled | 用中继签名归档并归还已删除的失败 LOOP 或已取消的 LOOP 的槽位 |
 | POST /api/v1/tasks/{task_id}/recover | Operator Token。需要 `request_id`、`confirmed_stopped=true` 和 `note` |
 | GET /api/v1/jobs/{job_id} | 轮询 Job，可查询历史作业 |
 | GET /api/v1/tasks/{task_id}/artifacts | 取任务已登记的产物路径 |
@@ -124,6 +125,7 @@ Read-Host 'Operator Token' -AsSecureString | ConvertFrom-SecureString |
 - LFS 仓库按基础树的 .gitattributes 识别。为主仓库和子模块准备 Git LFS 与过滤器。默认复用已初始化的子模块，检查其中的本地文件和 Git 状态。操作员可显式启用新子模块初始化。任务分支的传输配置、子模块指针及链接变更需要走人工交付。
 - 报告中的 revision 是由明确文件清单生成的 Git 树。编译或测试中 Unity 若新写出 .meta、依赖锁文件等改动，检查留存改动后重新 compile。提交时再次校验实际树。Git 差异超出 max_diff_bytes 时保留现场供人工处理。
 - 普通失败保持分支、未提交修改和日志。操作员可在该任务分支本地归档，或移出未知文件，再调用 release。旧进程未确认退出时保持 recovery_required。检查进程树、项目锁、Git 状态和远端任务分支，记录核验事实后调用 recover，再按状态执行 release 或重试已记录 SHA 的 push。旧 MVP 留下 active.lock 时，停服并核验以上条件后由操作员处置该文件。
+- 清理中继和 Worker 使用同一签名密钥。中继通过 LoopForge 确认取消已结束，或通过留存任务确认删除前的终态。Worker 结束作业后可以将已暂存、未暂存和未跟踪的普通文件贮藏到本地，确认工作区干净后归还槽位。归还 Job 的 `stage_result.stash.ref` 记录恢复引用。在基于原任务分支的干净工作区执行 `git stash apply --index <ref>` 可恢复修改。未完成的 Git 操作、活跃的 Unity 进程或需要 Git 内容过滤器（包括 LFS）的修改会保留槽位供检查。
 - 工具子进程由 Windows Job Object 管理。系统服务、第三方 broker、同机外部 Editor 及 Git 客户端仍需按部署约束管理。没有确认进程停止的 Job 保留租约。
 - 日志及 XML 位于状态目录。下载与轮询会掩码当前服务的已知 Token。专用账号及状态目录 ACL 用于保护原始工具日志、代码差异和任务数据。Unity 会以 Worker 账号执行项目中的 Editor 和测试代码。部署仅供受信任的项目、代码和 SOP 调用方使用，并将账号权限及网络范围限制在本任务所需资源。
 

@@ -2,6 +2,7 @@
 
 import json
 import secrets
+import time
 from contextlib import ExitStack, asynccontextmanager
 from typing import Annotated, Literal
 from uuid import UUID
@@ -16,7 +17,7 @@ from development import DevelopmentWorker, RequestConflict, SlotNotFound, TaskNo
 from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError, reserve_project
 from worker_config import REMOTE_PATTERN, Settings, legacy_service, load_service_settings
-from workflow_approval import ApprovalError
+from workflow_approval import ApprovalError, check_freshness, signature
 from workspace_storage import CacheName
 
 
@@ -82,6 +83,13 @@ class ReworkRequest(OperationRequest):
 
 class WorkflowDeliveryRequest(OperationRequest):
     approval: dict
+
+
+class ArchiveReleaseRequest(OperationRequest):
+    project_id: WorkflowProjectId
+    workflow_run_id: WorkflowRunId
+    issued_at: int = Field(strict=True, ge=0, le=2**63 - 1)
+    signature: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class RecoveryRequest(OperationRequest):
@@ -294,6 +302,22 @@ def create_app(settings=None, *, runner=None, agent=None):
     @app.post("/api/v1/tasks/{task_id}/rework", status_code=202)
     def rework(task_id: UUID, request: ReworkRequest, after_job: UUID | None = None):
         return worker().action(str(task_id), "rework", str(request.request_id), payload_for(request), after_job=after_job)
+
+    @app.post("/api/v1/tasks/{task_id}/release-{reason}", status_code=202)
+    def archive_release(task_id: UUID, reason: Literal["deleted", "cancelled"], request: ArchiveReleaseRequest,
+                        after_job: UUID):
+        binding = {"project_id": request.project_id, "workflow_run_id": request.workflow_run_id}
+        claims = {"action": f"release-{reason}", "task_id": str(task_id), "after_job": str(after_job),
+                  "request_id": str(request.request_id), **binding}
+        try:
+            check_freshness({"issued_at": request.issued_at}, time.time())
+            expected = signature(claims, request.issued_at, cfg.legacy.workflow_approval_key)
+            if not secrets.compare_digest(request.signature, expected):
+                raise ApprovalError("Invalid cleanup signature")
+        except ApprovalError as error:
+            raise HTTPException(403, "Invalid or expired archive release authorization") from error
+        return worker().action(str(task_id), "release", str(request.request_id),
+                               {f"{reason}_run": {**binding, "after_job": str(after_job)}}, after_job=after_job)
 
     @app.post("/api/v1/tasks/{task_id}/{action}", status_code=202)
     def operation(task_id: UUID, action: Action, request: StageRequest, after_job: UUID | None = None):

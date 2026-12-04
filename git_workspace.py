@@ -271,6 +271,52 @@ class GitWorkspace:
         self.validate(ctx)
         self.assert_clean(ctx)
 
+    def archive_task_changes(self, ctx, reason):
+        self.validate(ctx)
+        self.assert_submodules_clean(ctx)
+        rows = self.status(ctx)
+        if not rows:
+            return None
+
+        task = ctx.task
+        if not (task.get("task_branch") and task.get("base_commit")):
+            raise StageError("workspace_changed", "No recorded task branch and baseline for archiving")
+        checkout = task_checkout(task)
+        self.checkout_is(ctx, task, checkout)
+        for state, path in rows:
+            self.check_path(path)
+            if state in {"!!", "AA", "DD"} or "U" in state or (self.root / path).is_dir():
+                raise StageError("dirty_workspace", "Ignored files, conflicts or nested repositories require manual archiving")
+
+        paths = b"".join(path.encode("utf-8") + b"\0" for _, path in rows)
+        _, attributes = self.git(ctx, "check-attr", "-z", "--stdin", "filter", "ident",
+                                 "working-tree-encoding", data=paths)
+        entries = attributes.split(b"\0")
+        filtered = [path.decode("utf-8") for path, value in zip(entries[::3], entries[2::3])
+                    if value not in {b"unspecified", b"unset"}]
+        if filtered:
+            raise StageError("dirty_workspace", "Git filters or working-tree conversions require manual archiving",
+                             result={"dirty_paths": list(dict.fromkeys(filtered))[:30]})
+
+        ref = f"refs/unity-worker/stashes/{task['task_id']}"
+        if self.text(ctx, "rev-parse", "--verify", "--quiet", ref, allowed=(0, 1)):
+            raise StageError("workspace_changed", "A stash is already archived for this task", result={"stash_ref": ref})
+
+        stash_args = ("rev-parse", "--verify", "--quiet", "refs/stash")
+        previous = self.text(ctx, *stash_args, allowed=(0, 1))
+        message = f"Unity Worker {reason} LOOP {task['workflow_run_id']} task {task['task_id']}"
+        self.git(ctx, "-c", "user.name=Unity Worker", "-c", "user.email=unity-worker@localhost",
+                 "stash", "push", "--include-untracked", "--message", message)
+        commit = self.text(ctx, *stash_args, allowed=(0, 1))
+        if not commit or commit == previous or self.text(ctx, "rev-parse", commit + "^1") != checkout:
+            raise StageError("workspace_changed", "Could not verify the stash for the LOOP")
+        if not self.text(ctx, "show", "-s", "--format=%s", commit).endswith(": " + message):
+            raise StageError("workspace_changed", "The Git stash changed during archiving")
+        self.git(ctx, "update-ref", ref, commit, "")
+        self.checkout_is(ctx, task, checkout)
+        self.assert_clean(ctx)
+        return {"ref": ref, "commit": commit}
+
     def assert_clean(self, ctx):
         rows = self.status(ctx)
         if rows:

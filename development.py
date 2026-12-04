@@ -688,8 +688,19 @@ class DevelopmentWorker:
                 if task is None:
                     raise TaskNotFound
                 check_predecessor(task, after_job)
+                archive_reason = "cancelled" if "cancelled_run" in payload else "deleted"
+                archive_run = payload.get(f"{archive_reason}_run")
+                if archive_run:
+                    eligible_statuses = {"failed", "cancelled"} if archive_reason == "cancelled" else {"failed"}
+                    if (task["status"] not in eligible_statuses or task["task_type"] != "development"
+                            or task.get("approval") or task.get("job_id") != archive_run["after_job"]
+                            or task.get("workflow_run_id") != archive_run["workflow_run_id"]
+                            or task.get("workflow_project_id") != archive_run["project_id"]):
+                        raise RequestConflict("Archive release does not match the settled task")
                 self.check_action(db, task, action, payload, after_job=after_job)
                 job = self.new_job(task_id, request_id, action, payload)
+                if archive_run:
+                    job[f"archives_{archive_reason}_run"] = True
                 if task.get("delivery_mode") == "direct-merge" and task.get("approval"):
                     if action == "release" and can_abandon_merge(task):
                         # Recovery overwrites failure details. Capture them in the same transaction as release admission.
@@ -815,10 +826,14 @@ class DevelopmentWorker:
                     if receipt:
                         result["delivery"] = receipt
                 elif task["task_type"] == "development":
-                    if action == "release":
-                        ctx.workspace.git.clean(ctx)
+                    if "deleted_run" in payload or "cancelled_run" in payload:
+                        archive_reason = "deleted" if "deleted_run" in payload else "cancelled"
+                        if stash := workspace.git.archive_task_changes(ctx, archive_reason):
+                            result["stash"] = stash
+                    elif action == "release":
+                        workspace.git.clean(ctx)
                     else:
-                        ctx.workspace.git.validate(ctx)
+                        workspace.git.validate(ctx)
             else:
                 result = self.run_stage(ctx, action)
         except StageError as exc:
