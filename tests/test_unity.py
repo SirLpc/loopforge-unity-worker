@@ -229,6 +229,55 @@ class UnityEvidenceTests(unittest.TestCase):
                 report = UnityExecutor(cfg).run(ctx, "playmode", scope=scope, expected_failures={case: "Expected behavior"})
                 self.assertEqual(report["expected_failures"], [case])
 
+    def test_green_accepts_renumbered_coroutines_with_saved_or_fresh_baseline(self):
+        import hashlib
+        import json
+        from xml.sax.saxutils import escape
+
+        from process_runner import StageError
+        from unity_executor import read_test_results
+
+        case, required = "Game.Tests.Keyboard", "Game.Tests.Required"
+        message = "Expected: MoveInput\n  But was:  Completed"
+        stack = "at Game.Tests+<Keyboard>d__31.MoveNext ()"
+        content = (
+            '<test-run result="Failed(Child)" total="2" passed="1" failed="1">'
+            f'<test-case fullname="{case}" classname="Game.Tests" result="Failed">'
+            f'<failure><message>{message}</message><stack-trace>{escape(stack)}</stack-trace>'
+            '</failure></test-case>'
+            f'<test-case fullname="{required}" result="Passed" /></test-run>'
+        )
+        with test_directory() as root:
+            xml = root / "results.xml"
+            xml.write_text(content)
+            fresh = read_test_results(xml, capture_baseline=True)
+            legacy_digest = hashlib.sha256(json.dumps([message, stack]).encode()).hexdigest()
+            saved = {
+                **fresh,
+                "baseline_assertions": [{**fresh["baseline_assertions"][0], "fingerprint": legacy_digest}],
+            }
+            candidate = content.replace("d__31", "d__34")
+            for baseline in (fresh, saved):
+                xml.write_text(candidate)
+                report = read_test_results(xml, baseline=baseline, required_passes=[required])
+                self.assertEqual([failure["name"] for failure in report["known_baseline_failures"]], [case])
+                self.assertEqual(report["known_baseline_failures"][0]["fingerprint"],
+                                 baseline["baseline_assertions"][0]["fingerprint"])
+                for changed in (candidate.replace("MoveInput", "Moved"),
+                                candidate.replace("&lt;Keyboard&gt;", "&lt;AnotherMethod&gt;"),
+                                candidate.replace(required, "Game.Tests.Replacement")):
+                    xml.write_text(changed)
+                    with self.assertRaises(StageError):
+                        read_test_results(xml, baseline=baseline, required_passes=[required])
+
+            xml.write_text(candidate)
+            incomplete_evidence = {**saved, "failed_tests": []}
+            with self.assertRaises(StageError):
+                read_test_results(xml, baseline=incomplete_evidence, required_passes=[required])
+            xml.write_text(content)
+            self.assertEqual(read_test_results(xml, baseline=incomplete_evidence,
+                                               required_passes=[required])["failed"], 1)
+
     def test_tdd_green_requires_that_the_red_case_passed(self):
         from process_runner import StageError
         from unity_executor import read_test_results
@@ -241,6 +290,55 @@ class UnityEvidenceTests(unittest.TestCase):
                 read_test_results(report, required_passes=[case])
             report.write_text(xml_result().replace('result="Passed" />', f'fullname="{case}" result="Passed" />'))
             self.assertEqual(read_test_results(report, required_passes=[case])["passed"], 1)
+
+    def test_failed_staged_test_can_resume_when_saved_results_match_its_baseline(self):
+        from artifacts import task_directory
+        from development import DevelopmentWorker
+        from unity_executor import read_test_results
+
+        mode, version = "playmode", "2022.3.62f3"
+        fixture = "Game.Tests"
+        scope = {"assembly": "Tests", "fixtures": [fixture]}
+        required = fixture + ".Required"
+        content = (
+            '<test-run result="Failed(Child)" total="2" passed="1" failed="1">'
+            '<test-suite type="Assembly" name="Tests.dll">'
+            f'<test-case fullname="{fixture}.Keyboard" classname="{fixture}" result="Failed">'
+            '<failure><message>Expected MoveInput</message>'
+            '<stack-trace>at Game.Tests+&lt;Keyboard&gt;d__31.MoveNext ()</stack-trace>'
+            '</failure></test-case>'
+            f'<test-case fullname="{required}" classname="{fixture}" result="Passed" />'
+            '</test-suite></test-run>'
+        )
+        with test_directory() as root:
+            worker = DevelopmentWorker.__new__(DevelopmentWorker)
+            worker.cfg = SimpleNamespace(logs=root, pools={"pool": SimpleNamespace(policy=SimpleNamespace(max_fixes=3))})
+            folder = task_directory(root, "task-id")
+            folder.mkdir(parents=True)
+            xml = folder / "result.xml"
+            xml.write_text(content)
+            baseline = {"mode": mode, "scope": scope, "unity_version": version,
+                        **read_test_results(xml, scope, capture_baseline=True)}
+            task = {
+                "task_id": "task-id", "pool_id": "pool", "workflow_mode": "staged-feature",
+                "flexible_development": True,
+                "status": "failed", "current_stage": "test", "failure_kind": "tests_failed",
+                "retry_count": 3, "lease": True, "prepared_commit": "base",
+                "revision": "candidate", "compile_report": {"revision": "candidate"},
+                "baseline": {"compile": {"unity_version": version}},
+                "planning": {"test_baseline": {"commit": "base", "runs": [baseline]},
+                             "required_tests": [{"mode": mode, "assembly": "Tests", "fixture": fixture,
+                                                 "name": required}]},
+                "test_report": {mode: {"status": "tests_failed", "revision": "candidate",
+                                       "runs": [{"status": "tests_failed", "scope": scope,
+                                                 "unity_version": version, "test_results": xml.name}]}},
+            }
+            xml.write_text(content.replace("d__31", "d__34"))
+            self.assertEqual(worker.next_stage(task), "test")
+            xml.write_text(content.replace("MoveInput", "Moved"))
+            self.assertIsNone(worker.next_stage(task))
+            xml.unlink()
+            self.assertIsNone(worker.next_stage(task))
 
     def test_red_scope_respects_parameterized_fixtures_and_nested_assembly_boundaries(self):
         from unity_tdd import approved_cases, in_test_directories

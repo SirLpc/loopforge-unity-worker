@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import get_args
 from uuid import uuid4
 
-from artifacts import RunContext, log_page, redact_git_text, redact_text, safe_child
+from artifacts import RunContext, log_page, redact_git_text, redact_text, safe_child, task_directory
 from codex_executor import (
     FLEXIBLE_REVIEW_RULES, IMPLEMENT_RULES, LITE_DESIGN_SKILL_FILES, LITE_DEVELOPMENT_SKILL_FILES, REVIEW_RULES,
     STAGED_FEATURE_REVIEW_RULES, AgentExecutor, CodexExecutor, managed_unity_skills_available,
@@ -32,7 +32,10 @@ from planning import assert_baseline, investigate_lite, record_baseline, validat
 from pull_requests import pool_delivery_bindings
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, is_lite_task, now, signature
-from unity_executor import UnityExecutor, assert_unity_closed, baseline_warnings
+from unity_executor import (
+    UnityExecutor, assert_unity_closed, baseline_assertions, baseline_warnings, matches_baseline_fingerprint,
+    read_test_results,
+)
 from unity_tdd import (
     LITE_TDD_MIGRATION_RULES, RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red,
     required_cases, requires_red, revalidate_red, uses_lite_red, verified_red,
@@ -143,7 +146,7 @@ def planned_test_baseline(task, mode, scope):
     failures = []
     for run in evidence.get("runs", ()):
         if run["mode"] == mode and run["scope"]["assembly"] == scope["assembly"] and run.get("unity_version") == version:
-            failures.extend(case for case in run.get("baseline_assertions", ()) if case["fixture"] in scope["fixtures"])
+            failures.extend(case for case in baseline_assertions(run) if case["fixture"] in scope["fixtures"])
     return {"baseline_commit": evidence["commit"], "unity_version": version, "baseline_assertions": failures} if failures else {}
 
 
@@ -506,6 +509,8 @@ class DevelopmentWorker:
                 return "test"
             if staged_feature and stage == "review" and failure == "review_changes":
                 return None
+            if staged_feature and stage == "test" and failure == "tests_failed" and self.can_retest_baseline_failure(task):
+                return "test"
             lite_fixture_repair = (stage in {"implement", "fix"} and uses_lite_red(task)
                                    and (task.get("tdd_red") or {}).get("runs")
                                    and (failure == "agent_failed" and stage == "fix"
@@ -522,6 +527,30 @@ class DevelopmentWorker:
                 return "compile"
             return None
         return NEXT_STAGE.get(stage)
+
+    def can_retest_baseline_failure(self, task):
+        revision = task.get("revision")
+        if not revision or (task.get("compile_report") or {}).get("revision") != revision:
+            return False
+        for mode, report in (task.get("test_report") or {}).items():
+            if report["status"] != "tests_failed" or report["revision"] != revision:
+                continue
+            for run in report["runs"]:
+                if run["status"] != "tests_failed" or not run.get("test_results"):
+                    continue
+                scope = run["scope"]
+                baseline = planned_test_baseline(task, mode, scope)
+                if not baseline or baseline["unity_version"] != run.get("unity_version"):
+                    continue
+                try:
+                    path = safe_child(task_directory(self.cfg.logs, task["task_id"]), run["test_results"])
+                    result = read_test_results(path, scope, baseline=baseline,
+                                               required_passes=required_cases(task, mode, scope))
+                except (StageError, ValueError):
+                    continue
+                if result.get("known_baseline_failures"):
+                    return True
+        return False
 
     def check_workflow_rework_budget(self, db, task, stage):
         rounds = task["implementation_attempt"]
@@ -1764,8 +1793,8 @@ class DevelopmentWorker:
                 report = workspace.unity.run(ctx, mode, scope=fixture_scope, capture_baseline=True)
                 git.assert_clean_target(ctx, candidate.base_sha)
                 approved = {case["name"]: case["fingerprint"] for case in warning["known_baseline_failures"]}
-                matched = [case for case in report.get("baseline_assertions", ())
-                           if approved.get(case["name"]) == case["fingerprint"]]
+                matched = [{**case, "fingerprint": approved[case["name"]]} for case in report.get("baseline_assertions", ())
+                           if matches_baseline_fingerprint(case, approved.get(case["name"]))]
                 reviews.append({**report, "mode": mode, "scope": scope, "baseline_assertions": matched})
         return reviews
 

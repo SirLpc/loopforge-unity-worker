@@ -199,6 +199,32 @@ def assertion_message(case):
     return ""
 
 
+def assertion_fingerprint(message, stack, *, legacy=False):
+    stack = re.sub(r" \[0x[0-9a-f]+\]| in [^\n]+:\d+$| \(at [^\n]+:\d+\)$", "", stack, flags=re.I | re.M)
+    if not legacy:
+        # Adding a coroutine can renumber the compiler-generated iterator types.
+        stack = re.sub(r"([+/]<[^>\r\n]+>d__)\d+(?=\.MoveNext\b)", r"\1", stack)
+    return hashlib.sha256(json.dumps([message, stack.strip()]).encode()).hexdigest()
+
+
+def baseline_assertions(report):
+    details = {case["name"]: case for case in report.get("failed_tests", ())}
+    assertions = []
+    for case in report.get("baseline_assertions", ()):
+        diagnostic = details.get(case["name"])
+        if diagnostic:
+            message, stack = diagnostic["message"], diagnostic["stack"]
+            # Reuse stored diagnostics only when they reproduce the original digest in full.
+            if assertion_fingerprint(message, stack, legacy=True) == case["fingerprint"]:
+                case = {**case, "fingerprint": assertion_fingerprint(message, stack)}
+        assertions.append(case)
+    return assertions
+
+
+def matches_baseline_fingerprint(case, known):
+    return known is not None and known in (case["fingerprint"], case.get("legacy_fingerprint"))
+
+
 def assertion_failures(cases):
     failures = []
     for case in cases:
@@ -207,10 +233,13 @@ def assertion_failures(cases):
         if not name or not message:
             continue
         stack = case.findtext("failure/stack-trace", "")
-        stack = re.sub(r" \[0x[0-9a-f]+\]| in [^\n]+:\d+$| \(at [^\n]+:\d+\)$", "", stack, flags=re.I | re.M)
-        fingerprint = hashlib.sha256(json.dumps([message, stack.strip()]).encode()).hexdigest()
-        failures.append({"name": name, "fixture": case.get("classname", "").split("(", 1)[0],
-                         "message": message[:1024], "fingerprint": fingerprint})
+        fingerprint = assertion_fingerprint(message, stack)
+        failure = {"name": name, "fixture": case.get("classname", "").split("(", 1)[0],
+                   "message": message[:1024], "fingerprint": fingerprint}
+        legacy = assertion_fingerprint(message, stack, legacy=True)
+        if legacy != fingerprint:
+            failure["legacy_fingerprint"] = legacy
+        failures.append(failure)
     return failures
 
 
@@ -272,12 +301,15 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
             if len({case["name"] for case in assertions}) == counts["failed"]:
                 if capture_baseline:
                     return {**failure, "baseline_assertions": assertions}
-                known = {case["name"]: case["fingerprint"] for case in baseline.get("baseline_assertions", ())}
+                known = {case["name"]: case["fingerprint"] for case in baseline_assertions(baseline)}
                 failed_required = set(required_passes or ()).difference(
                     case.get("fullname") for case in cases if case.get("result") == "Passed")
                 if (counts["passed"] and not failed_required
-                        and all(known.get(case["name"]) == case["fingerprint"] for case in assertions)):
-                    return {**failure, "known_baseline_failures": assertions}
+                        and all(matches_baseline_fingerprint(case, known.get(case["name"])) for case in assertions)):
+                    recorded = {case["name"]: case["fingerprint"] for case in baseline["baseline_assertions"]}
+                    return {**failure, "known_baseline_failures": [
+                        {**case, "fingerprint": recorded[case["name"]]} for case in assertions
+                    ]}
         if required_passes:
             required_names = set(required_passes)
             failed_assertions = [case for case in failed_cases
