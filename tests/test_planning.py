@@ -337,6 +337,28 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(job['failure_kind'], 'plan_evidence_invalid', job)
         self.assertTrue(self.task(task_id)['lease'])
 
+    def test_design_retry_carries_worker_validation_error_and_sop_feedback(self):
+        task_id = self.create()
+        self.wait(self.action(task_id, 'prepare'))
+        case = {'mode': 'editmode', 'assembly': 'Tests', 'fixture': 'Game.UnitTests'}
+
+        def design(ctx, briefing):
+            plan = PlanningAgent.design_lite(self.agent, ctx, briefing)
+            name = 'Runs' if briefing.get('previous_plan_error') else 'Wrong.UnitTests.Runs'
+            return {**plan, 'required_tests': [{**case, 'name': name}]}
+
+        with patch.object(self.agent, 'design_lite', side_effect=design):
+            failed = self.wait(self.action(task_id, 'plan'))
+            retried = self.wait(self.action(task_id, 'plan', feedback='Run: exit status 1'))
+
+        self.assertEqual(failed['failure_kind'], 'plan_evidence_invalid')
+        self.assertIn('required_tests[0].name', failed['error_message'])
+        briefing = self.agent.calls[-1][1]
+        self.assertEqual(briefing['feedback'], 'Run: exit status 1')
+        self.assertEqual(briefing['previous_plan_error'], failed['error_message'])
+        self.assertEqual(retried['status'], 'succeeded', retried)
+        self.assertEqual(self.task(task_id)['planning']['required_tests'], [{**case, 'name': 'Game.UnitTests.Runs'}])
+
     def test_replan_invalidates_previous_plan_and_preserves_slot(self):
         task_id = self.create()
         self.wait(self.action(task_id, 'prepare'))

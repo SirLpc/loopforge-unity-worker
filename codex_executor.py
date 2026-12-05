@@ -14,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from git_naming import LITE_GIT_NAMING_VERSION
 from git_workspace import CACHES, OUTPUTS, SENSITIVE_DIRS, SECRET_SUFFIXES
-from planning import BUG_LITE_DESIGN_RULES, LITE_DESIGN_RULES, BugLitePlanResult, TestModes, lite_plan_model
+from planning import (BUG_LITE_DESIGN_RULES, LITE_DESIGN_RULES, BugLitePlanResult, TestModes, lite_plan_model,
+                      required_test_schema_error)
 from process_runner import StageError
 from unity_tdd import requires_red
 from worker_config import system_env
@@ -524,7 +525,11 @@ class CodexExecutor:
             if output.stat().st_size > 1_000_000:
                 raise ValueError("Agent response too large")
             result = model.model_validate_json(output.read_bytes()).model_dump()
-        except (OSError, ValidationError, ValueError) as error:
+        except (OSError, ValueError) as error:
+            if planning and isinstance(error, ValidationError):
+                diagnostic = required_test_schema_error(error, exit_code=process.exit_code, metadata=metadata)
+                if diagnostic:
+                    raise diagnostic from error
             raise StageError("review_blocked" if review else "agent_failed", "Codex returned invalid structured output",
                              process.exit_code, metadata) from error
         if not isolated and not planning and not result["success"]:

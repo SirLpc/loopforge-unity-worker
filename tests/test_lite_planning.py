@@ -18,6 +18,7 @@ from test_workspace import git, repository
 ALLOWED = {"editmode": ("EditorTests",), "playmode": ("GameTests",)}
 PLAYMODE = {"assembly": "GameTests", "fixtures": ["Game.PlaybackTests"]}
 BASELINE = {"compile": {"status": "passed"}}
+REQUIRED_TEST = {"mode": "playmode", "assembly": "GameTests", "fixture": "Game.PlaybackTests"}
 
 
 def response(excerpt="old"):
@@ -79,6 +80,40 @@ class LitePlanningTests(unittest.TestCase):
         self.assertEqual(result["spec"], "# Greeting design\n\nPreserve the existing greeting location.")
         self.assertEqual(result["plan"], "# Greeting plan\n\n- [ ] Verify the new greeting on playback.")
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+
+    def test_required_tests_qualify_short_methods_and_preserve_nunit_fullnames(self):
+        names = ["ShowsGreeting", 'Game.PlaybackTests(2).ShowsGreeting("a.b")']
+        self.agent.design_lite.return_value = {
+            **response(), "required_tests": [{**REQUIRED_TEST, "name": name} for name in names],
+        }
+        result = planning.investigate_lite(self.ctx)
+        self.assertEqual(result["required_tests"], [
+            {**REQUIRED_TEST, "name": "Game.PlaybackTests.ShowsGreeting"},
+            {**REQUIRED_TEST, "name": names[1]},
+        ])
+
+    def test_invalid_required_tests_identify_the_field_and_expected_value(self):
+        cases = (
+            ([{**REQUIRED_TEST, "name": "Game.OtherTests.ShowsGreeting"}],
+             "required_tests[0].name", "Game.OtherTests.ShowsGreeting", "Game.PlaybackTests"),
+            ([{**REQUIRED_TEST, "mode": "editmode", "name": "ShowsGreeting"}],
+             "required_tests[0].mode", "editmode", "test_selection"),
+            ([{**REQUIRED_TEST, "assembly": "EditorTests", "name": "ShowsGreeting"}],
+             "required_tests[0].assembly", "EditorTests", "test_selection"),
+            ([{**REQUIRED_TEST, "fixture": "Game.OtherTests", "name": "ShowsGreeting"}],
+             "required_tests[0].fixture", "Game.OtherTests", "test_selection"),
+            ([{**REQUIRED_TEST, "name": "ShowsGreeting"},
+              {**REQUIRED_TEST, "name": "Game.PlaybackTests.ShowsGreeting"}],
+             "required_tests[1].name", "Game.PlaybackTests.ShowsGreeting", "duplicate"),
+        )
+        for required_tests, field, actual, expected in cases:
+            with self.subTest(field=field, actual=actual):
+                self.agent.design_lite.return_value = {**response(), "required_tests": required_tests}
+                with self.assertRaises(StageError) as caught:
+                    planning.investigate_lite(self.ctx)
+                self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+                for detail in (field, actual, expected):
+                    self.assertIn(detail, str(caught.exception))
 
     def test_bug_lite_plan_requires_red_for_automated_reproduction(self):
         self.ctx.task.update(BUG_SCOPE)
@@ -243,6 +278,8 @@ class LiteCodexSkillsTests(unittest.TestCase):
         self.assertTrue(self.verify.call_args.args[-1])
         self.assertIn("Change the greeting", options["data"].decode())
         schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_bytes())
+        self.assertIn("fullname", schema["$defs"]["RequiredTest"]["properties"]["name"]["description"])
+        self.assertIn("Game.Tests.SettingsTests.LoadsDefaults", options["data"].decode())
         for item in (schema, *schema["$defs"].values()):
             self.assertFalse(item["additionalProperties"])
             self.assertEqual(set(item["required"]), set(item["properties"]))
@@ -250,6 +287,22 @@ class LiteCodexSkillsTests(unittest.TestCase):
             path.relative_to(self.skills).as_posix(): sha256(path.read_bytes()).hexdigest() for path in files}})
         for path in files:
             self.assertIn(path.read_text(encoding="utf-8"), options["data"].decode())
+
+    def test_design_schema_reports_invalid_required_test_values(self):
+        for name in ("brainstorming/SKILL.md", "writing-plans/SKILL.md"):
+            self.write_skill(name)
+        self.ctx.run.side_effect = self.codex_result
+        cases = (("name", 42, "42"), ("mode", "editor", "editor"), ("name", "LongName" * 80, "512"))
+        for field, malformed, expected in cases:
+            with self.subTest(field=field):
+                self.output = {**response(), "required_tests": [
+                    {**REQUIRED_TEST, "name": "ShowsGreeting", field: malformed},
+                ]}
+                with self.assertRaises(StageError) as caught:
+                    self.agent.design_lite(self.ctx, {"requirement": "Change the greeting"})
+                self.assertEqual(caught.exception.kind, "plan_evidence_invalid")
+                self.assertEqual(caught.exception.result["field"], f"required_tests[0].{field}")
+                self.assertIn(expected, str(caught.exception))
 
     def test_bug_lite_plan_loads_debugging_and_requires_a_reproduction_method(self):
         for name in ("brainstorming/SKILL.md", "writing-plans/SKILL.md"):

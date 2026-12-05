@@ -3,7 +3,7 @@
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES, task_checkout
 from integrations.loopforge.worker_client import lite_planning_profile
@@ -17,6 +17,7 @@ class PlanModel(BaseModel):
 
 
 ClarificationItem = Annotated[str, Field(min_length=1, max_length=2000)]
+MAX_TEST_NAME_LENGTH = 512
 
 
 class Citation(PlanModel):
@@ -39,7 +40,10 @@ class RequiredTest(PlanModel):
     mode: Literal["editmode", "playmode"]
     assembly: str
     fixture: str
-    name: str = Field(max_length=512)
+    name: str = Field(
+        max_length=MAX_TEST_NAME_LENGTH,
+        description="Exact NUnit test-case fullname, for example Game.Tests.SettingsTests.LoadsDefaults.",
+    )
 
 
 class LitePlanResult(PlanModel):
@@ -112,7 +116,10 @@ existing configured test assemblies. The Worker will run the reproduction before
 and require the same cases to pass afterward. For other plans set test_before_implementation to false.
 For a test-first plan, describe how the reproduction will exercise the same behavior on both revisions
 and identify tests that only run on the candidate.
-List existing cases needed to verify the requested behavior in required_tests using their exact NUnit names.
+List existing cases needed to verify the requested behavior in required_tests. Set each name to the
+exact NUnit test-case fullname, including namespace and fixture, for example
+Game.Tests.SettingsTests.LoadsDefaults. Include NUnit's parameter suffixes for parameterized cases.
+Correct any validation issue reported in previous_plan_error when retrying.
 Set require_all_tests_pass when the request requires all selected tests to pass. Otherwise previously
 failing assertions outside the acceptance criteria may be reported for independent review.
 """ + LITE_TDD_MIGRATION_RULES + """
@@ -149,6 +156,46 @@ def validate_lite_test_selection(selection, allowed, manual_validation, *, allow
                                  allow_unlisted_assemblies=allow_unlisted_assemblies)
     elif manual_validation.strip().casefold().rstrip(".") in {"", "tbd", "n/a", "none", "待定", "无"}:
         raise ValueError("A compile-only plan requires reproducible manual validation")
+
+
+def required_test_schema_error(error, *, exit_code=None, metadata=None):
+    for detail in error.errors(include_url=False, include_context=False):
+        root, *path = detail["loc"] or (None,)
+        if root != "required_tests":
+            continue
+        field = root + "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in path)
+        actual = ""
+        if detail["type"] != "missing":
+            value = repr(detail["input"])
+            actual = f"got {value[:120]}{'…' if len(value) > 120 else ''}; "
+        return StageError("plan_evidence_invalid", f"{field}: {actual}{detail['msg']}",
+                          exit_code, {**(metadata or {}), "field": field})
+
+
+def validate_required_tests(cases, scopes):
+    qualified = []
+    for case in cases:
+        fullname = f"{case.fixture}.{case.name}"
+        if case.name.isidentifier() and len(fullname) <= MAX_TEST_NAME_LENGTH:
+            case = case.model_copy(update={"name": fullname})
+        qualified.append(case)
+    try:
+        approved_cases([{**case.model_dump(), "expected_message": None} for case in qualified], scopes)
+    except StageError as error:
+        index = error.result["case_index"]
+        case = cases[index]
+        name = error.result["case_field"]
+        field = f"required_tests[{index}].{name}"
+        if name != "name":
+            detail = (f"got {getattr(case, name)[:220]!r}; expected a {name} selected in test_selection "
+                      f"for the test scope {case.mode}/{case.assembly[:220]}/{case.fixture[:220]}")
+        elif error.result.get("duplicate"):
+            detail = f"duplicate NUnit fullname {qualified[index].name!r}; expected a distinct test case"
+        else:
+            detail = (f"got {case.name!r}; expected the exact NUnit fullname for {case.fixture!r}, "
+                      f"for example {case.fixture}.Method, up to {MAX_TEST_NAME_LENGTH} characters")
+        raise StageError("plan_evidence_invalid", f"{field}: {detail}", result={"field": field}) from error
+    return qualified
 
 
 def check_citations(ctx, citations, *, commit=None):
@@ -217,6 +264,8 @@ def investigate_lite(ctx):
     briefing = {"requirement": task["requirement"], "feedback": task.get("planning_feedback", ""),
                 "base_commit": task["base_commit"], "working_commit": commit, "baseline": baseline,
                 "unity_directory": ctx.workspace.git.unity_prefix.as_posix(), "allowed_test_assemblies": allowed}
+    if task.get("failure_kind") == "plan_evidence_invalid" and task.get("error_message"):
+        briefing["previous_plan_error"] = task["error_message"]
     raw = ctx.workspace.agent.design_lite(ctx, briefing)
     assert_baseline(ctx, commit=commit)
     try:
@@ -241,13 +290,12 @@ def investigate_lite(ctx):
         if value.test_before_implementation and (not final_scopes or final_scopes.keys() - ctx.settings.test_modes):
             raise StageError("plan_evidence_invalid", "Unity tests before implementation require an enabled fixture scope")
         validate_lite_test_selection(final_scopes, allowed, value.manual_validation)
-        try:
-            approved_cases([{**case.model_dump(), "expected_message": None} for case in value.required_tests], final_scopes)
-        except StageError as error:
-            raise ValueError("Required tests must name distinct cases inside the approved fixtures") from error
+        value.required_tests = validate_required_tests(value.required_tests, final_scopes)
         if not final_scopes and not value.manual_reason:
             raise ValueError("A compile-only plan requires a reason for the manual scope")
     except ValueError as error:
+        if isinstance(error, ValidationError) and (diagnostic := required_test_schema_error(error)):
+            raise diagnostic from error
         raise StageError("plan_evidence_invalid", "Planning output lacks valid documents, source evidence or test scopes") from error
     check_citations(ctx, value.source_evidence, commit=commit)
     if value.test_before_implementation:

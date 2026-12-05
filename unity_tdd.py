@@ -123,16 +123,22 @@ def revalidate_red(ctx, candidate, validate):
 
 def approved_cases(cases, selection):
     scopes = {}
-    for case in cases:
+    for index, case in enumerate(cases):
         mode, assembly, fixture = (case[key] for key in ("mode", "assembly", "fixture"))
         name, expected = case["name"], case["expected_message"]
-        allowed = any(scope["assembly"] == assembly and fixture in scope["fixtures"]
-                      for scope in selection.get(mode, ()))
-        if not allowed or not re.fullmatch(fixture_pattern(fixture), name) or (expected is not None and not expected.strip()):
-            raise StageError("tdd_scope_invalid", "Red test case is outside the approved Unity test scope")
+        mode_scopes = selection.get(mode, ())
+        scope = next((scope for scope in mode_scopes if scope["assembly"] == assembly), None)
+        if scope is None or fixture not in scope["fixtures"]:
+            field = "mode" if not mode_scopes else "assembly" if scope is None else "fixture"
+            raise StageError("tdd_scope_invalid", "Red test case is outside the approved Unity test scope",
+                             result={"case_index": index, "case_field": field})
+        if not re.fullmatch(fixture_pattern(fixture), name) or (expected is not None and not expected.strip()):
+            raise StageError("tdd_scope_invalid", "Red test case is outside the approved Unity test scope",
+                             result={"case_index": index, "case_field": "name"})
         fixtures, failures = scopes.setdefault((mode, assembly), (set(), {}))
         if name in failures:
-            raise StageError("tdd_scope_invalid", "Red test case was declared more than once")
+            raise StageError("tdd_scope_invalid", "Red test case was declared more than once",
+                             result={"case_index": index, "case_field": "name", "duplicate": True})
         fixtures.add(fixture)
         failures[name] = expected
     return scopes
