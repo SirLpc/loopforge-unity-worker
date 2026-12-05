@@ -130,6 +130,16 @@ def control_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def retry_feedback(message):
+    # LoopForge's labelRetryMessage keeps a bare label or one followed by a newline.
+    for label in ("从指定节点重跑", "从中断处继续"):
+        if message == label or message.startswith(label + "\n"):
+            return message
+        if message.startswith(label + "："):
+            return message[len(label) + 1:]
+    return None
+
+
 def full_rejection_feedback(run, feedback, reader, telemetry_reader):
     gate, implementation = run["nodes"]["accept"], run["nodes"]["implement"]
     source = latest_control(run, "accept", {"gate.rejected", "gate.approved", "node.passed"}, telemetry_reader)
@@ -157,14 +167,13 @@ def full_rejection_feedback(run, feedback, reader, telemetry_reader):
         body = raw.decode("utf-8")
         if not body.startswith(marker) or not body.endswith("\n"):
             raise ContextError("Invalid rejection context artifact")
-        context = body[len(marker):-1]
-        reason = (reason + "\n\n" if reason else "") + "人工补充上下文：\n" + context
-    displayed = reason
-    if retry is not None:
-        label, separator, note = retry["message"].partition("：")
-        if not separator or label not in {"从指定节点重跑", "从中断处继续"}:
-            raise ContextError("Unknown implementation retry feedback")
-        displayed = note
+        context_block = "人工补充上下文：\n" + body[len(marker):-1]
+        # The web also sends the context as a suffix of the rejection reason.
+        if not reason.endswith("\n\n" + context_block):
+            reason = (reason + "\n\n" if reason else "") + context_block
+    displayed = retry_feedback(retry["message"]) if retry else reason
+    if displayed is None:
+        raise ContextError("Unknown implementation retry feedback")
     if len(reason) > 4000 or "\0" in reason:
         raise ContextError("Full rejection feedback exceeds the Worker limit or contains invalid text")
     if public_feedback(displayed) == feedback:
@@ -188,8 +197,8 @@ def design_retry_feedback(run, feedback, reader):
         return feedback
     event = latest_control(run, "design", {"node.retry_requested"}, reader)
     if event:
-        label, _, reason = event["message"].partition("：")
-        if (label in {"从指定节点重跑", "从中断处继续"} and public_feedback(reason) == feedback
+        reason = retry_feedback(event["message"])
+        if (reason is not None and public_feedback(reason) == feedback
                 and len(reason) <= 4000 and "\0" not in reason
                 and control_time(event["timestamp"]) <= control_time(run["nodes"]["design"]["startedAt"])):
             return reason

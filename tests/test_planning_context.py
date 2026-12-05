@@ -328,17 +328,20 @@ class FeatureContextTests(unittest.TestCase):
     def test_lite_design_receives_full_retry_reason(self):
         nodes = self.run["nodes"]
         nodes["merge"]["status"] = "pending"
-        full = "需要验证角色碰撞" * 100
-        nodes["design"].update(status="running", feedback=self.relay.public_feedback(full),
-                               startedAt="2026-11-26T13:10:00Z")
+        nodes["design"].update(status="running", startedAt="2026-11-26T13:10:00Z")
         self.run["telemetrySequence"] = 30
         event = {"runId": self.run_id, "nodeId": "design", "name": "node.retry_requested", "sequence": 25,
-                 "category": "verification", "phase": "finish", "timestamp": "2026-11-26T13:05:00Z",
-                 "message": "从指定节点重跑：" + full}
+                 "category": "verification", "phase": "finish", "timestamp": "2026-11-26T13:05:00Z"}
         page = {"runId": self.run_id, "sequence": 30, "events": [event], "hasMore": False}
-        ctx = self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000,
-                                         telemetry_reader=lambda _: page)
-        self.assertEqual(ctx["feedback"], full)
+        note = "需要验证角色碰撞" * 100
+        prefixed = "从指定节点重跑\n\n人工补充上下文：\n" + note
+        for message, full in (("从指定节点重跑：" + note, note), (prefixed, prefixed)):
+            with self.subTest(form=message[:20]):
+                event["message"] = message
+                nodes["design"]["feedback"] = self.relay.public_feedback(full)
+                ctx = self.relay.feature_context(self.run, self.run_id, PROJECT, self.bodies.__getitem__, self.key, 1000,
+                                                 telemetry_reader=lambda _: page)
+                self.assertEqual(ctx["feedback"], full)
 
     def test_invalid_prepared_branch_cannot_fall_back_to_a_legacy_checkout(self):
         suffix = self.task_id.replace("-", "")
@@ -503,11 +506,26 @@ class FeatureContextTests(unittest.TestCase):
         self.run["artifacts"].append({"id": "extra-context", "runId": self.run_id, "nodeId": "accept", "attempt": 3,
                                       "name": "human-context", "sha256": hashlib.sha256(raw).hexdigest()})
         self.assertEqual(published()["feedback"], full)
-        records["implement"].append(retry)
-        nodes["implement"]["feedback"] = "Retry transport"
-        self.assertEqual(published()["feedback"], full)
-        records["implement"].pop()
-        nodes["implement"]["feedback"] = clipped
+        with self.subTest(form="context already included in web rejection"):
+            web_reason = "恢复原有设置读取\n\n人工补充上下文：\n" + note
+            with (patch.dict(reject, message="打回到 implement：" + web_reason),
+                  patch.dict(nodes["implement"], feedback=web_reason)):
+                self.assertEqual(published()["feedback"], web_reason)
+                with patch.dict(self.bodies, {"extra-context": b"changed"}):
+                    self.assertTrue(published()["feedback_error"])
+        for label in ("从指定节点重跑", "从中断处继续"):
+            labelled_context = label + "\n\n人工补充上下文：\n重试"
+            for message, feedback in ((label, label), (label + "：Retry transport", "Retry transport"),
+                                      (labelled_context, labelled_context)):
+                with self.subTest(retry=message):
+                    with (patch.dict(records, implement=[{**retry, "message": message}]),
+                          patch.dict(nodes["implement"], feedback=feedback)):
+                        self.assertEqual(published()["feedback"], full)
+        for message, feedback in (("另一个操作", "另一个操作"), ("从指定节点重跑", "其他轮次的反馈")):
+            with (self.subTest(invalid_retry=message),
+                  patch.dict(records, implement=[{**retry, "message": message}]),
+                  patch.dict(nodes["implement"], feedback=feedback)):
+                self.assertTrue(published()["feedback_error"])
         with patch.dict(reject, timestamp="2026-11-26T12:55:00Z"):
             self.assertTrue(published()["feedback_error"])
         reject["message"] = "打回到 implement：different"
