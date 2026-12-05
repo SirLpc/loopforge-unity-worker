@@ -4,6 +4,8 @@
 
 [跨机器部署手册](../../docs/LOOPFORGE-DEPLOYMENT.md)包含完整安装顺序、Bot 配置和部署验收步骤。
 
+定时接入飞书需求时，可选用 [systemd 调度部署指南](../../docs/LOOPFORGE-FEISHU-SYSTEMD.md)，直接启动已发布的采集 LOOP。
+
 ## 项目、池和签名中继
 
 1. 在 LoopForge 项目中创建两条已启用的自定义凭据。一条包含变量 `UNITY_WORKER_URL` 和 `UNITY_WORKER_TOKEN`，URL 须能从 Runner 容器访问，Token 使用普通 Worker Token。另一条只包含 `UNITY_PLANNING_CONTEXT_TOKEN`，与中继的上下文 Token 相同。上下文 Token 使用独立的至少 32 字符随机值。安装器只读取凭据元数据，并将凭据 ID 绑定到两个 SOP。

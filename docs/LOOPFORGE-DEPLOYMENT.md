@@ -152,6 +152,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Setting the default LOOP failed' }
 >
 > 咨询、澄清或确认方案时，给出推荐流程即可。用户明确要求开始开发、修复或派发时，先核对已发布的对应流程，优先复用已有单据并检查是否已有活动运行。必要时先保存正确绑定，已有无流程单据可用 `sopMode: "sop"` 改回。TAPD 缺陷通过原有导入入口保留外部 ID，显式选择缺陷流程。派发时 `issues_dispatch` 的 body 带上对应 `workflowId`。新版工作台要求提交建议卡时，带上 `proposal`，继续走当前审批流程。
 
+如果该项目已发布「飞书需求接入」采集 LOOP，可参照 [systemd 调度部署指南](LOOPFORGE-FEISHU-SYSTEMD.md)安排定时采集。
+
 ## 7. 验收并记录
 
 先用演练会话检查草稿和预检，再用隔离工程和验收远端验证实际运行。写入操作遵循目标平台审批设置。
