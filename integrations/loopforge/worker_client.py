@@ -245,16 +245,19 @@ def wait_job(client, task_path, job_id, wait_seconds, follow, *, queue_wait_seco
     execution_deadline = None
     seen = {}
     previous_stage = None
+    last_progress = time.monotonic()
     while True:
         job = client.request(f"/api/v1/jobs/{job_id}")
         task = client.request(task_path)
         status = job["status"]
         stage = "queued" if status == "queued" else task["current_stage"]
-        if stage != previous_stage:
+        now = time.monotonic()
+        if stage != previous_stage or (status == "queued" and now - last_progress >= 60):
             pool = f" pool={task['pool_id']}" if task.get("pool_id") else ""
             slot = f" slot={task['slot_id']}" if task.get("slot_id") else ""
             print(f"Unity Worker {task['task_id']} {stage}{pool}{slot}", flush=True)
             previous_stage = stage
+            last_progress = now
         if follow:
             for artifact in task["artifacts"]:
                 if artifact["kind"] == "log" and artifact["job_id"] == job_id:

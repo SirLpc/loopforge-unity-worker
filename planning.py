@@ -128,8 +128,9 @@ a list of assembly/fixtures objects, with an empty list to omit that mode. Eithe
 on its own. For an asset or visual change without a suitable automated fixture, both modes may be
 empty if manual_reason explains why an automated fixture is inapplicable and manual_validation gives
 reproducible acceptance checks after import and compile. Otherwise these can be empty.
-Reflect the selected validation in the plan.
-The Worker will run verification, write the Markdown files and manage Git.
+Assign interactive checks to the human approval stage using manual_validation. Label those checks in
+the design and plan as pending human acceptance. List the import, compile and automated tests the
+Worker will run before independent review. The Worker will write the Markdown files and manage Git.
 Return questions only for missing critical input that prevents an actionable plan after considering
 the source, baseline and feedback. If a targeted test cannot collect the runtime evidence needed
 to plan a repair, ask for the missing reproduction evidence. For questions set test_before_implementation

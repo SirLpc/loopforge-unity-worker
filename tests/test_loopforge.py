@@ -233,6 +233,31 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(actual_job["status"], "succeeded")
         self.assertEqual(clock[0], 9)
 
+    def test_reports_progress_during_a_long_queue_without_extending_the_deadline(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from integrations.loopforge import worker_client
+
+        clock = [0]
+        task = {"task_id": "task", "current_stage": "created", "pool_id": "garden", "artifacts": []}
+        job = {"job_id": "job", "status": "queued"}
+        output = StringIO()
+
+        def request(path):
+            return job if path == "/api/v1/jobs/job" else task
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (redirect_stdout(output), patch.object(worker_client.time, "monotonic", lambda: clock[0]),
+              patch.object(worker_client.time, "sleep", sleep), self.assertRaises(worker_client.PollTimeout)):
+            worker_client.wait_job(SimpleNamespace(request=request), "/tasks/task", "job", 15, False,
+                                   queue_wait_seconds=120, detach_on_timeout=True)
+        self.assertEqual(clock[0], 123)
+        self.assertEqual(output.getvalue().splitlines(), ["Unity Worker task queued pool=garden"] * 3)
+
     def test_polling_continues_when_followed_log_pages_are_unavailable(self):
         from contextlib import redirect_stdout
         from io import StringIO

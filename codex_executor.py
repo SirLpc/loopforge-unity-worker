@@ -120,7 +120,11 @@ Request changes if a reported baseline failure could affect the behavior under r
 If tests were migrated, check that the approved Red cases still assert the same behavior on the candidate
 and that the Green report covers added or changed fixtures.
 Check that the tests exercise the required behavior. Request concrete changes for defects in code or tests.
-Record any live checks for human acceptance. Use blocked if the evidence cannot support a decision."""
+The manual_validation field lists checks for the human approval stage. This also applies to those
+checks when the design or plan describes them as implementation or verification steps. List them
+as pending human acceptance and leave their results for the approver to record. Return pass when
+the diff and required automated evidence support a pass and these human checks are the only work
+pending. Use blocked if the diff or required automated evidence cannot support a review decision."""
 
 
 FLEXIBLE_REVIEW_RULES = """Evaluate the actual candidate and its acceptance criteria. The plan's file list is guidance.
