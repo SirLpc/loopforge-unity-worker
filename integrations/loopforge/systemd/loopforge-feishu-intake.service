@@ -1,8 +1,0 @@
-[Unit]
-Description=Launch the LoopForge Feishu intake workflow
-
-[Service]
-Type=oneshot
-LoadCredential=loopforge-token:%h/.config/loopforge-feishu-intake/platform-token
-ExecStart=/usr/bin/python3 -u -B %h/.local/lib/loopforge-feishu-intake/feishu_intake_timer.py --config %h/.config/loopforge-feishu-intake/config.toml
-TimeoutStartSec=20min
