@@ -28,11 +28,11 @@ from git_workspace import GitWorkspace, task_checkout
 from pool_scheduler import PoolScheduler, RequestConflict
 from integrations.loopforge.worker_client import manual_retest_result
 from process_runner import ProcessRunner, StageError
-from planning import assert_baseline, investigate_lite, validate_lite_test_selection
+from planning import assert_baseline, investigate_lite, record_baseline, validate_lite_test_selection
 from pull_requests import pool_delivery_bindings
 from review_ocr import OCR_REVIEW_RULES, collect_ocr_evidence, validate_ocr_coverage
 from task_store import Store, is_lite_task, now, signature
-from unity_executor import UnityExecutor, assert_unity_closed
+from unity_executor import UnityExecutor, assert_unity_closed, baseline_warnings
 from unity_tdd import (
     LITE_TDD_MIGRATION_RULES, RED_SCOPE_CHANGED, assert_test_files_unchanged, in_test_directories, prepare_red,
     required_cases, requires_red, revalidate_red, uses_lite_red, verified_red,
@@ -117,14 +117,34 @@ def validate_lite_candidate_tests(ctx, selection):
         raise ValueError("Provide the final test scope for a task planned with automated tests")
     allowed = dict.fromkeys(ctx.settings.test_modes) if flexible else ctx.settings.test_assemblies
     validate_lite_test_selection(selection, allowed, planning["manual_validation"], allow_unlisted_assemblies=flexible)
-    if uses_lite_red(ctx.task):
-        approved = {(mode, scope["assembly"], fixture)
-                    for mode, scopes in planning["test_selection"].items() for scope in scopes
-                    for fixture in scope["fixtures"]}
+    approved = {(case["mode"], case["assembly"], case["fixture"]) for case in planning.get("required_tests", ())}
+    if uses_lite_red(ctx.task) or planning.get("require_all_tests_pass"):
+        approved.update((mode, scope["assembly"], fixture)
+                        for mode, scopes in planning["test_selection"].items() for scope in scopes
+                        for fixture in scope["fixtures"])
+    if approved:
         selected = {(mode, scope["assembly"], fixture)
                     for mode, scopes in selection.items() for scope in scopes for fixture in scope["fixtures"]}
         if not approved <= selected:
-            raise ValueError("Keep the approved fixtures for tests run before implementation")
+            raise ValueError("Keep the approved fixtures for required tests")
+
+
+def matching_test_run(runs, mode, scope):
+    return next((run for run in runs if run["mode"] == mode and run["scope"]["assembly"] == scope["assembly"]
+                 and set(run["scope"]["fixtures"]) == set(scope["fixtures"])), {})
+
+
+def planned_test_baseline(task, mode, scope):
+    plan = task.get("planning") or {}
+    evidence = plan.get("test_baseline") or {}
+    if plan.get("require_all_tests_pass") or not evidence.get("commit") or evidence["commit"] != task.get("prepared_commit"):
+        return {}
+    version = task.get("baseline", {}).get("compile", {}).get("unity_version")
+    failures = []
+    for run in evidence.get("runs", ()):
+        if run["mode"] == mode and run["scope"]["assembly"] == scope["assembly"] and run.get("unity_version") == version:
+            failures.extend(case for case in run.get("baseline_assertions", ()) if case["fixture"] in scope["fixtures"])
+    return {"baseline_commit": evidence["commit"], "unity_version": version, "baseline_assertions": failures} if failures else {}
 
 
 def stage_finalizes_with_job(task, action):
@@ -1113,7 +1133,15 @@ class DevelopmentWorker:
         task, git = ctx.task, ctx.workspace.git
         plan = task.get("lite_plan_draft")
         if plan is None:
-            plan = self.clean_output(investigate_lite(ctx))
+            plan = investigate_lite(ctx)
+            selection = plan["test_selection"]
+            if selection:
+                commit = task_checkout(task)
+                runs = plan.get("reproduction_baseline")
+                if runs is None:
+                    runs = record_baseline(ctx, False, selection, commit=commit, capture_assertions=True, allow_missing=True)
+                plan["test_baseline"] = {"commit": commit, "runs": runs}
+            plan = self.clean_output(plan)
             ctx.save(lite_plan_draft=plan)
         stem = f"{task['created_at'][:10]}-unity-{task['task_id']}"
         paths = {"spec": f"docs/superpowers/specs/{stem}-design.md", "plan": f"docs/superpowers/plans/{stem}.md"}
@@ -1521,17 +1549,24 @@ class DevelopmentWorker:
             for scope in selection[mode]:
                 try:
                     cases = required_cases(ctx.task, mode, scope)
-                    result = self.run_unity_for_revision(ctx, mode, revision, scope=scope, required_passes=cases)
+                    baseline = planned_test_baseline(ctx.task, mode, scope)
+                    options = {"baseline": baseline} if baseline else {}
+                    result = self.run_unity_for_revision(ctx, mode, revision, scope=scope, required_passes=cases, **options)
                 except StageError as error:
                     report["runs"].append({"status": error.kind, "scope": scope, **error.result})
                     report["status"] = error.kind
                     ctx.save(test_report=reports)
                     self.record_bug_reproduction_failure(ctx, revision, error)
                     raise
-                report["runs"].append({"status": "passed", "scope": scope, **result})
+                warnings = result.get("known_baseline_failures")
+                if warnings:
+                    result["baseline_commit"] = baseline["baseline_commit"]
+                report["runs"].append({"status": "passed_with_baseline_failures" if warnings else "passed",
+                                       "scope": scope, **result})
                 ctx.save(test_report=reports)
 
-            report["status"] = "passed"
+            report["status"] = ("passed_with_baseline_failures" if any(run.get("known_baseline_failures") for run in report["runs"])
+                                else "passed")
             ctx.save(test_report=reports)
 
         if ctx.task.get("publish_checkpoints"):
@@ -1606,6 +1641,7 @@ class DevelopmentWorker:
 
     def stage_direct_merge(self, ctx):
         task = ctx.task
+        DirectMergeGit(ctx.workspace.git).restore_verification_candidate(ctx)
         if not task.get("merge_journal"):
             source = self.verified_checkout(ctx, task["verification"]["checkout"])
             if source != task["approval"]["claims"]["commit_sha"] or DirectMergeGit(ctx.workspace.git).pin(ctx, task):
@@ -1639,6 +1675,7 @@ class DevelopmentWorker:
                                  start, end, "--", *candidate.conflict_paths, limit=ctx.settings.max_diff_bytes)[1]
             inputs[label] = self.clean_output(diff.decode("utf-8", errors="replace"))
         prompt = REVIEW_RULES + "\nDecide whether the conflict resolution preserves both sides' intended behavior."
+        prompt += " Check whether any known baseline assertion is relevant to that behavior."
         review = ctx.workspace.agent.execute(ctx, prompt + "\n\n" + json.dumps(inputs, ensure_ascii=False), review=True)
         session = review.get("session_id")
         if session and session in {ctx.task.get("agent_session_id"), (ctx.task.get("merge_solver") or {}).get("session_id"),
@@ -1661,7 +1698,8 @@ class DevelopmentWorker:
         if ctx.task.get("flexible_development"):
             checked_scopes = {
                 mode: [run["scope"] for run in report["runs"]]
-                for mode, report in ctx.task["test_report"].items() if report["status"] == "passed"
+                for mode, report in ctx.task["test_report"].items()
+                if report["status"] in {"passed", "passed_with_baseline_failures"}
             }
         else:
             checked_scopes = ctx.task["planning"].get("test_selection")
@@ -1697,16 +1735,39 @@ class DevelopmentWorker:
                 raise
             return result
 
+        baselines = self.merge_test_baselines(ctx, git, candidate)
         checks["compile"] = checked("compile", lambda: ctx.workspace.unity.run(ctx, "compile"))
         for mode in ctx.settings.test_modes:
             for scope in selection.get(mode, ()):
                 required = required_cases(ctx.task, mode, scope)
+                baseline = matching_test_run(baselines, mode, scope)
+                options = {"baseline": baseline} if baseline else {}
                 result = checked(mode, lambda: ctx.workspace.unity.run(
-                    ctx, mode, scope=scope, required_passes=required), scope=scope)
+                    ctx, mode, scope=scope, required_passes=required, **options), scope=scope)
+                if result.get("known_baseline_failures"):
+                    result.update(baseline_commit=candidate.base_sha, baseline_test_results=baseline["test_results"])
                 checks["runs"].append({"mode": mode, "scope": scope, **result})
         if candidate.conflict_paths:
             checks["review"] = checked("review", lambda: self.review_merge(ctx, candidate, checks))
         return checks
+
+    def merge_test_baselines(self, ctx, git, candidate):
+        warnings = baseline_warnings(ctx.task.get("test_report"))
+        if not warnings:
+            return []
+        workspace = ctx.workspace
+        reviews = []
+        with git.target_for_verification(ctx, candidate):
+            for warning in warnings:
+                mode, scope = warning["mode"], warning["scope"]
+                fixture_scope = {**scope, "fixtures": sorted({case["fixture"] for case in warning["known_baseline_failures"]})}
+                report = workspace.unity.run(ctx, mode, scope=fixture_scope, capture_baseline=True)
+                git.assert_clean_target(ctx, candidate.base_sha)
+                approved = {case["name"]: case["fingerprint"] for case in warning["known_baseline_failures"]}
+                matched = [case for case in report.get("baseline_assertions", ())
+                           if approved.get(case["name"]) == case["fingerprint"]]
+                reviews.append({**report, "mode": mode, "scope": scope, "baseline_assertions": matched})
+        return reviews
 
     def report(self, ctx, error):
         task = ctx.task

@@ -1,6 +1,7 @@
 """Unity startup, compilation evidence and Unity Test Framework report validation."""
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -145,7 +146,7 @@ def has_test_framework(project):
 
 
 def fixture_pattern(name):
-    return rf"^{re.escape(name)}(?:\([^\r\n]*\))?\.[A-Za-z_][A-Za-z0-9_]*(?:\([^\r\n]*\))?$"
+    return rf"^{re.escape(name)}(?:\([^\r\n]*\))?\.[^\r\n]+$"
 
 
 def check_test_scope(root, scope):
@@ -183,7 +184,38 @@ def failed_test_details(cases):
             for case in cases[:3]]
 
 
-def read_test_results(path, scope=None, *, expected_failures=None, required_passes=None):
+def baseline_warnings(test_report):
+    return [{"mode": mode, "scope": run["scope"], "baseline_commit": run["baseline_commit"],
+             "known_baseline_failures": run["known_baseline_failures"]}
+            for mode, report in (test_report or {}).items() for run in report.get("runs", ())
+            if run.get("known_baseline_failures")]
+
+
+def assertion_message(case):
+    message = case.findtext("failure/message", "").strip()
+    if (case.get("label") in (None, "", "Failure") and case.get("site") in (None, "", "Test")
+            and not message.startswith("Unhandled log message:")):
+        return message
+    return ""
+
+
+def assertion_failures(cases):
+    failures = []
+    for case in cases:
+        message = assertion_message(case)
+        name = case.get("fullname")
+        if not name or not message:
+            continue
+        stack = case.findtext("failure/stack-trace", "")
+        stack = re.sub(r" \[0x[0-9a-f]+\]| in [^\n]+:\d+$| \(at [^\n]+:\d+\)$", "", stack, flags=re.I | re.M)
+        fingerprint = hashlib.sha256(json.dumps([message, stack.strip()]).encode()).hexdigest()
+        failures.append({"name": name, "fixture": case.get("classname", "").split("(", 1)[0],
+                         "message": message[:1024], "fingerprint": fingerprint})
+    return failures
+
+
+def read_test_results(path, scope=None, *, expected_failures=None, required_passes=None,
+                      capture_baseline=False, baseline=None):
     invalid = "Unity Test Framework XML is missing, invalid or inconsistent"
     try:
         if path.stat().st_size > 32 * 1024 * 1024:
@@ -205,6 +237,9 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
     except (OSError, ElementTree.ParseError, ValueError) as error:
         raise StageError("test_execution_failed", invalid) from error
     for node in [root, *root.iter("test-suite"), *cases]:
+        if node.tag != "test-case" and (node.get("site") not in (None, "", "Child")
+                                        or node.find("failure") is not None and node.get("site") != "Child"):
+            raise StageError("test_execution_failed", "Unity reported a test suite failure", result=counts)
         label = node.get("label")
         if label not in {"Error", "Invalid", "Cancelled", "NotRunnable"}:
             continue
@@ -217,24 +252,36 @@ def read_test_results(path, scope=None, *, expected_failures=None, required_pass
     if expected_failures is not None:
         failed_cases = [case for case in cases if case.get("result") == "Failed"]
         matches = {case.get("fullname") for case in failed_cases
-                   if case.get("label") in (None, "", "Failure")
-                   and case.get("site") in (None, "", "Test")
-                   and case.get("fullname") in expected_failures
-                   and expected_failures[case.get("fullname")] in case.findtext("failure/message", "")}
-        if (outcome not in {"Failed", "Failed(Child)"} or counts["failed"] != len(expected_failures)
-                or matches != set(expected_failures) or counts["inconclusive"]):
+                   if case.get("fullname") in expected_failures
+                   and expected_failures[case.get("fullname")] in assertion_message(case)}
+        executed = {case.get("fullname") for case in cases}
+        if (outcome not in {"Failed", "Failed(Child)"} or counts["total"] != len(expected_failures)
+                or counts["failed"] != len(expected_failures) or matches != set(expected_failures)):
             raise StageError("tdd_red_failed", "The expected Unity assertion failures were not observed",
-                             result={**counts, "failed_tests": failed_test_details(failed_cases)})
+                             result={**counts, "failed_tests": failed_test_details(failed_cases),
+                                     "matched_assertions": sorted(matches),
+                                     "missing_assertions": sorted(set(expected_failures) - matches),
+                                     "unexpected_cases": sorted(executed - set(expected_failures))})
         return {**counts, "expected_failures": sorted(matches), "failed_tests": failed_test_details(failed_cases)}
     if counts["failed"]:
         failed_cases = [case for case in cases if case.get("result") == "Failed"]
         failure = {**counts, "failed_tests": failed_test_details(failed_cases)}
+        if (capture_baseline or baseline) and outcome in {"Failed", "Failed(Child)"} and not (
+                counts["inconclusive"] or counts["skipped"]):
+            assertions = assertion_failures(failed_cases)
+            if len({case["name"] for case in assertions}) == counts["failed"]:
+                if capture_baseline:
+                    return {**failure, "baseline_assertions": assertions}
+                known = {case["name"]: case["fingerprint"] for case in baseline.get("baseline_assertions", ())}
+                failed_required = set(required_passes or ()).difference(
+                    case.get("fullname") for case in cases if case.get("result") == "Passed")
+                if (counts["passed"] and not failed_required
+                        and all(known.get(case["name"]) == case["fingerprint"] for case in assertions)):
+                    return {**failure, "known_baseline_failures": assertions}
         if required_passes:
             required_names = set(required_passes)
             failed_assertions = [case for case in failed_cases
-                                 if case.get("fullname") in required_names
-                                 and case.get("label") in (None, "", "Failure")
-                                 and case.get("site") in (None, "", "Test")]
+                                 if case.get("fullname") in required_names and assertion_message(case)]
             failure["failed_required_tests"] = [
                 {"name": case.get("fullname"), "message": case.findtext("failure/message", "")[:4000]}
                 for case in failed_assertions
@@ -276,7 +323,8 @@ class UnityExecutor:
         if os.name == "nt" and installed != project_version:
             raise StageError("unsupported", "Unity.exe product version does not match ProjectVersion.txt")
 
-    def run(self, ctx, mode, *, scope=None, expected_failures=None, required_passes=None):
+    def run(self, ctx, mode, *, scope=None, expected_failures=None, required_passes=None,
+            capture_baseline=False, baseline=None):
         cfg = self.settings
         self.validate()
         assert_unity_closed(cfg.project)
@@ -293,8 +341,10 @@ class UnityExecutor:
             if allowed and not scope:
                 raise StageError("unsupported", "Formal Unity tests require an approved fixture scope")
             if scope:
-                fixtures = ";".join(fixture_pattern(name) for name in scope["fixtures"])
-                argv += ["-assemblyNames", scope["assembly"], "-testFilter", fixtures, "-testCategory", "!GameAssetValidation"]
+                filters = (['^' + re.escape(name).replace(';', r'\x3b') + '$' for name in expected_failures]
+                           if expected_failures is not None else [fixture_pattern(name) for name in scope["fixtures"]])
+                argv += ["-assemblyNames", scope["assembly"], "-testFilter", ";".join(filters),
+                         "-testCategory", "!GameAssetValidation"]
         else:
             argv += ["-quit"]
         with self.permit(ctx) if self.permit else nullcontext():
@@ -319,12 +369,15 @@ class UnityExecutor:
         if xml:
             report["test_results"] = xml.name
             try:
-                report.update(read_test_results(xml, scope, expected_failures=expected_failures, required_passes=required_passes))
+                baseline = baseline if baseline and baseline.get("unity_version") == version else None
+                report.update(read_test_results(xml, scope, expected_failures=expected_failures, required_passes=required_passes,
+                                                capture_baseline=capture_baseline, baseline=baseline))
             except StageError as error:
                 error.exit_code = process.exit_code
                 error.result = {**report, **error.result}
                 raise
-        accepted_exit = process.exit_code in ((0, 2) if expected_failures is not None else (0,))
+        expected_test_failure = expected_failures is not None or report.get("baseline_assertions") or report.get("known_baseline_failures")
+        accepted_exit = process.exit_code in ((0, 2) if expected_test_failure else (0,))
         if not accepted_exit or (not xml and not (imported and exited)):
             kind = "test_execution_failed" if xml else "startup_failed"
             raise StageError(kind, f"Unity did not complete {mode} successfully", process.exit_code, report)

@@ -114,6 +114,8 @@ Return blocked if the supplied material does not permit a meaningful decision.""
 
 STAGED_FEATURE_REVIEW_RULES = """Review the tested candidate against the approved plan and acceptance criteria.
 Inspect the code, the test design and scope, and the Worker's passing Unity report for this revision.
+Check every known_baseline_failures entry against the approved acceptance criteria and the diff.
+Request changes if a reported baseline failure could affect the behavior under review.
 If tests were migrated, check that the approved Red cases still assert the same behavior on the candidate
 and that the Green report covers added or changed fixtures.
 Check that the tests exercise the required behavior. Request concrete changes for defects in code or tests.

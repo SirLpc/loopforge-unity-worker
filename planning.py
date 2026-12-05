@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from git_workspace import SENSITIVE_DIRS, SECRET_SUFFIXES, task_checkout
 from integrations.loopforge.worker_client import lite_planning_profile
 from process_runner import StageError
-from unity_tdd import LITE_TDD_MIGRATION_RULES
+from unity_tdd import LITE_TDD_MIGRATION_RULES, approved_cases
 from worker_config import validate_test_selection
 
 
@@ -35,6 +35,13 @@ class TestModes(PlanModel):
     playmode: list[Scope]
 
 
+class RequiredTest(PlanModel):
+    mode: Literal["editmode", "playmode"]
+    assembly: str
+    fixture: str
+    name: str = Field(max_length=512)
+
+
 class LitePlanResult(PlanModel):
     requirement_summary: str = Field(max_length=4000)
     spec: str = Field(max_length=24_000)
@@ -43,6 +50,8 @@ class LitePlanResult(PlanModel):
     source_evidence: list[Citation] = Field(max_length=12)
     test_selection: TestModes
     test_before_implementation: bool
+    require_all_tests_pass: bool
+    required_tests: list[RequiredTest]
     manual_validation: str = Field(max_length=4000)
     manual_reason: str = Field(max_length=2000)
     questions: list[ClarificationItem] = Field(max_length=20)
@@ -50,8 +59,8 @@ class LitePlanResult(PlanModel):
     @model_validator(mode="before")
     @classmethod
     def allow_missing_test_order(cls, value):
-        if isinstance(value, dict) and "test_before_implementation" not in value:
-            return {**value, "test_before_implementation": False}
+        if isinstance(value, dict):
+            return {"test_before_implementation": False, "require_all_tests_pass": False, "required_tests": [], **value}
         return value
 
 
@@ -103,6 +112,9 @@ existing configured test assemblies. The Worker will run the reproduction before
 and require the same cases to pass afterward. For other plans set test_before_implementation to false.
 For a test-first plan, describe how the reproduction will exercise the same behavior on both revisions
 and identify tests that only run on the candidate.
+List existing cases needed to verify the requested behavior in required_tests using their exact NUnit names.
+Set require_all_tests_pass when the request requires all selected tests to pass. Otherwise previously
+failing assertions outside the acceptance criteria may be reported for independent review.
 """ + LITE_TDD_MIGRATION_RULES + """
 Choose only configured test assemblies and literal fully qualified fixture classes. Each mode is
 a list of assembly/fixtures objects, with an empty list to omit that mode. Either mode can be selected
@@ -171,16 +183,25 @@ def assert_baseline(ctx, *, commit=None):
     ctx.workspace.git.assert_clean(ctx)
 
 
-def record_baseline(ctx, compile_requested, test_scopes, *, commit=None):
+def record_baseline(ctx, compile_requested, test_scopes, *, commit=None, capture_assertions=False, allow_missing=False):
     checks = [("compile", None)] if compile_requested else []
     checks.extend((mode, scope) for mode, scopes in test_scopes.items() for scope in scopes)
     results = []
     for mode, scope in checks:
         try:
-            result = {"status": "passed", **ctx.workspace.unity.run(ctx, mode, scope=scope)}
+            options = {"capture_baseline": True} if scope and capture_assertions else {}
+            report = ctx.workspace.unity.run(ctx, mode, scope=scope, **options)
+            result = {"status": "tests_failed" if report.get("failed") else "passed", **report}
         except StageError as error:
-            if error.kind not in {"tests_failed", "compile_failed"}:
+            if error.kind not in {"tests_failed", "compile_failed"} and not (allow_missing and error.kind == "not_run"):
                 raise
+            assert_baseline(ctx, commit=commit)
+            if error.kind == "not_run" and scope and len(scope["fixtures"]) > 1:
+                # Keep evidence for existing fixtures when another fixture will be added by this task.
+                individual = [{**scope, "fixtures": [fixture]} for fixture in scope["fixtures"]]
+                results.extend(record_baseline(ctx, False, {mode: individual}, commit=commit,
+                                               capture_assertions=capture_assertions, allow_missing=True))
+                continue
             result = {"status": error.kind, **error.result}
         assert_baseline(ctx, commit=commit)
         results.append({"mode": mode, "scope": scope, **result})
@@ -220,6 +241,10 @@ def investigate_lite(ctx):
         if value.test_before_implementation and (not final_scopes or final_scopes.keys() - ctx.settings.test_modes):
             raise StageError("plan_evidence_invalid", "Unity tests before implementation require an enabled fixture scope")
         validate_lite_test_selection(final_scopes, allowed, value.manual_validation)
+        try:
+            approved_cases([{**case.model_dump(), "expected_message": None} for case in value.required_tests], final_scopes)
+        except StageError as error:
+            raise ValueError("Required tests must name distinct cases inside the approved fixtures") from error
         if not final_scopes and not value.manual_reason:
             raise ValueError("A compile-only plan requires a reason for the manual scope")
     except ValueError as error:
@@ -236,7 +261,7 @@ def investigate_lite(ctx):
     result = value.model_dump(exclude={"questions"})
     if isinstance(value, BugLitePlanResult) and value.test_before_implementation:
         try:
-            result["reproduction_baseline"] = record_baseline(ctx, False, final_scopes, commit=commit)
+            result["reproduction_baseline"] = record_baseline(ctx, False, final_scopes, commit=commit, capture_assertions=True)
         except StageError as error:
             if error.kind not in {"not_run", "test_execution_failed"}:
                 raise

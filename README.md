@@ -29,7 +29,9 @@ Codex 配置使用 Windows 原生 codex.exe。npm 安装的 PowerShell 和 CMD �
 
 在服务级配置 `superpowers_skills` 或 `UNITY_SUPERPOWERS_SKILLS`，可让开发节点加载固定版本的 Superpowers `skills` 目录。Worker 将测试驱动开发、测试参考和完成前验证的内容传入开发会话，并在实现报告中记录来源和文件 SHA-256。目录由操作员管理，放在 Git 检出和 Worker 状态之外。
 
-简化版 SOP的开发作业先在获准的测试程序集内新增或修订用例，由 Worker 运行并记录预期断言失败后再实施。编译和方案选定的 Unity 测试通过后，Worker 才交给独立评审。简化版 SOP 需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向 Worker 管理的版本目录中的 Ponytail `SKILL.md`。开发和返工会话会同时加载它与 Superpowers，并在实施报告记录文件哈希。
+简化版 SOP 的测试先行计划由 Worker 按 NUnit 完整用例名验证 Red。Green 运行计划选定的夹具和验收用例。基线和候选中同一用例的断言一致时，Worker 可将它列为已有基线失败，由独立评审确认它与本次验收无关。明确要求全绿的方案继续要求所有用例通过。审批报告和合并回执会列出保留的基线失败。合并复测在实际目标提交上重新确认这些断言。升级时同时更新 Worker 和两套 Lite SOP 内嵌的客户端脚本。
+
+简化版 SOP 需要用 `ponytail_skill` 或 `UNITY_PONYTAIL_SKILL` 指向 Worker 管理的版本目录中的 Ponytail `SKILL.md`。开发和返工会话会同时加载它与 Superpowers，并在实施报告记录文件哈希。
 
 用服务级 `unity_skills` / `UNITY_SKILLS` 和 `unity_workbench_skills` / `UNITY_WORKBENCH_SKILLS` 指定 Unity 官方和 Unity Workbench 插件的版本化 `skills` 根目录。部署时保留完整技能树和许可文件。Worker 会将 Unity 索引及本阶段适用的开发、缺陷调查或验证指南写入两套 Lite SOP 的设计、实现和测试编写会话，并在报告中记录注入文件的版本和哈希。会话可按需只读访问这两份技能树。将技能目录放在项目检出、Worker 状态和 `CODEX_HOME` 之外。
 

@@ -266,6 +266,44 @@ class LiteWorkflowTests(unittest.TestCase):
         self.enterContext(patch.object(self.agent, "execute", side_effect=implement_then_correct_fixture))
         return case
 
+    def test_lite_delivers_with_a_baseline_failure_rechecked_on_new_target(self):
+        unrelated = self.project / "keyboard-regression.txt"
+        unrelated.write_text("Expected MoveInput, was Completed\n")
+        git(self.project, "add", unrelated.name)
+        git(self.project, "commit", "-m", "Reproduce existing keyboard failure")
+        git(self.project, "push", "origin", "main")
+        target = self.prepare_fixture_correction()
+        self.stage("run")
+        task = self.task()
+        planned = task["planning"]["test_baseline"]
+        self.assertEqual(planned["commit"], task["prepared_commit"])
+        self.assertEqual(task["tdd_red"]["runs"][0]["expected_failures"], [target])
+        green = task["test_report"]["playmode"]
+        self.assertEqual(green["status"], "passed_with_baseline_failures")
+        self.assertEqual(green["runs"][0]["known_baseline_failures"][0]["name"], "Game.UnitTests.Keyboard")
+        with patch.object(self.agent, "execute", return_value={"verdict": "pass", "summary": "Independent keyboard test",
+                                                               "issues": [], "reviewed_files": [], "session_id": "review"}):
+            self.stage("review")
+
+        other = self.root / "concurrent"
+        git(self.root, "clone", str(self.remote), str(other))
+        git(other, "config", "user.name", "Concurrent change")
+        git(other, "config", "user.email", "concurrent@example.test")
+        (other / "target-only.txt").write_text("Target advanced\n")
+        git(other, "add", "target-only.txt")
+        git(other, "commit", "-m", "Advance target")
+        git(other, "push", "origin", "main")
+        new_target = git(other, "rev-parse", "HEAD")
+        (self.root / "expected-merge-test-head").write_text(new_target)
+        proof = sign_approval({**claims_for(self.task()), "workflow_id": WORKFLOW, "delivery_mode": "direct-merge"},
+                              self.key, time.time())
+        self.stage("workflow-deliver", approval=proof)
+        delivery = self.task()["delivery"]
+        self.assertEqual(delivery["base_sha"], new_target)
+        self.assertEqual(delivery["verification"]["runs"][0]["baseline_commit"], new_target)
+        self.assertEqual(delivery["verification"]["runs"][0]["known_baseline_failures"][0]["name"], "Game.UnitTests.Keyboard")
+        self.assertEqual(git(self.remote, "show", "main:hello.txt"), "corrected greeting")
+
     def test_bug_lite_plan_rejects_an_unrunnable_fixture(self):
         job = self.prepare_fixture_correction(bug=True, plan_status="failed", fixture="Game.MissingFixture")
         self.assertEqual(job["failure_kind"], "plan_evidence_invalid")

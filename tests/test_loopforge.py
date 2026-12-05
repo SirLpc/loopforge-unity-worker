@@ -564,6 +564,27 @@ class FeatureScriptTests(unittest.TestCase):
                     self.assertEqual(worker_client.main(merge_args), 0)
                 with patch.dict(receipt, merge_sha=receipt["source_sha"]):
                     self.assertEqual(worker_client.main(merge_args), 0)  # Source already in remote history.
+            known = [{"name": "Game.Trees.Keyboard", "message": "Existing keyboard assertion", "fingerprint": "7" * 64}]
+            warning = {"scope": selected, "baseline_commit": binding["base_commit"], "known_baseline_failures": known}
+            retest = {"exit_code": 2, "failed": 1, "skipped": 0, "known_baseline_failures": known,
+                      "baseline_commit": receipt["base_sha"], "baseline_test_results": "target-baseline.xml"}
+            with (patch.dict(report["editmode"], runs=[warning]),
+                  patch.dict(receipt["verification"]["runs"][0], retest)):
+                artifact = Path(".agentflow/inputs/unity-review.json")
+                artifact.write_text(json.dumps(source), encoding="utf-8")
+                claims["test_digest"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+                task["approval"]["claims"].update(test_digest=claims["test_digest"])
+                task["merge_journal"]["approval"].update(test_digest=claims["test_digest"])
+                ctx["upstream"]["sha256"] = claims["test_digest"]
+                self.assertEqual(worker_client.main(merge_args), 0)
+                self.assertIn("已有基线失败", Path("merge-report.md").read_text(encoding="utf-8"))
+                with patch.dict(receipt["verification"]["runs"][0], baseline_commit="8" * 40):
+                    self.assertEqual(worker_client.main(merge_args), 1)
+            artifact.write_text(json.dumps(source), encoding="utf-8")
+            claims["test_digest"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            task["approval"]["claims"].update(test_digest=claims["test_digest"])
+            task["merge_journal"]["approval"].update(test_digest=claims["test_digest"])
+            ctx["upstream"]["sha256"] = claims["test_digest"]
             with (patch.dict(receipt, conflict_paths=["Assets/Tree.CS"]),
                   patch.dict(task["merge_journal"], conflict_paths=["Assets/Tree.CS"])):
                 self.assertEqual(worker_client.main(merge_args), 0)
@@ -675,6 +696,33 @@ class FeatureScriptTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "-I", "-"], input=rendered, capture_output=True, cwd=other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"feature-review", result.stdout)
+
+    def test_retry_conflict_keeps_original_red_failure_visible(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from integrations.loopforge import feature_client, worker_client
+
+        task_id, job_id = (str(uuid4()) for _ in range(2))
+        task = {"task_id": task_id, "job_id": job_id, "pool_id": "pool", "slot_id": "slot",
+                "status": "failed", "artifacts": []}
+        failure = {"task_id": task_id, "job_id": job_id, "action": "run", "status": "failed",
+                   "failure_kind": "tdd_red_failed", "error_message": "Missing expected assertion"}
+
+        def request(path, payload=None):
+            if payload:
+                raise worker_client.WorkerHTTPError(path, 409)
+            return task
+
+        stage = SimpleNamespace(task_id=task_id, scope="scope", attempt=2, node="implement",
+                                path=f"/api/v1/tasks/{task_id}", check_task=lambda: None,
+                                args=SimpleNamespace(wait_seconds=1, queue_wait_seconds=None, follow=False),
+                                client=SimpleNamespace(request=request),
+                                operation_receipt=lambda operation: (1, "original", {"job": failure}))
+        with (patch.object(worker_client, "wait_job", return_value=(task, failure)),
+              patch.object(feature_client, "write_report") as report):
+            with self.assertRaisesRegex(worker_client.ClientError, "Missing expected assertion"):
+                feature_client.FeatureStage.job(stage, "run")
+        self.assertEqual(report.call_args.args[1]["Worker 作业"]["failure_kind"], "tdd_red_failed")
 
 
     def test_lite_prepares_archives_document_bytes_and_reworks_the_same_task(self):

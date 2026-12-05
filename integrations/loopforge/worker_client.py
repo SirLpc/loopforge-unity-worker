@@ -47,6 +47,12 @@ class ClientError(Exception):
     pass
 
 
+class WorkerHTTPError(ClientError):
+    def __init__(self, route, status):
+        super().__init__(f"Worker {route} returned HTTP {status}")
+        self.status = status
+
+
 class Interrupted(ClientError):
     pass
 
@@ -95,7 +101,7 @@ class Client:
             except HTTPError as error:
                 with error:
                     retryable = error.code in (502, 503, 504) or (bound and error.code == 409 and _worker_stopping(error))
-                failure = ClientError(f"Worker {route} returned HTTP {error.code}")
+                failure = WorkerHTTPError(route, error.code)
                 cause = None
                 if not retryable:
                     raise failure from None
@@ -189,7 +195,8 @@ def planning_artifact(task):
     return {
         **assignment, **{key: result[key] for key in ("plan_digest", "plan", "requirement_summary",
                                                       "acceptance_criteria", "test_selection", "source_evidence", "baseline")},
-        **{key: result[key] for key in ("reproduction", "reproduction_baseline") if key in result},
+        **{key: result[key] for key in ("reproduction", "reproduction_baseline", "test_baseline", "required_tests",
+                                      "require_all_tests_pass") if key in result},
         "request_id": operation_id(assignment["task_id"], "plan-revision", digest),
         "artifact_reference": handoff(task, {})["artifact_reference"],
     }

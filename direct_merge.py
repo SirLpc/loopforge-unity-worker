@@ -3,14 +3,17 @@
 import json
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import PurePosixPath
+from threading import Event
 from uuid import uuid4
 
 from git_naming import legacy_task_branch, matches_task_branch, task_commit_message
 from git_workspace import SHA, UTF8_COMMIT, GitWorkspace, IndexEntry
 from process_runner import StageError
+from unity_executor import assert_unity_closed, baseline_warnings, clear_exited_batch_lock
 
 
 CONFLICT_MARKERS = re.compile(
@@ -172,6 +175,61 @@ class DirectMergeGit:
         self._assert_detached(ctx, candidate.commit_sha)
         self._assert_candidate_identity(ctx, candidate)
         self._assert_checkout_contents(ctx, candidate.commit_sha)
+
+    def assert_clean_target(self, ctx, base):
+        self._assert_detached(ctx, base)
+        self._assert_checkout_contents(ctx, base)
+
+    def switch_verification_commit(self, ctx, commit):
+        workspace = self.workspace
+        workspace.validate_unity_revision(ctx, commit)
+        lfs = workspace.validate_lfs_filters(ctx, commit)
+        url = self._push_url(ctx, ctx.task)
+        workspace.git(ctx, "switch", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", commit)
+        workspace.hydrate_checkout(ctx, lfs=lfs, lfs_remote=workspace.cfg.git_remote, lfs_url=url)
+
+    @contextmanager
+    def target_for_verification(self, ctx, candidate):
+        self.assert_clean_candidate(ctx, candidate)
+        if self.pin(ctx, ctx.task) != candidate.commit_sha or ctx.task.get("merge_baseline_checkout"):
+            raise StageError("workspace_changed", "The merge baseline requires a pinned candidate")
+        ctx.save(merge_baseline_checkout=True)
+        restore = True
+        try:
+            self.switch_verification_commit(ctx, candidate.base_sha)
+            self.assert_clean_target(ctx, candidate.base_sha)
+            yield
+        except StageError as error:
+            restore = error.kind not in {"workspace_in_use", "recovery_required"}
+            if not restore:
+                raise StageError("recovery_required", "Confirm Unity stopped before restoring the merge candidate",
+                                 result=error.result) from error
+            raise
+        finally:
+            if restore:
+                self.restore_verification_candidate(ctx)
+
+    def restore_verification_candidate(self, ctx):
+        if not ctx.task.get("merge_baseline_checkout"):
+            return
+        journal = ctx.task.get("merge_journal") or {}
+        saved_cancel, ctx.cancel = ctx.cancel, Event()
+        try:
+            candidate = _candidate_from(journal)
+            if journal.get("status") != "building" or self.pin(ctx, ctx.task) != candidate.commit_sha:
+                raise StageError("workspace_changed", "The merge verification checkout no longer matches its journal")
+            clear_exited_batch_lock(self.workspace.project)
+            assert_unity_closed(self.workspace.project)
+            if self.workspace.text(ctx, "rev-parse", "HEAD") == candidate.base_sha:
+                self.assert_clean_target(ctx, candidate.base_sha)
+                self.switch_verification_commit(ctx, candidate.commit_sha)
+            self.assert_clean_candidate(ctx, candidate)
+            ctx.save(merge_baseline_checkout=None)
+        except Exception as error:
+            raise StageError("recovery_required", "Could not restore the merge candidate after baseline testing",
+                             result=error.result if isinstance(error, StageError) else {}) from error
+        finally:
+            ctx.cancel = saved_cancel
 
     def push(self, ctx, task: dict, candidate: MergeCandidate, *, before_transport=None) -> None:
         workspace = self.workspace
@@ -492,7 +550,8 @@ def _approved_evidence(task, claims):
     if (evidence.get("revision") != claims["revision"] or evidence.get("test_job_id") != claims["test_job_id"]
             or evidence.get("checkout") != {"branch": task["task_branch"], "commit_sha": claims["commit_sha"]}):
         raise StageError("workspace_changed", "The approved verification evidence changed")
-    return {"mode": "reused", **evidence}
+    warnings = baseline_warnings(task.get("test_report"))
+    return {"mode": "reused", **evidence, **({"baseline_warnings": warnings} if warnings else {})}
 
 
 def _restore_operation(ctx, git, journal):
@@ -532,6 +591,7 @@ def recover_merge_checkout(ctx, *, released=False, abandonment_status=None):
     """Validate the interrupted checkout before clearing the process permit or returning its lease."""
     task, workspace = ctx.task, ctx.workspace.git
     git = DirectMergeGit(workspace)
+    git.restore_verification_candidate(ctx)
     claims = task["approval"]["claims"]
     source = claims["commit_sha"]
     workspace.validate(ctx)
@@ -621,7 +681,8 @@ def _verify_for_push(ctx, git, journal, evidence, solve, verify):
                                 tree_sha=candidate.tree_sha, conflict_paths=list(candidate.conflict_paths))
 
     git.assert_clean_candidate(ctx, candidate)
-    if not candidate.conflict_paths and candidate.tree_sha == journal["approval"]["revision"]:
+    reusable_baseline = all(run["baseline_commit"] == candidate.base_sha for run in evidence.get("baseline_warnings", ()))
+    if not candidate.conflict_paths and candidate.tree_sha == journal["approval"]["revision"] and reusable_baseline:
         checked = evidence
     else:
         try:

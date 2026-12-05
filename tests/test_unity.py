@@ -160,10 +160,74 @@ class UnityEvidenceTests(unittest.TestCase):
             self.assertEqual(read_test_results(report, expected_failures={case: "new behavior"})["failed"], 1)
             for changed in (xml.replace(case, "Game.Fixture.Unrelated"),
                             xml.replace('result="Failed">', 'result="Failed" site="SetUp">'),
+                            xml.replace("Expected the new behavior", "Unhandled log message: Expected the new behavior"),
                             xml.replace("Expected the new behavior", "Unhandled exception"), xml_result()):
                 report.write_text(changed)
                 with self.assertRaises(StageError):
                     read_test_results(report, expected_failures={case: "new behavior"})
+
+    def test_green_accepts_only_matching_non_required_baseline_assertions(self):
+        from process_runner import StageError
+        from unity_executor import read_test_results
+
+        target = "Game.Tests.Required"
+        unrelated = "Game.Tests.Keyboard"
+        case = (f'<test-case fullname="{unrelated}" result="Failed">'
+                '<failure><message>Expected MoveInput</message><stack-trace>at Game.Tests.Keyboard ()</stack-trace>'
+                '</failure></test-case>')
+        content = (f'<test-run result="Failed(Child)" total="2" passed="1" failed="1">{case}'
+                   f'<test-case fullname="{target}" result="Passed" /></test-run>')
+        with test_directory() as root:
+            xml = root / "results.xml"
+            xml.write_text(content)
+            baseline = read_test_results(xml, capture_baseline=True)
+            strict = {"required_passes": [target]}
+            with self.assertRaises(StageError):
+                read_test_results(xml, **strict)
+            report = read_test_results(xml, baseline=baseline, **strict)
+            self.assertEqual([failure["name"] for failure in report["known_baseline_failures"]], [unrelated])
+            for changed in (content.replace("MoveInput", "Completed"),
+                            content.replace("Keyboard", "AnotherCase"),
+                            content.replace('result="Failed">', 'result="Failed" label="Error">'),
+                            content.replace('</test-run>', '<test-suite result="Failed" site="TearDown">'
+                                            '<failure><message>Teardown failed</message></failure></test-suite></test-run>'),
+                            content.replace(target, "Game.Tests.Replacement")):
+                with self.subTest(xml=changed):
+                    xml.write_text(changed)
+                    with self.assertRaises(StageError):
+                        read_test_results(xml, baseline=baseline, **strict)
+            xml.write_text(content)
+            with self.assertRaises(StageError):
+                read_test_results(xml, baseline=baseline, required_passes=[target, unrelated])
+
+    def test_red_filters_literal_parameterized_case_names(self):
+        from unity_executor import UnityExecutor
+        from xml.sax.saxutils import quoteattr
+        import re
+
+        case = 'Game.Tests.Check("a;b")'
+        scope = {"assembly": "Tests", "fixtures": ["Game.Tests"]}
+        with test_directory() as project:
+            cfg = SimpleNamespace(project=project, unity_exe="Unity.exe", unity_version="2022.3.62f3",
+                                  unity_timeout=5, test_assemblies={"playmode": ("Tests",)})
+
+            def run(argv, mode, **kwargs):
+                selected = argv[argv.index("-testFilter") + 1].split(";")
+                self.assertEqual(len(selected), 1)
+                self.assertIsNotNone(re.fullmatch(selected[0], case))
+                self.assertIsNone(re.fullmatch(selected[0], 'Game.Tests.Check("a;c")'))
+                (project / "report.xml").write_text(
+                    '<test-run result="Failed(Child)" total="1" passed="0" failed="1">'
+                    '<test-suite type="Assembly" name="Tests.dll">'
+                    f'<test-case fullname={quoteattr(case)} classname="Game.Tests" result="Failed">'
+                    '<failure><message>Expected behavior</message></failure></test-case></test-suite></test-run>')
+                return SimpleNamespace(exit_code=2)
+
+            ctx = SimpleNamespace(artifact=lambda mode, suffix, kind: project / ("report" + suffix), run=run)
+            with (patch.object(UnityExecutor, "validate"), patch("unity_executor.has_test_framework", return_value=True),
+                  patch("unity_executor.inspect_log", return_value=(None, cfg.unity_version, True, True))):
+                report = UnityExecutor(cfg).run(ctx, "playmode", scope=scope, expected_failures={case: "Expected behavior"})
+                self.assertEqual(report["expected_failures"], [case])
 
     def test_tdd_green_requires_that_the_red_case_passed(self):
         from process_runner import StageError
@@ -186,9 +250,32 @@ class UnityEvidenceTests(unittest.TestCase):
                 "name": fixture + "(2).Reads", "expected_message": "Reader should advance"}
         selection = {"editmode": [{"assembly": "Tests", "fixtures": [fixture]}]}
         self.assertIn(case["name"], approved_cases([case], selection)[("editmode", "Tests")][1])
+        named = {**case, "name": fixture + ".Gamepad double tap"}
+        self.assertIn(named["name"], approved_cases([named], selection)[("editmode", "Tests")][1])
         ownership = {"test_directories": ["Assets/Tests"], "assembly_boundaries": ["Assets/Tests/Runtime"]}
         self.assertTrue(in_test_directories("Assets/Tests/Test.cs", ownership))
         self.assertFalse(in_test_directories("Assets/Tests/Runtime/Production.cs", ownership))
+
+    def test_strict_green_plan_preserves_approved_fixtures_and_rejects_skips(self):
+        from development import validate_lite_candidate_tests
+        from process_runner import StageError
+        from unity_executor import read_test_results
+        from unity_tdd import required_cases
+
+        scope = {"assembly": "Tests", "fixtures": ["Game.UnitTests"]}
+        task = {"flexible_development": True, "planning": {"manual_validation": "", "require_all_tests_pass": True,
+                                                          "test_selection": {"playmode": [scope]}}}
+        ctx = SimpleNamespace(task=task, settings=SimpleNamespace(test_modes=("playmode",)))
+        with self.assertRaisesRegex(ValueError, "approved fixtures"):
+            validate_lite_candidate_tests(ctx, {"playmode": [{**scope, "fixtures": ["Game.OtherTests"]}]})
+        self.assertEqual(required_cases(task, "playmode", scope), [])
+        with test_directory() as root:
+            report = root / "results.xml"
+            report.write_text('<test-run result="Passed" total="2" passed="1" skipped="1">'
+                              '<test-case result="Passed" /><test-case result="Skipped" /></test-run>')
+            with self.assertRaises(StageError) as failure:
+                read_test_results(report, required_passes=required_cases(task, "playmode", scope))
+            self.assertEqual(failure.exception.kind, "tdd_green_failed")
 
     def test_red_compile_failure_reopens_test_authoring(self):
         from process_runner import StageError

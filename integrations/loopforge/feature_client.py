@@ -34,6 +34,13 @@ def require(condition, message):
         raise api.ClientError(message)
 
 
+def baseline_warnings(test_report):
+    return [{"mode": mode, "scope": run["scope"], "baseline_commit": run["baseline_commit"],
+             "known_baseline_failures": run["known_baseline_failures"]}
+            for mode, report in test_report.items() for run in report.get("runs", ())
+            if run.get("known_baseline_failures")]
+
+
 def may_retry_merge(task, job):
     journal = task.get("merge_journal") or {}
     if journal.get("status") == "abandoned":
@@ -159,6 +166,7 @@ class FeatureStage:
         self.task = self.client.request(self.path)
         self.check_task()
         current = self.task.get("job_id")
+        previous_failure = None
         if job and job["status"] in {"queued", "running"}:
             require(job["job_id"] == current, "Another Worker job is active")
         if job and generation < self.attempt:
@@ -170,13 +178,21 @@ class FeatureStage:
             if not needs_rework and (job["status"] == "failed" and current == job["job_id"]
                                      or job["status"] == "recovery_required" and recovered and current == recovered
                                      and self.task["status"] == "failed" and self.task.get("failure_kind") == "recovered"):
+                if job["status"] == "failed":
+                    previous_failure = job
                 job = None
                 predecessor = current
         if job is None:
             require(predecessor is None or current == predecessor, "Current Worker job differs from the upstream evidence")
             request_id = api.operation_id(self.scope, operation, self.attempt)
             route = self.path + "/" + action + "?after_job=" + str(UUID(current))
-            job = self.client.request(route, {**(payload or {}), "request_id": request_id})
+            try:
+                job = self.client.request(route, {**(payload or {}), "request_id": request_id})
+            except api.WorkerHTTPError as error:
+                if error.status != 409 or not previous_failure:
+                    raise
+                # A terminal Worker stage can reject retry admission. Report its recorded failure.
+                job = previous_failure
             require(job["task_id"] == self.task_id and job["action"] == job_action, "Worker admitted a different operation")
         job_id = str(UUID(job["job_id"]))
         try:
@@ -250,6 +266,11 @@ class FeatureStage:
                     prepared_commit=self.task["prepared_commit"])
         report = {"需求": plan["requirement_summary"], "方案": plan["plan"], "验收标准": plan["acceptance_criteria"],
                   "源码依据": plan["source_evidence"], "基线检查": plan["baseline"], "测试范围": plan["test_selection"]}
+        if "require_all_tests_pass" in plan:
+            report["验收规则"] = "要求全部用例通过" if plan["require_all_tests_pass"] else "允许与本次验收无关的已知基线断言失败"
+            report["必须通过的现有用例"] = plan.get("required_tests", [])
+        if "test_baseline" in plan:
+            report["开发前测试基线"] = plan["test_baseline"]
         if self.profile == "issue-fix":
             require(isinstance(plan.get("reproduction"), dict), "The Bug plan has no reproduction evidence")
             report["缺陷复现"] = plan["reproduction"]
@@ -337,6 +358,8 @@ class FeatureStage:
                     "复测结果：通过  \n"
                     "原缺陷仍复现时，使用同样格式退回，并将结果填写为「仍复现」。"
                 )
+        if warnings := baseline_warnings(fields["test_report"]):
+            sections["已有基线失败"] = warnings
         write_report("test", {**sections, "验证记录": fields["verification"], "测试结果与范围": fields["test_report"],
                               "独立评审": result}, filename="test-report.md")
         return {**fields, "review_result": result}, {"独立评审": result}
@@ -395,6 +418,7 @@ class FeatureStage:
                 "Worker lacks a confirmed receipt for this approved merge")
         paths = receipt.get("conflict_paths")
         checks = receipt.get("verification") or {}
+        approved_warnings = baseline_warnings(task["test_report"])
         require(isinstance(paths, list) and all(isinstance(path, str) and path.lower().endswith(".cs") for path in paths),
                 "Invalid Worker merge conflict evidence")
         # An already-landed approved source can supersede an earlier candidate in the journal.
@@ -404,7 +428,12 @@ class FeatureStage:
         if checks.get("mode") == "reused":
             approved_tree = (receipt["merge_sha"] == receipt["source_sha"] or
                              receipt["merge_sha"] == journal.get("merge_sha") and journal.get("tree_sha") == claims["revision"])
-            require(not paths and approved_tree and checks == {"mode": "reused", **task["verification"]},
+            original = {"mode": "reused", **task["verification"]}
+            if approved_warnings:
+                original["baseline_warnings"] = approved_warnings
+                approved_tree = approved_tree and (receipt["merge_sha"] == receipt["source_sha"] or
+                    all(warning["baseline_commit"] == receipt["base_sha"] for warning in approved_warnings))
+            require(not paths and approved_tree and checks == original,
                     "Original test evidence differs from the landed tree")
         else:
             compile_report = checks.get("compile") or {}
@@ -423,8 +452,18 @@ class FeatureStage:
             require((scopes or compile_only) and isinstance(checks.get("runs"), list) and len(runs) == len(scopes), "Worker did not retest every approved scope")
             for run in runs:
                 key = (run.get("mode"), run.get("scope"))
-                require(key in scopes and run.get("exit_code") == 0 and run.get("passed", 0) > 0
-                        and run.get("failed") == 0 and run.get("inconclusive") == 0, "Invalid candidate test evidence")
+                known = run.get("known_baseline_failures", [])
+                approved = {case["name"]: case["fingerprint"] for warning in approved_warnings
+                            if (warning["mode"], warning["scope"]) == key for case in warning["known_baseline_failures"]}
+                conclusive = run.get("passed", 0) > 0 and run.get("inconclusive") == 0
+                if known:
+                    conclusive = (conclusive and run.get("skipped") == 0 and run.get("exit_code") in (0, 2)
+                                  and run.get("baseline_commit") == receipt["base_sha"] and run.get("baseline_test_results")
+                                  and run.get("failed") == len({case["name"] for case in known}) == len(known)
+                                  and all(approved.get(case["name"]) == case["fingerprint"] for case in known))
+                else:
+                    conclusive = conclusive and run.get("exit_code") == 0 and run.get("failed") == 0
+                require(key in scopes and conclusive, "Invalid candidate test evidence")
                 scopes.remove(key)
         return receipt
 
@@ -434,6 +473,10 @@ class FeatureStage:
         delivery = self.confirmed_merge(merge, claims)
         fields.update(delivery=delivery, approval_artifact_id=claims["approval_artifact_id"])
         sections = {"主线合入回执": delivery}
+        checks = delivery["verification"]
+        warnings = checks.get("baseline_warnings") or [run for run in checks.get("runs", ()) if run.get("known_baseline_failures")]
+        if warnings:
+            sections["已有基线失败"] = warnings
         self.job("release", version=claims["approval_artifact_id"], predecessor=merge["job_id"])
         self.current("delivered")
         self.checked_tests()

@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,6 +33,10 @@ if "-batchmode" in args:
     if "-runTests" in args:
         assert "-quit" not in args
         target = Path(argument("-projectPath")) / "Assets/TddTests/GreetingTest.cs"
+        expected_base = root / "expected-merge-test-head"
+        if expected_base.exists() and not target.is_file():
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target.parents[2], text=True).strip()
+            assert head == expected_base.read_text().strip()
         failed = (root / "broken_tests").exists()
         if target.is_file():
             greeting = (Path(argument("-projectPath")) / "hello.txt").read_text().strip()
@@ -39,6 +45,7 @@ if "-batchmode" in args:
         outcome = "Failed" if failed else "Passed"
         case = f'<test-case result="{outcome}" />'
         extra_passes = 0
+        extra_failures = 0
         if "-assemblyNames" in args:
             case_name = "OtherTest" if (root / "omitted_test").exists() else "Runs"
             extra = ""
@@ -47,13 +54,23 @@ if "-batchmode" in args:
                 extra = ('<test-case result="Passed" fullname="Game.CandidateCoverage.Runs" '
                          'classname="Game.CandidateCoverage" />')
                 extra_passes = 1
+            baseline_case = Path(argument("-projectPath")) / "keyboard-regression.txt"
+            if baseline_case.is_file() and any(re.fullmatch(pattern, "Game.UnitTests.Keyboard")
+                                                for pattern in argument("-testFilter").split(";")):
+                from xml.sax.saxutils import escape
+                extra += ('<test-case result="Failed" fullname="Game.UnitTests.Keyboard" classname="Game.UnitTests">'
+                          f'<failure><message>{escape(baseline_case.read_text().strip())}</message></failure></test-case>')
+                extra_failures = 1
             case = (f'<test-suite type="Assembly" name="{argument("-assemblyNames")}.dll">'
                     f'<test-case result="{outcome}" fullname="Game.UnitTests.{case_name}" classname="Game.UnitTests">{failure}</test-case>'
                     f'{extra}</test-suite>')
         Path(argument("-testResults")).write_text(
-            f'<test-run result="{outcome}" total="{1 + extra_passes}" passed="{int(not failed) + extra_passes}" failed="{int(failed)}">'
+            f'<test-run result="{"Failed" if extra_failures else outcome}" total="{1 + extra_passes + extra_failures}" '
+            f'passed="{int(not failed) + extra_passes}" failed="{int(failed) + extra_failures}">'
             f'{case}</test-run>', encoding="utf-8",
         )
+        if extra_failures:
+            sys.exit(2)
 elif args == ["--version"]:
     print("codex-cli 0.172.0 (fixture)")
 elif args == ["exec", "--help"]:
